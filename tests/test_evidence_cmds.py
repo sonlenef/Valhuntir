@@ -69,9 +69,13 @@ class TestLockEvidence:
         ev_file = case_dir / "evidence" / "sample.bin"
         ev_file.write_bytes(b"evidence data")
         cmd_lock_evidence(FakeArgs(), identity)
-        mode = ev_file.stat().st_mode
-        assert mode & stat.S_IWUSR == 0  # no write
-        assert mode & stat.S_IRUSR != 0  # has read
+        try:
+            mode = ev_file.stat().st_mode
+            assert mode & stat.S_IWUSR == 0  # no write
+            assert mode & stat.S_IRUSR != 0  # has read
+        finally:
+            (case_dir / "evidence").chmod(0o755)
+            ev_file.chmod(0o644)
 
     def test_lock_sets_555_on_subdirectories(self, case_dir, identity, monkeypatch):
         monkeypatch.setenv("VHIR_CASE_DIR", str(case_dir))
@@ -81,14 +85,22 @@ class TestLockEvidence:
         ev_file.write_bytes(b"evidence data")
 
         cmd_lock_evidence(FakeArgs(), identity)
-
-        # A file can still be deleted or replaced if its parent directory is
-        # writable — POSIX unlink permission comes from the directory.
-        for subdir in (case_dir / "evidence" / "disk1", nested):
-            mode = subdir.stat().st_mode
-            assert mode & stat.S_IWUSR == 0, f"{subdir} still writable"
-            assert mode & stat.S_IXUSR != 0, f"{subdir} not traversable"
-        assert ev_file.stat().st_mode & stat.S_IWUSR == 0
+        try:
+            # A file can still be deleted or replaced if its parent directory is
+            # writable — POSIX unlink permission comes from the directory.
+            for subdir in (case_dir / "evidence" / "disk1", nested):
+                mode = subdir.stat().st_mode
+                assert mode & stat.S_IWUSR == 0, f"{subdir} still writable"
+                assert mode & stat.S_IXUSR != 0, f"{subdir} not traversable"
+            assert ev_file.stat().st_mode & stat.S_IWUSR == 0
+        finally:
+            for subdir in (
+                case_dir / "evidence",
+                case_dir / "evidence" / "disk1",
+                nested,
+            ):
+                subdir.chmod(0o755)
+            ev_file.chmod(0o644)
 
 
 class TestUnlockEvidence:

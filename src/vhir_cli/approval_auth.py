@@ -118,11 +118,6 @@ def _save_password_entry(
         raise
 
 
-def _maybe_migrate_pin_dir() -> None:
-    """Retained no-op stub for legacy pin-directory migration hook."""
-    return None
-
-
 def _maybe_migrate(config_path: Path, passwords_dir: Path, analyst: str) -> None:
     """Auto-migrate password from config.yaml to per-examiner file.
 

@@ -158,8 +158,13 @@ def test_the_editor_shows_the_alternatives_and_an_edit_is_tracked(
         "d['alternatives'] = d['alternatives'][:1]\n"
         "yaml.safe_dump(d, open(sys.argv[1], 'w'))\n"
     )
+    import shlex
+    import sys
+
     wrapper = tmp_path / "edit.sh"
-    wrapper.write_text(f'#!/bin/sh\nexec python3 {editor} "$1"\n')
+    wrapper.write_text(
+        f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(editor))} "$1"\n'
+    )
     wrapper.chmod(0o755)
     monkeypatch.setenv("EDITOR", str(wrapper))
     item = _finding(alternatives=ALTERNATIVES)

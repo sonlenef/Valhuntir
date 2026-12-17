@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import json
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 
@@ -43,7 +43,7 @@ def _files(case):
 def test_an_imported_finding_and_event_are_in_export_since(case):
     """T is aware UTC and taken before the import; the items are new here
     (added, not skipped), and found by id, not by count."""
-    since = datetime.now(timezone.utc).isoformat()
+    since = datetime.now(UTC).isoformat()
     time.sleep(0.01)
     bundle = {"case_id": "INC-A", "examiner": "alice", "exported_at": ST,
               "findings": [dict(FINDING)], "timeline": [dict(EVENT)]}  # fmt: skip
@@ -93,7 +93,7 @@ def test_an_import_that_waits_for_the_case_lock_is_in_export_since(case, monkeyp
     @contextlib.contextmanager
     def waited(case_id):
         time.sleep(0.01)  # another writer holds the lock
-        cutoffs.append(datetime.now(timezone.utc).isoformat())
+        cutoffs.append(datetime.now(UTC).isoformat())
         time.sleep(0.01)
         with real_lock(case_id):
             yield

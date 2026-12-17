@@ -49,7 +49,7 @@ The installer:
 ### Prerequisites
 
 - Windows 10/11 or Windows Server 2019+
-- Python 3.10+
+- Python 3.12+ (3.11+ minimum)
 - Forensic tools (Zimmerman suite, Hayabusa) installed
 
 ### Install
@@ -83,7 +83,7 @@ Copy the bearer token from the installer output. On the SIFT workstation, add a 
 backends:
   wintools-mcp:
     type: http
-    url: "http://WIN_IP:4624/mcp"
+    url: "https://WIN_IP:4624/mcp"
     bearer_token: "vhir_wt_..."
 ```
 
@@ -136,19 +136,19 @@ Run the appropriate setup script on the machine where your LLM client runs. Each
 
 **Linux:**
 ```bash
-curl -sSL https://raw.githubusercontent.com/AppliedIR/Valhuntir/main/setup-client-linux.sh \
+curl -sSL https://raw.githubusercontent.com/AppliedIR/Valhuntir/v0.6.6.3/setup-client-linux.sh \
   | bash -s -- --sift=https://SIFT_IP:4508 --code=XXXX-XXXX
 ```
 
 **macOS:**
 ```bash
-curl -sSL https://raw.githubusercontent.com/AppliedIR/Valhuntir/main/setup-client-macos.sh \
+curl -sSL https://raw.githubusercontent.com/AppliedIR/Valhuntir/v0.6.6.3/setup-client-macos.sh \
   | bash -s -- --sift=https://SIFT_IP:4508 --code=XXXX-XXXX
 ```
 
 **Windows:**
 ```powershell
-Invoke-WebRequest -Uri https://raw.githubusercontent.com/AppliedIR/Valhuntir/main/setup-client-windows.ps1 -OutFile setup-client-windows.ps1
+Invoke-WebRequest -Uri https://raw.githubusercontent.com/AppliedIR/Valhuntir/v0.6.6.3/setup-client-windows.ps1 -OutFile setup-client-windows.ps1
 .\setup-client-windows.ps1 -Sift https://SIFT_IP:4508 -Code XXXX-XXXX
 ```
 
@@ -232,7 +232,7 @@ backends:
     command: ["python", "-m", "opencti_mcp"]
   wintools-mcp:
     type: http
-    url: "http://WIN_IP:4624/mcp"
+    url: "https://WIN_IP:4624/mcp"
     bearer_token: "vhir_wt_..."
 ```
 
@@ -277,7 +277,9 @@ api_keys:
 | Client | Platforms | Config file | Extras |
 |--------|-----------|-------------|--------|
 | Claude Code | Linux (SIFT); Linux, macOS, Windows (remote) | SIFT: `~/.claude.json`. Client scripts: `~/vhir/.mcp.json`. `vhir setup client` on another machine: `.mcp.json` in the folder you run it from | `CLAUDE.md`, `settings.json`, skills, sandbox, guard hook, shell-command audit on the SIFT workstation. On a remote machine, the case audit records its MCP calls |
+| Codex (SIFT) | Linux (SIFT) | `~/.codex/valhuntir.config.toml`; run `codex -p valhuntir` in a case folder | Instructions in the profile, skills in `~/.agents/skills/`, managed requirements in `/etc/codex/requirements.toml` (sandbox on, signing store and tokens unreadable, commands audited) |
 | Codex (remote) | Linux, macOS, Windows | The same profile; run `codex -p valhuntir` from `~/vhir` | The case audit records its MCP calls |
+| LibreChat | Self-hosted, any browser | Merge `librechat_mcp.yaml` into `librechat.yaml` | LibreChat v0.8.9 or later; `vhir setup client --client=librechat` writes the locked server & interface configuration |
 | Other MCP clients | Not supported | Not set up by vhir | A client with Streamable HTTP and Bearer token support can be pointed at the gateway by hand. The gateway's controls apply to it: the gateway audit, the case records' rules and signed approvals |
 
 ### Claude Code
@@ -304,17 +306,18 @@ Two external MCPs are configured during client setup:
 
 ## Systemd Service
 
-The installer can create a systemd service for the gateway:
+The installer creates a user-level `systemd` unit (`~/.config/systemd/user/vhir-gateway.service`) for the gateway and enables user linger so the service survives SSH logout:
 
 ```bash
-sudo systemctl enable vhir-gateway
-sudo systemctl start vhir-gateway
-sudo systemctl status vhir-gateway
+systemctl --user enable vhir-gateway
+systemctl --user start vhir-gateway
+systemctl --user status vhir-gateway
+sudo loginctl enable-linger "$USER"
 ```
 
 Logs:
 ```bash
-journalctl -u vhir-gateway -f
+journalctl --user -u vhir-gateway -f
 ```
 
 ## Testing Connectivity

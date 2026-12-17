@@ -1704,7 +1704,7 @@ def _review_mode(
             (
                 f
                 for f, m in mods.items()
-                if f in allowed_fields and item.get(f) != m.get("original")
+                if f != "iocs" and item.get(f) != m.get("original")
             ),
             None,
         )

@@ -10,7 +10,7 @@
 
 - On the SIFT workstation, as a subprocess the [gateway](gateway.md) starts and talks to over stdio; its setup script adds it to `~/.vhir/gateway.yaml` and restarts the gateway.
 - Clients reach it through the gateway at `/mcp/opensearch-mcp`.
-- OpenSearch itself (version 3.5.0) runs in a Docker container, `vhir-opensearch`, reachable on `127.0.0.1:9200` only, with a 4 GB heap. Indexed evidence is kept in the Docker volume `opensearch-data`.
+- OpenSearch itself (version 3.10.1+) runs in a Docker container, `vhir-opensearch`, reachable on `127.0.0.1:9200` only, with a 4 GB heap. Indexed evidence is kept in the Docker volume `opensearch-data`.
 - Each ingest runs as its own process, in a session of its own.
 
 ## Interfaces

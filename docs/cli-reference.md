@@ -60,11 +60,21 @@ vhir case status
 
 ### `vhir case close`
 
-Close a case.
+Close a case, write portable ledger copies and standalone `vhir-verify.py`, and optionally re-hash all evidence or record an RFC 3161 head-anchor receipt.
 
 ```bash
 vhir case close INC-2026-0225 --summary "Investigation complete, all findings approved"
+vhir case close INC-2026-0225 --full-hash --tsa-url https://tsa.example.org --anchor-out close-anchor.json
 ```
+
+| Argument/Option | Description |
+|-----------------|-------------|
+| `case_id` | Case ID to close |
+| `--summary` | Closing summary |
+| `--full-hash` | Verify case and re-hash all registered evidence files before closing |
+| `--tsa-url` | RFC 3161 Time-Stamp Authority HTTP(S) URL |
+| `--tsa-ca-cert` | Custom CA PEM bundle for RFC 3161 TSA verification |
+| `--anchor-out` | Write detached offline/RFC 3161 head-anchor receipt JSON to path |
 
 ### `vhir case reopen`
 
@@ -142,6 +152,7 @@ vhir review --evidence                   # Evidence integrity
 vhir review --iocs                       # IOC records by status
 vhir review --withdrawn                  # Findings withdrawn after challenge
 vhir review --verify                     # Verify every signed decision (no passphrase)
+vhir review --verify --full-hash         # Verify decisions and re-hash all registered evidence
 vhir review --verify --expect-key alice=SHA256:… --expect-head 41:…   # Anchored
 vhir review --verify --mine              # Show only your items
 ```
@@ -158,6 +169,7 @@ vhir review --verify --mine              # Show only your items
 | `--iocs` | Show the case's IOC records grouped by their status, then values named in findings that no IOC record holds |
 | `--withdrawn` | Show candidate findings withdrawn after challenge, with the evidence |
 | `--verify` | Verify every signed decision against the case (no other option needed). No passphrase or terminal needed. Exit 0: every approved item verifies (or was approved before 0.6.4), with no failure; 2: a failure; 3: no failure, but at least one item reads UNANCHORED (signed by a key that isn't held here or pinned with `--expect-key`); 5: a usage error. Prints every signing key with its full fingerprint and each chain's head, and "anchored" or "Not anchored" |
+| `--full-hash` | With `--verify`, re-hash all registered evidence files bypassing the stat cache |
 | `--expect-key` | `NAME=SHA256:<fingerprint>[:FROM-TO]`: a fingerprint you kept off this machine (repeatable) |
 | `--expect-head` | `[CHAIN@]SEQ:HASH`: a head you kept off this machine (repeatable) |
 | `--ledger` | Verify against this chain copy instead of the box's ledger and the case's copies (repeatable) |
@@ -201,6 +213,31 @@ vhir approve F-alice-006 --show-signed          # Also print the full signed vie
 | `--reattest` | Sign a fresh approval of APPROVED items with no signed line (approved before 0.6.4), dated now; the original record is unchanged |
 | `--all` | With `--reattest`: every item it applies to |
 | `--show-signed` | Also print each item's full signed view |
+| `--full-hash` | Re-hash all cited evidence files bypassing the stat cache |
+| `--tsa-url` | RFC 3161 Time-Stamp Authority HTTP(S) URL |
+| `--tsa-ca-cert` | Custom CA PEM bundle for RFC 3161 TSA verification |
+| `--anchor-out` | Write detached offline/RFC 3161 head-anchor receipt JSON to path |
+
+### `vhir attest-peer`
+
+Co-sign already-approved items as a second reviewing examiner on `/dev/tty` without mutating the primary author's approval fields.
+
+```bash
+vhir attest-peer --item F-alice-001 --reason "Independently verified EVTX 4624"
+vhir attest-peer --all --reason "Peer QA review complete"
+```
+
+| Option | Description |
+|--------|-------------|
+| `ids` / `--item` | APPROVED item IDs to co-sign as peer reviewer (repeatable) |
+| `--all` | Co-sign all eligible APPROVED items signed by other examiners |
+| `--reason` | Peer review attestation note |
+| `--examiner` | Override examiner identity |
+| `--show-signed` | Also print each item's full signed view |
+| `--full-hash` | Re-hash all cited evidence files bypassing the stat cache |
+| `--tsa-url` | RFC 3161 Time-Stamp Authority HTTP(S) URL |
+| `--tsa-ca-cert` | Custom CA PEM bundle for RFC 3161 TSA verification |
+| `--anchor-out` | Write detached head-anchor receipt JSON to path |
 
 ### `vhir reject`
 
@@ -376,7 +413,7 @@ vhir enrich-intel
 
 ### `vhir report`
 
-Generate case reports from approved data.
+Generate case reports strictly from cryptographically verified `APPROVED` items (withholding output when ledger verification fails). Saved reports (`--save`) are confined inside `case_dir/reports/`.
 
 ```bash
 vhir report --full --save full-report.json
@@ -391,13 +428,13 @@ vhir report --findings F-alice-001,F-alice-002
 |--------|-------------|
 | `--full` | Full case report (JSON) |
 | `--executive-summary` | Executive summary |
-| `--timeline` | Timeline report |
+| `--timeline` | Timeline report (verified `APPROVED` events only) |
 | `--ioc` | IOC report: the approved IOC records by type, then values in approved findings that no IOC record holds |
 | `--findings IDS` | Specific finding IDs (comma-separated) |
 | `--status-brief` | Quick status counts |
 | `--from` | Start date filter (ISO) |
 | `--to` | End date filter (ISO) |
-| `--save FILE` | Save output to file (relative paths use case_dir/reports/) |
+| `--save FILE` | Save output to file under `case_dir/reports/` |
 
 ## TODOs
 
@@ -463,12 +500,23 @@ vhir audit summary
 
 ### `vhir export`
 
-Export findings and timeline as JSON for sharing.
+Export case data as a collaboration bundle (`bundle`), CASE `1.5.0` / UCO `1.5.0` JSON-LD (`case-uco`), or OASIS STIX `2.1` bundle (`stix21`), written atomically with mode `0600`.
 
 ```bash
-vhir export --file findings-alice.json
+vhir export findings-alice.json
 vhir export --file recent.json --since 2026-02-24T00:00
+vhir export case-graph.jsonld --format case-uco --include-verifier
+vhir export intel.stix.json --format stix21 --tlp amber+strict
 ```
+
+| Argument/Option | Description |
+|-----------------|-------------|
+| `output` / `--file` | Output file path |
+| `--since` | Only export records modified after this ISO timestamp (`bundle` format) |
+| `--format` | Export format: `bundle` (default), `case-uco`, or `stix21` (`case-uco` and `stix21` export verified `APPROVED` items only and refuse on withheld verification) |
+| `--include-verifier` | Write zero-dependency `vhir-verify.py` beside the exported file |
+| `--tlp` | TLPv2 marking level for `stix21` exports (`clear`, `green`, `amber`, `amber+strict`, `red`) |
+| `--include-private` | Include RFC 1918 private IPs in `stix21` exports |
 
 ### `vhir merge`
 
@@ -530,11 +578,18 @@ Restore asks `Restore case <id> to [<folder it was backed up from>]:`; Enter acc
 
 ### `vhir exec`
 
-Execute a forensic command with audit trail logging. Requires TTY confirmation.
+Execute a forensic command with audit trail logging (recording active `case_id` and stream `stdout_sha256` / `stderr_sha256`). Requires TTY confirmation.
 
 ```bash
 vhir exec --purpose "Extract prefetch files" -- cp -r /mnt/evidence/prefetch/ extractions/
+vhir exec --purpose "Sandboxed triage" --sandbox -- sha256sum evidence/disk.raw
 ```
+
+| Option | Description |
+|--------|-------------|
+| `--purpose` | Why this command is being run (must appear before `--`) |
+| `--sandbox` | Execute inside kernel sandbox (`bwrap` or Landlock LSM); fails closed if unavailable |
+| `--allow-unsandboxed` | With `--sandbox`, permit unsandboxed fallback when no kernel sandbox backend is available |
 
 ## Setup
 
@@ -568,6 +623,11 @@ vhir setup client --remote --token=vhir_gw_...       # Remote with auth
 | `--ask-user-files` | With `-y`, still ask (on a terminal) before changing your own Claude settings, rules or commands |
 | `--remote` | Remote setup (gateway on another host) |
 | `--token` | Bearer token for gateway auth |
+| `--ca-cert` | Path to gateway CA certificate PEM for remote TLS verification |
+| `--cert-sha256` | Pinned SHA-256 fingerprint of remote gateway TLS leaf certificate |
+| `--provider-url` | Codex only: an open-weight server's `/v1` URL |
+| `--model` | Codex only: a model the server serves (repeatable; the first is used) |
+| `--model-context-window` | Codex only: `MODEL=TOKENS` context window when the server gives none |
 | `--uninstall` | Remove the Valhuntir forensic controls |
 
 ### `vhir setup test`
@@ -592,7 +652,7 @@ A code bound with `--name` lets a LAN examiner re-join under their own name; the
 
 ### `vhir setup hayabusa`
 
-Install the current Hayabusa release for this user, into `~/.local` (no sudo). SANS's installer (`sudo cast install teamdfir/sift`) installs Hayabusa 3.8.1 with the rest of SIFT.
+Install the current Hayabusa release for this user, into `~/.local` (no sudo). The current SIFT release does not pre-install Hayabusa.
 
 ```bash
 vhir setup hayabusa
@@ -673,9 +733,9 @@ vhir config --confirm-key              # Confirm a key restored from a backup, o
 Join a SIFT gateway from a remote machine using a join code.
 
 ```bash
-vhir join --sift 10.0.0.5 --code K7QM-4XRT
 vhir join --sift 10.0.0.5:4508 --code K7QM-4XRT --ca-cert ca-cert.pem
-vhir join --sift 10.0.0.5 --code K7QM-4XRT --name lab2   # Join under a chosen examiner name
+vhir join --sift 10.0.0.5:4508 --code K7QM-4XRT --cert-sha256 <64-hex-sha256>
+vhir join --sift 10.0.0.5:4508 --code K7QM-4XRT --ca-cert ca-cert.pem --name lab2
 ```
 
 | Option | Description |
@@ -683,6 +743,8 @@ vhir join --sift 10.0.0.5 --code K7QM-4XRT --name lab2   # Join under a chosen e
 | `--sift` | SIFT gateway address, with or without the port (required) |
 | `--code` | Join code from `vhir setup join-code`: eight characters as `XXXX-XXXX` (required) |
 | `--ca-cert` | Path to the CA certificate for TLS verification |
+| `--cert-sha256` | Pinned SHA-256 fingerprint of the gateway's TLS leaf certificate |
+| `--insecure` | Disable TLS certificate verification (lab/testing only) |
 | `--name` | Examiner name to join as (default: this machine's host name) |
 | `--wintools` | This is a wintools machine |
 | `--skip-setup` | Skip client config generation |

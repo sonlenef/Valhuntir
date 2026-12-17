@@ -6,38 +6,57 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - run: pip install ruff
+      - run: pip install -e ".[dev]" "ruff==0.17.7" "mypy>=2.4.1"
       - run: ruff check .
       - run: ruff format --check .
+      - run: mypy src/vhir_cli
+      - run: bash -n setup-client-linux.sh setup-client-macos.sh
 
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
       matrix:
-        python-version: ["3.11", "3.12"]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
       - run: pip install -e ".[dev]"
       # Sibling repos: the public ones, or, where the repository variable SIBLING_SUFFIX is set, the
-      # repos named with that suffix, read with the secret SIBLINGS_TOKEN
-      - name: Read access to the sibling repos
-        if: vars.SIBLING_SUFFIX != ''
+      # repos named with that suffix, read with step-scoped GIT_CONFIG_* so SIBLINGS_TOKEN never
+      # persists in ~/.gitconfig during pytest execution.
+      - name: Install sibling dependencies
         env:
           SIBLINGS_TOKEN: ${{ secrets.SIBLINGS_TOKEN }}
-        run: git config --global url."https://x-access-token:${SIBLINGS_TOKEN}@github.com/AppliedIR/".insteadOf "https://github.com/AppliedIR/"
-      # The restore tests need the siblings; one command, so opensearch-mcp's sift-common comes from its branch
-      - run: pip install "sift-common @ git+https://github.com/AppliedIR/sift-mcp${{ vars.SIBLING_SUFFIX }}.git#subdirectory=packages/sift-common" "opensearch-mcp @ git+https://github.com/AppliedIR/opensearch-mcp${{ vars.SIBLING_SUFFIX }}.git"
-      # A hang ends the step on its own: the log still uploads and faulthandler names the stuck test
-      - run: timeout -k 60 2400 pytest tests/ -v --tb=short -o faulthandler_timeout=300
+          SIBLING_SUFFIX: ${{ vars.SIBLING_SUFFIX }}
+        run: |
+          if [[ ! "$SIBLING_SUFFIX" =~ ^[-A-Za-z0-9_.]*$ ]]; then
+            echo "Invalid SIBLING_SUFFIX" >&2
+            exit 1
+          fi
+          if [[ -n "$SIBLING_SUFFIX" && -n "$SIBLINGS_TOKEN" ]]; then
+            export GIT_CONFIG_COUNT=1
+            export GIT_CONFIG_KEY_0="url.https://x-access-token:${SIBLINGS_TOKEN}@github.com/AppliedIR/.insteadOf"
+            export GIT_CONFIG_VALUE_0="https://github.com/AppliedIR/"
+          fi
+          pip install \
+            "sift-common @ git+https://github.com/AppliedIR/sift-mcp${SIBLING_SUFFIX}.git#subdirectory=packages/sift-common" \
+            "opensearch-mcp @ git+https://github.com/AppliedIR/opensearch-mcp${SIBLING_SUFFIX}.git"
+      - run: timeout -k 60 2400 pytest -n auto --dist=worksteal tests/ tests_e2e/ -v --tb=short -o faulthandler_timeout=300

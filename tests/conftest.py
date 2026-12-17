@@ -91,7 +91,28 @@ def _a_terminal(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _scrub_host_env(monkeypatch):
+    """Scrub host TLS/CA and Valhuntir session environment variables so plain
+    `pytest` runs hermetically regardless of developer shell configuration."""
+    for var in (
+        "SSL_CERT_FILE",
+        "CODEX_CA_CERTIFICATE",
+        "NODE_EXTRA_CA_CERTS",
+        "CA_CERT",
+        "VHIR_EXAMINER",
+        "VHIR_ANALYST",
+        "VHIR_CASE_DIR",
+        "VHIR_CASES_DIR",
+        "VHIR_ACTIVE_CASE",
+        "VHIR_GATEWAY_CERT_SHA256",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_var_lib_vhir(tmp_path_factory, monkeypatch):
+    import getpass
+
     from vhir_cli import approval_auth, keys, ledger, verification
     from vhir_cli.commands import backup, update
 
@@ -110,8 +131,13 @@ def _isolate_var_lib_vhir(tmp_path_factory, monkeypatch):
     # checks for both before any prompt
     (root / "ledger").mkdir(mode=0o700)
     (root / "keys").mkdir(mode=0o700)
-    # Built inside functions: the legacy pins/ migration and update's check.
-    monkeypatch.setattr(approval_auth, "_maybe_migrate_pin_dir", lambda: None)
+    linger_dir = tmp_path_factory.mktemp("systemd_linger")
+    linger_dir.chmod(0o700)
+    try:
+        (linger_dir / getpass.getuser()).touch()
+    except Exception:
+        pass
+    monkeypatch.setattr(update, "_LINGER_DIR", linger_dir)
     monkeypatch.setattr(update, "_ensure_password_dir", lambda: None)
 
 

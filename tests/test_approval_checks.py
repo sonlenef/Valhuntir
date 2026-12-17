@@ -14,11 +14,7 @@ import hashlib
 import io
 import json
 import os
-import pickle
 import re
-import resource
-import select
-import signal
 import sys
 import types
 from pathlib import Path
@@ -1151,34 +1147,11 @@ def M(why: str) -> str:
 
 
 def _within(fn, timeout=8.0):
-    """What `fn` returns in a forked child, or ("blocked",) if it doesn't
+    """What `fn` returns in an isolated child process, or ("blocked",) if it doesn't
     within `timeout` (the child is then killed)."""
-    r, w = os.pipe()
-    pid = os.fork()
-    if pid == 0:
-        os.close(r)
-        try:
-            with open("/proc/self/statm") as f:
-                size = int(f.read().split()[0]) * os.sysconf("SC_PAGE_SIZE")
-            resource.setrlimit(resource.RLIMIT_AS, (size + (1 << 30), size + (1 << 30)))
-            out = ("ok", fn())
-        except BaseException as e:  # noqa: BLE001 - reported to the parent
-            out = ("raised", f"{type(e).__name__}: {e}")
-        os.write(w, pickle.dumps(out))
-        os._exit(0)
-    os.close(w)
-    try:
-        ready, _, _ = select.select([r], [], [], timeout)
-        if not ready:
-            os.kill(pid, signal.SIGKILL)
-            return ("blocked",)
-        data = b""
-        while chunk := os.read(r, 65536):
-            data += chunk
-        return pickle.loads(data)
-    finally:
-        os.close(r)
-        os.waitpid(pid, 0)
+    from ._child_exec import run_within
+
+    return run_within(fn, timeout=timeout)
 
 
 @pytest.fixture

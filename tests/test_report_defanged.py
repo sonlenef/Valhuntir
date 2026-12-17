@@ -354,8 +354,7 @@ def test_the_findings_report_writes_an_ioc_given_in_nested_brackets_defanged(  #
     assert "Beacon to evil13[.]example[.]com." in saved
     assert "C2 at evil13[.]example[.]com" in saved
     assert (
-        "evil13[[.]]example.com" in saved
-        and "user[[@]]evil15[.]example[.]com" in saved
+        "evil13[[.]]example.com" in saved and "user[[@]]evil15[.]example[.]com" in saved
     )
     assert "hxxp://user[[@]]evil14[[[.]]]example.com/a" in saved
     assert "evil13.example.com" not in saved and "evil14.example.com" not in saved

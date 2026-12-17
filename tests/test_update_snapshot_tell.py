@@ -54,7 +54,7 @@ def box(tmp_path, monkeypatch):
     (repo / "docker").mkdir(parents=True)
     (repo / "scripts").mkdir()
     (repo / "docker" / "docker-compose.yml").write_text(
-        "services:\n  opensearch:\n    image: opensearchproject/opensearch:3.5.0\n"
+        "services:\n  opensearch:\n    image: opensearchproject/opensearch:3.10.1\n"
     )
     monkeypatch.setattr(update, "_resolve_opensearch_mcp_repo", lambda source: repo)
     # The upgrade is offered on a terminal; a No is recorded in this home

@@ -16,7 +16,7 @@ from vhir_cli import audit_log
 from vhir_cli.audit_log import (
     _load_audit_entries,
 )
-from vhir_cli.case_io import get_case_dir
+from vhir_cli.case_io import get_case_dir, iter_jsonl_entries
 from vhir_cli.display import display_safe, one_line
 
 
@@ -242,12 +242,15 @@ def _audit_summary(args) -> None:
             print(f"  {one_line(mcp):<20} {one_line(tool):<25} {count}")
 
 
+__all__ = ["audit_summary_data", "cmd_audit", "iter_jsonl_entries"]
+
+
 class _AuditCmdModule(types.ModuleType):
     """Keep monkeypatches on `audit_cmd` synchronized with Tier-1 `vhir_cli.audit_log`."""
 
     def __setattr__(self, name: str, value: object) -> None:
         super().__setattr__(name, value)
-        if name in ("_load_audit_entries", "_backend_audit_file"):
+        if name in ("_load_audit_entries", "_backend_audit_file", "iter_jsonl_entries"):
             setattr(audit_log, name, value)
 
 

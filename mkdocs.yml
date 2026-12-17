@@ -5,12 +5,15 @@ repo_url: https://github.com/AppliedIR/Valhuntir
 repo_name: AppliedIR/Valhuntir
 edit_uri: edit/main/docs/
 
-# Diagram sources are included into pages; they aren't pages themselves
+# Diagram sources, slide-only exports, and pip requirements aren't published pages
 exclude_docs: |
   diagrams/
+  images/diagrams/
+  /requirements.txt
 
 theme:
   name: material
+  custom_dir: overrides
   palette:
     - media: "(prefers-color-scheme: light)"
       scheme: default
@@ -41,6 +44,7 @@ nav:
   - Overview:
     - Home: index.md
     - Capability Matrix: capability-matrix.md
+    - Platform Vision & Roadmap: platform-vision.md
   - Concepts: concepts.md
   - Architecture: architecture.md
   - Components:
