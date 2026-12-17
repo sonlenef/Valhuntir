@@ -7,8 +7,9 @@ Implements:
 
 Both exporters read strictly from `ledger_verify.approved_view(case_dir)` and
 refuse (`ExportersWithheldError`) whenever case-level or item-level cryptographic
-verification fails (`withheld(view)` or `result.exit_code == 2`), guaranteeing
-unapproved, rejected, or tampered records never enter external legal or TIP feeds.
+verification fails or is unanchored (`withheld(view)` or `result.exit_code != 0`),
+guaranteeing unapproved, rejected, unanchored, or tampered records never enter
+external legal or TIP feeds.
 """
 
 from __future__ import annotations
@@ -99,17 +100,39 @@ def _verified_approved_view(
         view = lv.approved_view(case_dir)
     assert view is not None
     result: Any = view["result"]
-    if withheld(view) or getattr(result, "exit_code", 2) == 2:
+    exit_code = getattr(result, "exit_code", 2)
+    if withheld(view) or exit_code != 0:
         reasons = [f"{c}: {m}" for c, m in getattr(result, "failures", [])]
         reasons += [
             f"{n.get('id')}: {n.get('status')}" for n in view.get("not_verified", [])
         ]
         detail = "; ".join(reasons[:5]) or "case verification failed"
+        hint = (
+            " A signing or peer co-signing key is not anchored (held here or "
+            "pinned); confirm it with `vhir config --confirm-key` or verify with "
+            "`--expect-key`."
+            if exit_code == 3
+            else ""
+        )
         raise ExportersWithheldError(
-            f"Export withheld: ledger verification failed ({detail}). "
+            f"Export withheld: ledger verification failed ({detail}).{hint} "
             "Run `vhir review --verify` to inspect and recover."
         )
     return view, result
+
+
+def _anchored_signers(result: Any) -> set[tuple[str, str]]:
+    """(examiner, fingerprint) of every key that is anchored (held here or
+    pinned) or that signed a VALID verdict; unanchored keys never become
+    exported identities."""
+    out: set[tuple[str, str]] = set()
+    for k in getattr(result, "keys", []) or []:
+        if isinstance(k, dict) and k.get("anchored") is True:
+            out.add((str(k.get("examiner") or ""), str(k.get("fingerprint") or "")))
+    for v in getattr(result, "items", []) or []:
+        if getattr(v, "status", "") == "VALID" and getattr(v, "fingerprint", ""):
+            out.add((str(v.examiner), str(v.fingerprint)))
+    return out
 
 
 def _load_registered_evidence(case_dir: Path) -> list[dict[str, Any]]:
@@ -280,11 +303,14 @@ def export_case_uco(
         }
     )
 
-    # 2. Examiner Identity nodes from verified ledger signing keys
+    # 2. Examiner Identity nodes from verified, anchored ledger signing keys
     examiner_ids: dict[str, str] = {}
+    trusted_signers = _anchored_signers(result)
     for k in result.keys:
         ex_name = str(k.get("examiner") or "examiner")
         fp = str(k.get("fingerprint") or "")
+        if (str(k.get("examiner") or ""), fp) not in trusted_signers:
+            continue
         ident_id = examiner_ids.get(ex_name)
         if ident_id is None:
             ident_id = _uco_id(f"{case_uuid}:examiner:{ex_name}", "identity")

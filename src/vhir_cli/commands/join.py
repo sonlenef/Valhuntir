@@ -692,25 +692,47 @@ def _get_local_gateway_url() -> str:
     return get_local_gateway_url()
 
 
+def _read_yaml_mapping(path: Path) -> tuple[dict, str]:
+    """A ~/.vhir YAML file read as a mapping: (mapping, "") or ({}, why it
+    can't be read). Never raises on a corrupt file (bad UTF-8, bad YAML, or a
+    document that isn't a mapping); an empty file is an empty mapping."""
+    try:
+        text = path.read_bytes().decode("utf-8")
+    except OSError as e:
+        return {}, f"can't be read ({e.strerror or e})"
+    except UnicodeDecodeError:
+        return {}, "is not valid UTF-8"
+    try:
+        doc = yaml.safe_load(text)
+    except yaml.YAMLError as e:
+        return {}, f"is not valid YAML ({str(e).splitlines()[0] if str(e) else e})"
+    if doc is None:
+        return {}, ""
+    if not isinstance(doc, dict):
+        return {}, "does not hold a YAML mapping"
+    return doc, ""
+
+
 def _get_local_gateway_token() -> str | None:
     """Get the first API key from the local gateway config."""
     # Try gateway.yaml first
     for config_name in ("gateway.yaml", "config.yaml"):
         config_path = Path.home() / ".vhir" / config_name
         if config_path.exists():
-            try:
-                with open(config_path) as f:
-                    config = yaml.safe_load(f) or {}
-                # Check for api_keys dict
-                api_keys = config.get("api_keys", {})
-                if api_keys:
-                    return next(iter(api_keys))
-                # Check for gateway_token
-                token = config.get("gateway_token")
-                if token:
-                    return token
-            except (yaml.YAMLError, OSError):
+            config, why = _read_yaml_mapping(config_path)
+            if why:
+                print(f"WARNING: {config_path} {why}; skipping it.", file=sys.stderr)
                 continue
+            # Check for api_keys dict
+            api_keys = config.get("api_keys", {})
+            if isinstance(api_keys, (dict, list)) and api_keys:
+                first = next(iter(api_keys))
+                if isinstance(first, str) and first:
+                    return first
+            # Check for gateway_token
+            token = config.get("gateway_token")
+            if isinstance(token, str) and token:
+                return token
     return None
 
 
@@ -718,14 +740,11 @@ def _get_wintools_credentials() -> tuple[str | None, str | None]:
     """Get wintools URL and token if available."""
     wintools_config = Path.home() / ".vhir" / "wintools.yaml"
     if wintools_config.exists():
-        try:
-            with open(wintools_config) as f:
-                config = yaml.safe_load(f) or {}
+        config, why = _read_yaml_mapping(wintools_config)
+        if not why:
             url = config.get("url", "http://127.0.0.1:4624/mcp")
             token = config.get("token")
             return url, token
-        except (yaml.YAMLError, OSError):
-            pass
     return None, None
 
 
@@ -844,12 +863,10 @@ def _ensure_remote_binding() -> None:
             sys.exit(1)
 
     gateway_config = Path.home() / ".vhir" / "gateway.yaml"
-    config = None
-    try:
-        with open(gateway_config) as f:
-            config = yaml.safe_load(f) or {}
-    except (yaml.YAMLError, OSError):
-        pass
+    config: dict | None = None
+    if gateway_config.exists():
+        read, why = _read_yaml_mapping(gateway_config)
+        config = None if why else read
     gw = config.get("gateway") if isinstance(config, dict) else None
 
     # Only rebind if bound to localhost; don't touch 0.0.0.0, custom IPs, or TLS
@@ -2337,8 +2354,8 @@ def _ensure_static_ip() -> str | None:
     network_yaml = Path.home() / ".vhir" / "network.yaml"
     if network_yaml.is_file():
         try:
-            doc = yaml.safe_load(network_yaml.read_text())
-            existing_ip = doc.get("static_ip") if isinstance(doc, dict) else None
+            doc, _unreadable = _read_yaml_mapping(network_yaml)
+            existing_ip = doc.get("static_ip")
             if existing_ip:
                 # Verify the interface actually has this IP
                 actual_ip = _detect_current_ip()

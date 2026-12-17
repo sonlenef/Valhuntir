@@ -817,6 +817,14 @@ if [[ "$GATEWAY_URL" != "$SIFT_URL" ]] && [[ "$GATEWAY_URL" == *"\\"* \
     warn "The gateway's join reply gives its address as $VHIR_SHOWN, which this installer can't read. Using $SIFT_URL, the address you joined through."
     GATEWAY_URL="$SIFT_URL"
 fi
+# Joined over HTTPS, the reply's address is never taken at another scheme: plain
+# HTTP would carry the gateway token in clear (as vhir join refuses it)
+HTTPS_GLOB='[Hh][Tt][Tt][Pp][Ss]://*'
+if [[ "$GATEWAY_URL" != "$SIFT_URL" && "$SIFT_URL" == $HTTPS_GLOB && "$GATEWAY_URL" != $HTTPS_GLOB ]]; then
+    vhir_shown "$GATEWAY_URL"
+    warn "Refusing the gateway's downgraded address $VHIR_SHOWN from its join reply (not https, as the address you joined through is). Using $SIFT_URL, the address you joined through."
+    GATEWAY_URL="$SIFT_URL"
+fi
 if [[ "$GATEWAY_URL" != "$SIFT_URL" ]] && ! curl "${CURL_OPTS[@]}" --max-time 5 -o /dev/null "$GATEWAY_URL/health" 2>/dev/null; then
     warn "The gateway reports its address as $GATEWAY_URL, which doesn't answer from here. Using $SIFT_URL, the address you joined through."
     GATEWAY_URL="$SIFT_URL"

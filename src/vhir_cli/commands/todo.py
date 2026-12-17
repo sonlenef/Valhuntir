@@ -69,10 +69,12 @@ def _todo_list(case_dir, args) -> None:
     print("-" * 80)
     for t in todos:
         t = display_safe(t)  # for printing inline
-        todo_id = t.get("todo_id", "(invalid)")
-        status = t.get("status", "open")
-        priority = t.get("priority", "medium")
-        assignee = t.get("assignee", "") or "-"
+        # every cell as one line of text: a non-string value (a list, say)
+        # never reaches a format spec it can't take
+        todo_id = one_line(t.get("todo_id", "(invalid)"))
+        status = one_line(t.get("status", "open"))
+        priority = one_line(t.get("priority", "medium"))
+        assignee = one_line(t.get("assignee", "") or "-")
         desc = one_line(t.get("description", ""))[:40]  # one row per todo
         print(f"{todo_id:<16} {status:<11} {priority:<9} {assignee:<12} {desc}")
 

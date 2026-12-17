@@ -329,6 +329,47 @@ def _chain_id(first_body: dict[str, Any]) -> str:
     return _body_hash(first_body)[:width]
 
 
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _list_field(obj: dict[str, Any], key: str) -> list[Any]:
+    val = obj.get(key)
+    return val if isinstance(val, list) else []
+
+
+def _malformed_field(obj: dict[str, Any]) -> str:
+    """Name of the first structurally invalid field the verifier relies on ("" if ok)."""
+    v = obj.get("v")
+    if not (_is_int(v) and v in _LINE_FORMS):
+        return "v"
+    vw = obj.get("view")
+    if not (_is_int(vw) and vw in _LINE_FORMS[v] and vw in _VIEW_EXCLUDES):
+        return "view"
+    if not isinstance(obj.get("examiner"), str):
+        return "examiner"
+    if not isinstance(obj.get("item_id", ""), str):
+        return "item_id"
+    sup = obj.get("supersedes")
+    if sup is not None and not (
+        isinstance(sup, list) and all(isinstance(x, str) for x in sup)
+    ):
+        return "supersedes"
+    refs = obj.get("prior_chains")
+    if refs is not None and not (
+        isinstance(refs, list)
+        and all(
+            isinstance(r, dict)
+            and isinstance(r.get("chain_id"), str)
+            and _is_int(r.get("head_seq"))
+            and isinstance(r.get("head_hash"), str)
+            for r in refs
+        )
+    ):
+        return "prior_chains"
+    return ""
+
+
 def _genesis_prev(case_id: str) -> str:
     return hashlib.sha256(f"vhir-ledger-genesis|{case_id}".encode("utf-8")).hexdigest()
 
@@ -530,13 +571,9 @@ def verify_target(
             if raw != canon_str:
                 failures.append({"code": "TAMPERED_LINE", "message": f"chain {cid} line {idx}: non-canonical JSONL"})
                 broken = broken or expected_seq
-            v = obj.get("v")
-            vw = obj.get("view")
-            if (
-                not (isinstance(v, int) and not isinstance(v, bool) and v in _LINE_FORMS)
-                or not (isinstance(vw, int) and not isinstance(vw, bool) and vw in _LINE_FORMS[v])
-            ):
-                failures.append({"code": "MALFORMED_LINE", "message": f"chain {cid} line {idx}: invalid v/view"})
+            bad_field = _malformed_field(obj)
+            if bad_field:
+                failures.append({"code": "MALFORMED_LINE", "message": f"chain {cid} line {idx}: invalid {bad_field}"})
                 broken = broken or expected_seq
             if obj.get("case_id") != case_id:
                 failures.append({"code": "WRONG_CASE", "message": f"chain {cid} line {idx}: wrong case_id"})
@@ -558,6 +595,7 @@ def verify_target(
                     "seq": seq if isinstance(seq, int) else expected_seq,
                     "obj": obj,
                     "sig_ok": sig_ok,
+                    "form_ok": not bad_field,
                     "fp": fp,
                     "body_hash": _body_hash(body),
                 }
@@ -583,8 +621,12 @@ def verify_target(
                 known = dict(known)
                 known[cid] = max(known.get(cid, 0), ln["seq"])
                 b_own = broken_at.get(cid)
-                ln_ok = ln["sig_ok"] and (b_own is None or ln["seq"] < b_own)
-                for ref in (ln["obj"].get("prior_chains") or []) if ln_ok else ():
+                ln_ok = (
+                    ln["sig_ok"]
+                    and ln["form_ok"]
+                    and (b_own is None or ln["seq"] < b_own)
+                )
+                for ref in _list_field(ln["obj"], "prior_chains") if ln_ok else ():
                     if not isinstance(ref, dict):
                         continue
                     rc = str(ref.get("chain_id") or "")
@@ -622,11 +664,11 @@ def verify_target(
 
     # Check prior_chains reference validity
     for ln in all_lines:
-        for ref in ln["obj"].get("prior_chains") or []:
+        for ref in _list_field(ln["obj"], "prior_chains"):
             if not isinstance(ref, dict):
                 continue
             rc, rs, rh = ref.get("chain_id"), ref.get("head_seq"), ref.get("head_hash")
-            if rc not in parsed_chains:
+            if not isinstance(rc, str) or rc not in parsed_chains:
                 failures.append({"code": "CHAIN_MISSING", "message": f"missing referenced chain {rc}"})
             else:
                 j = (
@@ -652,17 +694,25 @@ def verify_target(
             for p in pins
         )
 
+    def is_pinned_name(ex: object) -> bool:
+        return isinstance(ex, str) and ex in pinned_names
+
     def is_retired_use(ln: dict[str, Any]) -> bool:
         ex = ln["obj"].get("examiner")
         for m in all_lines:
-            if m is ln or m["obj"].get("examiner") != ex or not m["sig_ok"]:
+            if (
+                m is ln
+                or m["obj"].get("examiner") != ex
+                or not m["sig_ok"]
+                or not m["form_ok"]
+            ):
                 continue
             b_m = broken_at.get(m["chain"])
             if (b_m is not None and m["seq"] >= b_m) or (
-                ex in pinned_names and not is_pinned(m)
+                is_pinned_name(ex) and not is_pinned(m)
             ):
                 continue
-            if ln["fp"] in (m["obj"].get("supersedes") or []):
+            if ln["fp"] in _list_field(m["obj"], "supersedes"):
                 if m["chain"] == ln["chain"]:
                     if m["seq"] < ln["seq"]:
                         return True
@@ -672,7 +722,7 @@ def verify_target(
 
     for ln in all_lines:
         ex = ln["obj"].get("examiner")
-        if ex in pinned_names and not is_pinned(ln):
+        if is_pinned_name(ex) and not is_pinned(ln):
             failures.append({"code": "KEY_NOT_PINNED", "message": f"{ex} {ln['fp']} not pinned at seq {ln['seq']}"})
         elif anchor_check and not is_pinned(ln):
             unanchored.append(f"{ex} {ln['fp']}")
@@ -735,6 +785,16 @@ def verify_target(
                         chosen = cand
                         break
             o = chosen["obj"]
+            b_ch = broken_at.get(chosen["chain"])
+            if (
+                not chosen["sig_ok"]
+                or not chosen["form_ok"]
+                or (b_ch is not None and b_ch <= chosen["seq"])
+                or is_retired_use(chosen)
+            ):
+                failures.append({"code": "INVALID_SIGNED_LINE", "message": f"{iid} deciding ledger line at chain {chosen['chain']} seq {chosen['seq']} is not trustworthy (forged signature, malformed, broken chain, or retired key)"})
+                item_verdicts.append({"id": iid, "status": "INVALID"})
+                continue
             if o.get("type") != kind:
                 failures.append({"code": "WRONG_CASE", "message": f"{iid} type mismatch"})
                 item_verdicts.append({"id": iid, "status": "WRONG_CASE"})
@@ -743,7 +803,7 @@ def verify_target(
                 failures.append({"code": "UNSIGNED_STATUS", "message": f"{iid} status {status} != {o.get('status_after')}"})
                 item_verdicts.append({"id": iid, "status": "UNSIGNED_STATUS"})
                 continue
-            vw = int(o.get("view", 1))
+            vw = o["view"]  # validated by _malformed_field (form_ok)
             cur_sha = hashlib.sha256(_signed_text(item, kind, vw).encode("utf-8")).hexdigest()
             if cur_sha != o.get("content_sha256"):
                 code = "ALTERED_AFTER_APPROVAL" if status == "APPROVED" else "UNSIGNED_STATUS"
@@ -775,11 +835,12 @@ def verify_target(
                     b_att = broken_at.get(att_ln["chain"])
                     if (
                         not att_ln["sig_ok"]
+                        or not att_ln["form_ok"]
                         or (b_att is not None and b_att <= att_ln["seq"])
                         or is_retired_use(att_ln)
                     ):
                         continue
-                    att_vw = int(att_ln["obj"].get("view", 3))
+                    att_vw = att_ln["obj"]["view"]  # validated (form_ok)
                     att_sha = hashlib.sha256(_signed_text(item, kind, att_vw).encode("utf-8")).hexdigest()
                     if precedes(att_ln, chosen) and att_sha != att_ln["obj"].get("content_sha256"):
                         continue
@@ -798,6 +859,13 @@ def verify_target(
                     elif ex_peer not in peer_attestors:
                         peer_attestors.append(ex_peer)
             if peer_failed:
+                continue
+            if status != "APPROVED" and any(
+                m["obj"].get("decision") == "attest" and not precedes(m, chosen)
+                for m in mine
+            ):
+                failures.append({"code": "UNSIGNED_STATUS", "message": f"{iid} peer co-signature on an item that is {status}, not APPROVED"})
+                item_verdicts.append({"id": iid, "status": "UNSIGNED_STATUS"})
                 continue
             iv_status = (
                 "UNANCHORED"
@@ -1023,13 +1091,29 @@ def main(argv: list[str] | None = None) -> int:
         help="Emit machine-readable JSON verification report",
     )
     args = parser.parse_args(argv)
-    code, summary = verify_target(
-        Path(args.target),
-        expect_keys=args.expect_key,
-        expect_heads=args.expect_head,
-        full_hash=args.full_hash,
-        strict_anchors=args.strict_anchors,
-    )
+    try:
+        code, summary = verify_target(
+            Path(args.target),
+            expect_keys=args.expect_key,
+            expect_heads=args.expect_head,
+            full_hash=args.full_hash,
+            strict_anchors=args.strict_anchors,
+        )
+    except Exception as e:  # fail closed on hostile input: never VALID, no traceback
+        code = 2
+        summary = {
+            "case_id": "",
+            "exit_code": code,
+            "chains": {},
+            "items": [],
+            "failures": [
+                {
+                    "code": "VERIFIER_ERROR",
+                    "message": f"verification aborted on malformed input: {type(e).__name__}: {e}",
+                }
+            ],
+            "after_head": [],
+        }
     if args.as_json:
         print(json.dumps(summary, indent=2, sort_keys=True))
     else:

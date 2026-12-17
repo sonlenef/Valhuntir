@@ -694,6 +694,12 @@ if ($gatewayUnread -and ($gatewayUrl -isnot [string] -or $gatewayUrl -cne $Sift)
     Write-Warn "The gateway's join reply gives its address as $(Show-Text $gatewayUrl), which this installer can't read. Using $Sift, the address you joined through."
     $gatewayUrl = $Sift
 }
+# Joined over HTTPS, the reply's address is never taken at another scheme: plain
+# HTTP would carry the gateway token in clear (as vhir join refuses it)
+if ($gatewayUrl -ne $Sift -and $Sift -like 'https://*' -and $gatewayUrl -notlike 'https://*') {
+    Write-Warn "Refusing the gateway's downgraded address $(Show-Text $gatewayUrl) from its join reply (not https, as the address you joined through is). Using $Sift, the address you joined through."
+    $gatewayUrl = $Sift
+}
 if ($gatewayUrl -ne $Sift) {
     $answers = $false
     try { $u = [Uri]$gatewayUrl; $t = New-Object Net.Sockets.TcpClient; $answers = $t.ConnectAsync($u.DnsSafeHost, $u.Port).Wait(5000); $t.Close() } catch {}

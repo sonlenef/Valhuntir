@@ -41,9 +41,10 @@ def _read_gateway_config() -> dict:
         return {}
     try:
         with open(gateway_config) as f:
-            return yaml.safe_load(f) or {}
+            doc = yaml.safe_load(f)
     except Exception:
         return {}
+    return doc if isinstance(doc, dict) else {}
 
 
 def get_local_gateway_url() -> str:

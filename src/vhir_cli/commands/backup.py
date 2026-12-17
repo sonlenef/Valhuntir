@@ -1852,6 +1852,16 @@ def cmd_restore(args, identity: dict) -> None:
         )
         sys.exit(1)
     cases_parent = target_dir.parent
+    # The restore target itself is never a symbolic link or reparse point
+    # (dangling or not): it is never followed, replaced or written through.
+    if is_reparse_or_symlink(target_dir):
+        print(
+            f"Error: restore target {target_dir} is a symbolic link (or reparse "
+            "point); refusing to follow or replace it. Nothing was written.\n"
+            "Remove the link or choose a different --target.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     # A folder a PARTIAL restore left is never resumed or deleted
     partial = _partial(target_dir)
     if partial is not None:
@@ -2096,6 +2106,17 @@ def cmd_restore(args, identity: dict) -> None:
             f"Then re-run: vhir restore {backup_path} --target {target_dir}",
             file=sys.stderr,
         )
+        sys.exit(1)
+    except FileExistsError:
+        print(
+            f"Error: {target_dir} (or a non-directory in its parent path) appeared "
+            "while restoring; refusing to write through or replace it.\n"
+            "Remove it or choose a different --target, then re-run restore.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    except OSError as e:
+        print(f"Error: Cannot create {target_dir}: {e}", file=sys.stderr)
         sys.exit(1)
 
     # Write restore marker

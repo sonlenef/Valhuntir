@@ -1322,6 +1322,26 @@ def verify_case(
                 if v.status == "VALID" and peer_names and not unanchored_peers:
                     peer_note = f"peer-attested by {', '.join(peer_names)}"
                     v.label = f"{v.label}; {peer_note}" if v.label else peer_note
+            elif attest_lines and status != "APPROVED":
+                # A co-signature asserts APPROVED; on an item that is not APPROVED
+                # it must be causally superseded by the latest primary decision.
+                stray = [
+                    att
+                    for att in attest_lines
+                    if line is None or not order.before(att, line)
+                ]
+                if stray:
+                    att0 = stray[0]
+                    keep_view = v.view
+                    v = ItemVerdict(
+                        item_id,
+                        kind,
+                        "UNSIGNED_STATUS",
+                        f"peer co-signature by {att0.obj.get('examiner')} {att0.fp} "
+                        f"(chain {att0.chain} seq {att0.seq}) on an item that is "
+                        f"{status}, not APPROVED",
+                    )
+                    v.view = keep_view
             raw_source = line.obj.get("coupled_from") if line else None
             if v.status == "VALID" and isinstance(raw_source, str) and raw_source:
                 cascade_sources[item_id] = raw_source

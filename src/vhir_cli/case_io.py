@@ -559,6 +559,24 @@ def load_todos(case_dir: Path) -> list[dict]:
         return []
 
 
+def _check_todo_entries(records: list[dict], advice: str) -> None:
+    """Raise `CaseError` (ending with `advice`) on an entry whose `todo_id` is
+    not a non-empty string or whose `notes` is not a list of objects."""
+    for item in records:
+        tid = item.get("todo_id")
+        if not isinstance(tid, str) or not tid.strip():
+            raise CaseError(
+                f"todos.json holds an entry missing a valid 'todo_id'; {advice}"
+            )
+        notes = item.get("notes")
+        if notes is not None and (
+            not isinstance(notes, list) or not all(isinstance(n, dict) for n in notes)
+        ):
+            raise CaseError(
+                f"todos.json entry {tid!r} holds malformed 'notes'; {advice}"
+            )
+
+
 def load_todos_strict(case_dir: Path) -> list[dict]:
     """Load and validate `todos.json` for CLI display/status commands, raising
     `CaseError` on corrupt JSON/UTF-8, non-dict entries, or missing `todo_id`."""
@@ -567,26 +585,15 @@ def load_todos_strict(case_dir: Path) -> list[dict]:
         return []
     if rf.why:
         raise CaseError(f"todos.json {rf.why}; repair or restore todos.json.")
-    for item in rf.records:
-        tid = item.get("todo_id")
-        if not isinstance(tid, str) or not tid.strip():
-            raise CaseError(
-                "todos.json holds an entry missing a valid 'todo_id'; repair or restore todos.json."
-            )
-        notes = item.get("notes")
-        if notes is not None and (
-            not isinstance(notes, list) or not all(isinstance(n, dict) for n in notes)
-        ):
-            raise CaseError(
-                f"todos.json entry {tid!r} holds malformed 'notes'; repair or restore todos.json."
-            )
+    _check_todo_entries(rf.records, "repair or restore todos.json.")
     return rf.records
 
 
 def load_todos_for_mutation(case_dir: Path) -> list[dict]:
     """Load `todos.json` for a write operation (`add`, `complete`, `update`),
     refusing corrupt or malformed files instead of overwriting them with `[]`
-    (`M-HIGH-09` / `REL-01`)."""
+    (`M-HIGH-09` / `REL-01`), and refusing entries with a non-string `todo_id`
+    or malformed `notes` instead of crashing on them."""
     rf = read_record_file(Path(case_dir) / "todos.json")
     if rf.absent or rf.why == EMPTY_FILE:
         return []
@@ -594,6 +601,9 @@ def load_todos_for_mutation(case_dir: Path) -> list[dict]:
         raise CaseError(
             f"todos.json {rf.why}; refusing to overwrite it. Repair or restore todos.json first."
         )
+    _check_todo_entries(
+        rf.records, "refusing to overwrite it. Repair or restore todos.json first."
+    )
     return rf.records
 
 
