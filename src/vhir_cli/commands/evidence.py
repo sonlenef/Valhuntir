@@ -30,13 +30,14 @@ from vhir_cli._platform import O_NONBLOCK
 from vhir_cli.approval_auth import require_tty_confirmation
 from vhir_cli.atomic_io import append_jsonl_line
 from vhir_cli.case_io import (
+    KEPT,
     CaseError,
     case_lines,
     get_case_dir,
     open_regular,
     read_regular,
 )
-from vhir_cli.display import display_safe
+from vhir_cli.display import display_safe, one_line
 from vhir_cli.display import lines as indent_lines
 from vhir_cli.evidence_registry import (
     JOB_ENDED,
@@ -515,20 +516,45 @@ def _verify_single(case_dir: Path, entry: dict, hasher) -> tuple[dict, bool]:
 
 
 def _outputs_of(case_dir: Path, entry: dict) -> list[tuple[str, str]]:
-    out = [(str(case_dir / o["sift_path"]) if o.get("sift_path") else o.get("path"),
-            o.get("sha256")) for o in entry.get("outputs") or [] if isinstance(o, dict)]  # fmt: skip
+    if not isinstance(entry, dict):
+        raise TypeError("audit entry is not an object")
+    raw_outputs = entry.get("outputs")
+    if raw_outputs is not None and not isinstance(raw_outputs, list):
+        raise TypeError("audit entry 'outputs' is not a list")
+    out: list[tuple[Any, Any]] = []
+    for o in raw_outputs if isinstance(raw_outputs, list) else []:
+        if not isinstance(o, dict):
+            continue
+        s_path = o.get("sift_path")
+        if s_path is not None and not isinstance(s_path, str):
+            raise TypeError("audit output 'sift_path' is not text")
+        out.append(
+            (
+                str(case_dir / s_path) if s_path else o.get("path"),
+                o.get("sha256"),
+            )
+        )
     raw_rs = entry.get("result_summary")
     rs: dict[str, Any] = raw_rs if isinstance(raw_rs, dict) else {}
+    raw_files = rs.get("output_files")
+    if raw_files is not None and not isinstance(raw_files, list):
+        raise TypeError("audit result_summary 'output_files' is not a list")
+    raw_shas = rs.get("output_sha256s")
+    if raw_shas is not None and not isinstance(raw_shas, list):
+        raise TypeError("audit result_summary 'output_sha256s' is not a list")
     out += list(
         zip(
-            rs.get("output_files") or [],
-            rs.get("output_sha256s") or [],
+            raw_files if isinstance(raw_files, list) else [],
+            raw_shas if isinstance(raw_shas, list) else [],
             strict=False,
         )
     )
     out.append((rs.get("output_file"), rs.get("output_sha256")))
-    return [(os.path.realpath(p), h) for p, h in out if isinstance(p, str)
-            and os.path.isabs(p) and isinstance(h, str)]  # fmt: skip
+    return [
+        (os.path.realpath(p), h)
+        for p, h in out
+        if isinstance(p, str) and os.path.isabs(p) and isinstance(h, str)
+    ]
 
 
 def _absolute(path):
@@ -870,6 +896,13 @@ def cmd_register_evidence(args, identity: dict) -> None:
     except ValueError as e:
         print(f"Error: {indent_lines(str(e), '  ')}", file=sys.stderr)
         sys.exit(1)
+    except TypeError as e:
+        print(
+            f"Error: Audit trail contains malformed output records ({one_line(e)}); "
+            f"nothing was registered. {KEPT}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     except OSError as e:
         print(f"Failed to write evidence registry: {indent_lines(str(e), '  ')}",
               file=sys.stderr)  # fmt: skip
@@ -927,8 +960,18 @@ def list_evidence_data(case_dir) -> dict:
     if not reg_file.exists():
         return {"evidence": [], "registry_exists": False}
 
-    registry = json.loads(read_regular(reg_file).decode("utf-8"))
-    files = [_listed(case_dir, e) for e in registry.get("files", [])]
+    raw_text = read_regular(reg_file).decode("utf-8")
+    if not raw_text.strip():
+        return {"evidence": [], "registry_exists": True}
+    registry = json.loads(raw_text)
+    if not isinstance(registry, dict):
+        raise ValueError("evidence.json must contain a JSON object")
+    raw_files = registry.get("files", [])
+    if not isinstance(raw_files, list) or not all(
+        isinstance(e, dict) for e in raw_files
+    ):
+        raise ValueError("evidence.json 'files' must be a list of objects")
+    files = [_listed(case_dir, e) for e in raw_files]
     return {"evidence": files, "registry_exists": True}
 
 
@@ -942,7 +985,7 @@ def cmd_list_evidence(args, identity: dict) -> None:
 
     try:
         data = list_evidence_data(case_dir)
-    except (json.JSONDecodeError, OSError, UnicodeDecodeError) as e:
+    except (CaseError, ValueError, OSError, UnicodeDecodeError) as e:
         print(f"Failed to read evidence registry: {e}", file=sys.stderr)
         sys.exit(1)
 
@@ -956,7 +999,7 @@ def cmd_list_evidence(args, identity: dict) -> None:
         return
 
     shown = [display_safe(raw) for raw in files]  # for printing inline
-    by_texts = [registered_by_text(entry) for entry in shown]
+    by_texts = [one_line(registered_by_text(entry)) for entry in shown]
     width = max(15, *map(len, by_texts))
     print(f"{'#':<4} {'SHA256':<20} {'Registered By':<{width}} Path")
     print("-" * (width + 65))
@@ -965,15 +1008,20 @@ def cmd_list_evidence(args, identity: dict) -> None:
         if state:
             sha = "ERROR" if state == "ERROR" else "hashing"
         else:
-            sha = entry.get("sha256", "?")[:16] + "..."
-        path = entry.get("path", "?")
+            raw_sha = entry.get("sha256")
+            sha_s = one_line(raw_sha if raw_sha is not None else "?")
+            sha = (sha_s[:16] + "...") if raw_sha is not None else "?"
+        raw_path = entry.get("path")
+        path = one_line(raw_path if raw_path is not None else "?")
         print(f"{i:<4} {sha:<20} {by:<{width}} {path}")
         if entry.get("description"):
-            print(f"     Description: {indent_lines(raw['description'], ' ' * 18)}")
+            print(
+                f"     Description: {indent_lines(raw.get('description', ''), ' ' * 18)}"
+            )
         if state and entry.get("error"):
-            print(f"     Error: {entry['error']}")
+            print(f"     Error: {one_line(entry['error'])}")
         if state and entry.get("hint"):
-            print(f"     Note: {entry['hint']}")
+            print(f"     Note: {one_line(entry['hint'])}")
 
     print(f"\n{len(files)} evidence file(s) registered")
 
@@ -986,8 +1034,15 @@ def verify_evidence_data(case_dir, folder_hasher=None) -> dict:
     if not reg_file.exists():
         return {"results": [], "verified": 0, "modified": 0, "missing": 0, "errors": 0}
 
-    registry = json.loads(read_regular(reg_file).decode("utf-8"))
+    raw_text = read_regular(reg_file).decode("utf-8")
+    if not raw_text.strip():
+        return {"results": [], "verified": 0, "modified": 0, "missing": 0, "errors": 0}
+    registry = json.loads(raw_text)
+    if not isinstance(registry, dict):
+        raise ValueError("evidence.json must contain a JSON object")
     files = registry.get("files", [])
+    if not isinstance(files, list) or not all(isinstance(e, dict) for e in files):
+        raise ValueError("evidence.json 'files' must be a list of objects")
     if not files:
         return {"results": [], "verified": 0, "modified": 0, "missing": 0, "errors": 0}
 
@@ -996,7 +1051,9 @@ def verify_evidence_data(case_dir, folder_hasher=None) -> dict:
     completing: list[dict[str, Any]] = []
 
     for entry in files:
-        notes = [entry[k] for k in ("hash_note", "derivation_note") if entry.get(k)]
+        notes = [
+            one_line(entry[k]) for k in ("hash_note", "derivation_note") if entry.get(k)
+        ]
         mark = len(results)
         if entry.get("kind") == "folder":
             folder = _verify_folder(case_dir, entry, folder_hasher or _hash_each)
@@ -1004,8 +1061,25 @@ def verify_evidence_data(case_dir, folder_hasher=None) -> dict:
             for r in results[mark:] if notes else []:
                 r["notes"] = list(notes)
             continue
-        path = Path(entry.get("path", ""))
-        expected_hash = entry.get("sha256", "")
+        raw_exp = entry.get("sha256")
+        expected_hash = (
+            raw_exp
+            if isinstance(raw_exp, str)
+            else ("" if raw_exp is None else one_line(raw_exp))
+        )
+        raw_path = entry.get("path")
+        if not isinstance(raw_path, str) or not raw_path or "\x00" in raw_path:
+            results.append(
+                {
+                    "path": "?" if raw_path is None else one_line(raw_path),
+                    "status": "ERROR",
+                    "expected_hash": expected_hash,
+                    "actual_hash": None,
+                    "error": "invalid or missing evidence path in registry",
+                }
+            )
+            continue
+        path = Path(raw_path)
 
         if not path.exists():
             results.append(
@@ -1022,7 +1096,7 @@ def verify_evidence_data(case_dir, folder_hasher=None) -> dict:
         if folder_hasher is not None or pending_job:
             known = {}
             if folder_hasher is None:
-                known = _unfinished(case_dir, entry.get("path", ""), pending_job)
+                known = _unfinished(case_dir, raw_path, pending_job)
             result, done = _verify_single(
                 case_dir, entry, folder_hasher or _job_result(pending_job)
             )
@@ -1088,8 +1162,16 @@ def verify_evidence_data(case_dir, folder_hasher=None) -> dict:
                 r.update(status="MODIFIED", expected_hash=kept_sha)
                 r["notes"] = [f"another verify completed it first with {kept_sha}; "
                               f"these bytes hash to {r['actual_hash']}"]  # fmt: skip
-    file_notes = {str(Path(e.get("path", ""))): [e[k] for k in ("hash_note", "derivation_note")
-                  if e.get(k)] for e in files if e.get("kind") != "folder"}  # fmt: skip
+    file_notes = {
+        str(Path(p)): [
+            one_line(e[k]) for k in ("hash_note", "derivation_note") if e.get(k)
+        ]
+        for e in files
+        if e.get("kind") != "folder"
+        and isinstance(p := e.get("path"), str)
+        and p
+        and "\x00" not in p
+    }
     for r in results:
         for note in file_notes.get(r["path"], []):
             if note not in r.setdefault("notes", []):
@@ -1117,8 +1199,11 @@ def _write_changed(case_dir: Path, changed: list[dict]) -> dict[str, str]:
     stored: dict[str, str] = {}
     with _registry_lock(case_dir):
         registry = json.loads(read_regular(reg_file).decode("utf-8"))
-        files = registry.get("files", [])
+        raw_files = registry.get("files") if isinstance(registry, dict) else None
+        files = raw_files if isinstance(raw_files, list) else []
         for i, e in enumerate(files):
+            if not isinstance(e, dict):
+                continue
             mine = ours.get(e.get("path"))
             if mine is None or e.get("kind") == "folder":
                 continue
@@ -1133,7 +1218,13 @@ def _write_changed(case_dir: Path, changed: list[dict]) -> dict[str, str]:
 def _verify_folder(case_dir: Path, entry: dict, hasher) -> list[dict]:
     rows = _manifest_rows(case_dir, entry)
     if rows is None:
-        return [{"path": entry.get("path", ""), "status": "ERROR", "expected_hash": "",
+        raw_p = entry.get("path")
+        folder_p = (
+            raw_p
+            if isinstance(raw_p, str)
+            else ("?" if raw_p is None else one_line(raw_p))
+        )
+        return [{"path": folder_p, "status": "ERROR", "expected_hash": "",
                  "actual_hash": None,
                  "error": "its manifest is missing or changed since registration"}]  # fmt: skip
     base = case_dir.resolve()
@@ -1167,8 +1258,14 @@ def cmd_verify_evidence(args, identity: dict) -> None:
 
     try:
         data = verify_evidence_data(case_dir)
-    except (json.JSONDecodeError, OSError, UnicodeDecodeError) as e:
+    except (CaseError, ValueError, OSError, UnicodeDecodeError) as e:
         print(f"Failed to read evidence registry: {e}", file=sys.stderr)
+        sys.exit(1)
+    except TypeError as e:
+        print(
+            f"Error: Audit trail contains malformed output records ({one_line(e)}). {KEPT}",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
     results = data["results"]
@@ -1181,16 +1278,17 @@ def cmd_verify_evidence(args, identity: dict) -> None:
 
     for raw in results:
         r = display_safe(raw)  # for printing inline
-        print(f"{r['status']:<12} {r['path']}")
+        print(f"{one_line(r.get('status', '?')):<12} {one_line(r.get('path', '?'))}")
         if raw["status"] == "MODIFIED":
-            print(f"             Expected: {r['expected_hash']}")
-            print(f"             Actual:   {r['actual_hash']}")
+            print(f"             Expected: {one_line(r.get('expected_hash') or '?')}")
+            print(f"             Actual:   {one_line(r.get('actual_hash') or '?')}")
         elif raw["status"] == "ERROR" and raw.get("error"):
-            print(f"             Error: {r['error']}")
+            print(f"             Error: {one_line(r['error'])}")
         elif raw["status"] == "PENDING" and raw.get("hint"):
-            print(f"             Note: {r['hint']}")
-        for note in r.get("notes") or []:
-            print(f"             WARNING: {note}")
+            print(f"             Note: {one_line(r['hint'])}")
+        raw_notes = r.get("notes")
+        for note in raw_notes if isinstance(raw_notes, list) else []:
+            print(f"             WARNING: {one_line(note)}")
 
     print(
         f"\n{data['verified']} verified, {data['modified']} MODIFIED, {data['missing']} missing, {data['errors']} errors"
@@ -1221,7 +1319,7 @@ def cmd_evidence_log(args, identity: dict) -> None:
 
     path_filter = getattr(args, "path_filter", None)
 
-    entries = []
+    entries: list[dict[str, Any]] = []
     try:
         with open_regular(log_file) as fh:
             for line in fh:
@@ -1230,15 +1328,21 @@ def cmd_evidence_log(args, identity: dict) -> None:
                     continue
                 try:
                     entry = json.loads(line)
-                    entries.append(entry)
                 except json.JSONDecodeError:
                     continue
-    except (CaseError, OSError) as err:
-        print(f"Failed to read evidence access log: {err}", file=sys.stderr)
+                if isinstance(entry, dict):
+                    entries.append(entry)
+    except (CaseError, OSError, UnicodeDecodeError) as err:
+        print(f"Failed to read evidence access log: {one_line(err)}", file=sys.stderr)
         sys.exit(1)
 
     if path_filter:
-        entries = [x for x in entries if path_filter in x.get("detail", "")]
+        entries = [
+            x
+            for x in entries
+            if path_filter
+            in str(x.get("detail") if x.get("detail") is not None else "")
+        ]
 
     if not entries:
         print("No evidence access log entries found.")
@@ -1248,10 +1352,20 @@ def cmd_evidence_log(args, identity: dict) -> None:
     print("-" * 80)
     for raw_item in entries:
         shown_item = display_safe(raw_item)
-        ts = shown_item.get("ts", "?")[:19]
-        action = shown_item.get("action", "?")
-        examiner = shown_item.get("examiner", "?")
-        detail = shown_item.get("detail", "")
+        ts = one_line(
+            shown_item.get("ts") if shown_item.get("ts") is not None else "?"
+        )[:19]
+        action = one_line(
+            shown_item.get("action") if shown_item.get("action") is not None else "?"
+        )
+        examiner = one_line(
+            shown_item.get("examiner")
+            if shown_item.get("examiner") is not None
+            else "?"
+        )
+        detail = one_line(
+            shown_item.get("detail") if shown_item.get("detail") is not None else ""
+        )
         if len(detail) > 80:
             detail = detail[:77] + "..."
         print(f"{ts:<22} {action:<10} {examiner:<12} {detail}")

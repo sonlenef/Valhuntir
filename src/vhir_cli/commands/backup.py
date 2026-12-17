@@ -39,6 +39,7 @@ from vhir_cli.case_io import (
     get_case_dir,
     load_case_meta,
 )
+from vhir_cli.display import one_line
 from vhir_cli.identity import valid_name
 from vhir_cli.verification import VERIFICATION_DIR
 
@@ -689,10 +690,14 @@ def _reason(err: OSError) -> str:
 
 def _print_skipped(skipped) -> None:
     """List the paths left out when the backup was made (in its manifest)."""
-    if skipped:
-        print(f"  Skipped when backed up: {len(skipped)} path(s), not in the backup:")
-        for s in skipped:
-            print(f"    SKIPPED: {s.get('path')} ({s.get('reason')})")
+    if isinstance(skipped, list) and skipped:
+        rows = [s for s in skipped if isinstance(s, dict)]
+        if rows:
+            print(f"  Skipped when backed up: {len(rows)} path(s), not in the backup:")
+            for s in rows:
+                print(
+                    f"    SKIPPED: {one_line(s.get('path'))} ({one_line(s.get('reason'))})"
+                )
 
 
 def _reserve_dir(dest: Path, name: str) -> Path:
@@ -820,13 +825,15 @@ def sha256_file(path: Path) -> str:
 
 def human_size(nbytes: int) -> str:
     """Format byte count for display."""
+    if not isinstance(nbytes, (int, float)) or isinstance(nbytes, bool) or nbytes < 0:
+        return "? B"
     if nbytes >= 1_000_000_000:
         return f"{nbytes / 1_000_000_000:.1f} GB"
     if nbytes >= 1_000_000:
         return f"{nbytes / 1_000_000:.1f} MB"
     if nbytes >= 1_000:
         return f"{nbytes / 1_000:.0f} KB"
-    return f"{nbytes} B"
+    return f"{int(nbytes)} B"
 
 
 def _registered_paths(case_dir: Path, folders: set | None = None) -> set[str]:
@@ -1603,13 +1610,53 @@ def _read_manifest(backup_path: Path) -> tuple[dict, str]:
             {},
             f"Backup manifest version {v} is not supported (vhir reads version 1).",
         )
-    case_id, files = m.get("case_id"), m.get("files")
-    if not isinstance(case_id, str) or not case_id or not m.get("source"):
+    case_id, source, files = m.get("case_id"), m.get("source"), m.get("files")
+    if (
+        not isinstance(case_id, str)
+        or not case_id
+        or not isinstance(source, str)
+        or not source.strip()
+        or "\x00" in source
+    ):
         return {}, "manifest missing case_id or source."
     try:
         _validate_case_id(case_id)
     except CaseError as e:
         return {}, f"the backup's case_id can't be used: {e}."
+    tb = m.get("total_bytes")
+    if tb is not None and (not isinstance(tb, int) or isinstance(tb, bool) or tb < 0):
+        return {}, "manifest total_bytes must be a non-negative integer."
+    pe = m.get("password_examiners")
+    if pe is not None and (
+        not isinstance(pe, list) or not all(isinstance(x, str) for x in pe)
+    ):
+        return {}, "manifest password_examiners must be a list of strings."
+    snap = m.get("opensearch_snapshot")
+    if snap is not None or (
+        "opensearch_snapshot" in m and m.get("includes_opensearch")
+    ):
+        if not isinstance(snap, dict):
+            return {}, "manifest opensearch_snapshot must be an object."
+        for k in ("index_count", "total_docs"):
+            v_num = snap.get(k)
+            if v_num is not None and (
+                not isinstance(v_num, int) or isinstance(v_num, bool) or v_num < 0
+            ):
+                return (
+                    {},
+                    f"manifest opensearch_snapshot.{k} must be a non-negative integer.",
+                )
+        os_ver = snap.get("opensearch_version")
+        if os_ver is not None and not isinstance(os_ver, str):
+            return (
+                {},
+                "manifest opensearch_snapshot.opensearch_version must be a string.",
+            )
+    sk = m.get("skipped")
+    if sk is not None and (
+        not isinstance(sk, list) or not all(isinstance(x, dict) for x in sk)
+    ):
+        return {}, "manifest skipped must be a list of objects."
     if not isinstance(files, list) or not files:
         return {}, "the manifest lists no files."
     for entry in files:
@@ -1822,16 +1869,32 @@ def cmd_restore(args, identity: dict) -> None:
     case_id, source_path = manifest["case_id"], manifest["source"]
 
     # Show backup summary
-    print(f"\nBackup: {case_id} ({manifest.get('timestamp', '?')})")
-    print(f"  Source:       {source_path}")
-    print(f"  Files:        {manifest.get('file_count', '?')}")
-    print(f"  Size:         {human_size(manifest.get('total_bytes', 0))}")
+    print(f"\nBackup: {case_id} ({one_line(manifest.get('timestamp', '?'))})")
+    print(f"  Source:       {one_line(source_path)}")
+    print(f"  Files:        {one_line(manifest.get('file_count', '?'))}")
+    raw_tb = manifest.get("total_bytes")
+    tb_val = (
+        raw_tb
+        if isinstance(raw_tb, int) and not isinstance(raw_tb, bool) and raw_tb >= 0
+        else 0
+    )
+    print(f"  Size:         {human_size(tb_val)}")
     if manifest.get("includes_opensearch"):
-        snap = manifest.get("opensearch_snapshot", {})
-        print(
-            f"  OpenSearch:   {snap.get('index_count', 0)} indices, "
-            f"{snap.get('total_docs', 0):,} docs"
+        raw_snap = manifest.get("opensearch_snapshot")
+        snap = raw_snap if isinstance(raw_snap, dict) else {}
+        idx_c = (
+            snap["index_count"]
+            if isinstance(snap.get("index_count"), int)
+            and not isinstance(snap.get("index_count"), bool)
+            else 0
         )
+        doc_c = (
+            snap["total_docs"]
+            if isinstance(snap.get("total_docs"), int)
+            and not isinstance(snap.get("total_docs"), bool)
+            else 0
+        )
+        print(f"  OpenSearch:   {idx_c} indices, {doc_c:,} docs")
     else:
         print("  OpenSearch:   not included")
     if manifest.get("includes_verification_ledger"):
@@ -1907,7 +1970,8 @@ def cmd_restore(args, identity: dict) -> None:
     # and its indices are renamed into it; restored in its own place, it
     # keeps both, and its indices must not still exist. Checked before
     # anything is written or removed.
-    snap_info = manifest.get("opensearch_snapshot") or {}
+    raw_si = manifest.get("opensearch_snapshot")
+    snap_info = raw_si if isinstance(raw_si, dict) else {}
     # A copy only while the folder it was backed up from still holds the
     # case: restored after the original is gone, it is the case, and keeps
     # its identity (and can sign)
@@ -1990,7 +2054,8 @@ def cmd_restore(args, identity: dict) -> None:
                 sys.exit(1)
 
         # Version check
-        backup_version = snap_info.get("opensearch_version", "")
+        raw_bv = snap_info.get("opensearch_version", "")
+        backup_version = raw_bv if isinstance(raw_bv, str) else ""
         if backup_version:
             try:
                 info = get_client().info()
@@ -2144,7 +2209,10 @@ def cmd_restore(args, identity: dict) -> None:
     # The declared ledger, hashes and snapshot stay out of the case directory
     # (hash material is kept from the LLM); they're installed or used from
     # the backup.
-    pw_names = manifest.get("password_examiners") or []
+    raw_pe = manifest.get("password_examiners")
+    pw_names = (
+        [x for x in raw_pe if isinstance(x, str)] if isinstance(raw_pe, list) else []
+    )
 
     from vhir_cli import case_copies
 
@@ -2382,11 +2450,21 @@ def cmd_restore(args, identity: dict) -> None:
         sys.exit(1)
 
     if "indices" in want and "indices" not in failed:
-        snap = manifest.get("opensearch_snapshot", {})
-        print(
-            f"  OpenSearch: {snap.get('index_count', 0)} indices, "
-            f"{snap.get('total_docs', 0):,} docs"
+        raw_snap = manifest.get("opensearch_snapshot")
+        snap = raw_snap if isinstance(raw_snap, dict) else {}
+        idx_c = (
+            snap["index_count"]
+            if isinstance(snap.get("index_count"), int)
+            and not isinstance(snap.get("index_count"), bool)
+            else 0
         )
+        doc_c = (
+            snap["total_docs"]
+            if isinstance(snap.get("total_docs"), int)
+            and not isinstance(snap.get("total_docs"), bool)
+            else 0
+        )
+        print(f"  OpenSearch: {idx_c} indices, {doc_c:,} docs")
     elif manifest.get("includes_opensearch"):
         print("  OpenSearch: not restored (skipped or failed)")
     else:
@@ -2443,8 +2521,6 @@ def _merge_keys(case_dir: Path) -> None:
         {(str(k.get("examiner")), str(k.get("fingerprint"))) for k in record["keys"]}
     )
     if carried:  # every key the case carries, held here already or not; once each
-        from vhir_cli.display import one_line
-
         print("  Signing keys in the restored case:")
         for examiner, fp in carried:
             print(f"    {one_line(examiner)} {one_line(fp)}")
@@ -2465,7 +2541,11 @@ def _merge_keys(case_dir: Path) -> None:
 def _is_control(manifest: dict, rel: str) -> bool:
     """A backup file restore installs or reads from the backup, never copies
     into the case: the 0.6 ledger, a 0.6 password file, the snapshot."""
-    names = {f"passwords/{ex}.json" for ex in manifest.get("password_examiners") or []}
+    raw_pe = manifest.get("password_examiners")
+    pe_list = (
+        [ex for ex in raw_pe if isinstance(ex, str)] if isinstance(raw_pe, list) else []
+    )
+    names = {f"passwords/{ex}.json" for ex in pe_list}
     if manifest.get("includes_verification_ledger"):
         names.add(f"verification/{manifest['case_id']}.jsonl")
     snapshot = bool(manifest.get("includes_opensearch"))

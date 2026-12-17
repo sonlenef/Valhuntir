@@ -188,11 +188,16 @@ def _report_iocs(
         for name in ("findings.json", "iocs.json"):
             if name in files:
                 records += [(_KEY[name], i) for i in files[name].records]
+    raw_vf = view.get("findings")
     findings = [
-        *(view.get("findings") or []),
+        *(raw_vf if isinstance(raw_vf, list) else []),
         *(i for k, i in records if k == "findings"),
     ]
-    iocs = [*(view.get("iocs") or []), *(i for k, i in records if k == "iocs")]
+    raw_vi = view.get("iocs")
+    iocs = [
+        *(raw_vi if isinstance(raw_vi, list) else []),
+        *(i for k, i in records if k == "iocs"),
+    ]
     kept: set[str] = set()
 
     walked = [
@@ -404,7 +409,14 @@ def _status_counts(items: list[dict]) -> dict[str, int]:
     """Count items by status."""
     counts: dict[str, int] = {}
     for item in items:
-        status = item.get("status", "UNKNOWN")
+        if not isinstance(item, dict):
+            continue
+        raw = item.get("status")
+        status = (
+            raw
+            if isinstance(raw, str) and raw
+            else ("UNKNOWN" if raw is None else one_line(raw))
+        )
         counts[status] = counts.get(status, 0) + 1
     return counts
 
@@ -568,8 +580,18 @@ def _report_timeline(
     lines.append(f"{'ID':<22} {'Status':<10} {'Timestamp':<22} Description")
     lines.append("-" * 90)
     for t in timeline:
-        tid = t.get("id", "?")
-        status = t.get("status", "?")
+        raw_tid = t.get("id")
+        tid = (
+            raw_tid
+            if isinstance(raw_tid, str)
+            else ("?" if raw_tid is None else str(raw_tid))
+        )
+        raw_st = t.get("status")
+        status = (
+            raw_st
+            if isinstance(raw_st, str)
+            else ("?" if raw_st is None else str(raw_st))
+        )
         ts = display_instant(t.get("timestamp"))
         desc = text_of(t.get("description"))
         if len(desc) > 35:
@@ -660,9 +682,18 @@ def _report_findings(
         return f"Findings: {UNREADABLE}"
     findings = snap["findings"]
 
-    by_id = {f["id"]: f for f in findings if "id" in f}
+    by_id = {
+        f["id"]: f
+        for f in findings
+        if isinstance(f, dict) and isinstance(f.get("id"), str) and f["id"]
+    }
     view = snap["view"]
-    unverified = {n["id"]: n["status"] for n in view["not_verified"]}
+    raw_nv = view.get("not_verified")
+    unverified = {
+        n["id"]: n.get("status", "?")
+        for n in (raw_nv if isinstance(raw_nv, list) else [])
+        if isinstance(n, dict) and isinstance(n.get("id"), str) and n["id"]
+    }
     found = []
     missing = []
     for fid in requested_ids:

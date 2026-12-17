@@ -70,6 +70,12 @@ def _read_registry(reg_file: Path) -> dict[str, Any]:
             parsed = json.loads(text)
             if not isinstance(parsed, dict):
                 raise ValueError("evidence.json must contain a JSON object")
+            raw_files = parsed.get("files", [])
+            if not isinstance(raw_files, list) or not all(
+                isinstance(e, dict) for e in raw_files
+            ):
+                raise ValueError("evidence.json 'files' must be a list of objects")
+            parsed.setdefault("files", [])
             registry = parsed
     except CaseError as e:
         raise ValueError(f"{e} Nothing was registered.") from e
@@ -184,7 +190,11 @@ def registered_entry_for(
         return None
     real = os.path.realpath(path)
     raw_entries = registry.get("files", []) if isinstance(registry, dict) else []
-    entries = [e for e in raw_entries if isinstance(e, dict)]
+    entries = [
+        e
+        for e in (raw_entries if isinstance(raw_entries, list) else [])
+        if isinstance(e, dict)
+    ]
     for entry in entries:
         if entry.get("kind") != "folder" and entry.get("path") == real:
             return entry

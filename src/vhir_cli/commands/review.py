@@ -21,6 +21,7 @@ from pathlib import Path
 
 from vhir_cli.audit_log import _backend_audit_file, load_audit_entries
 from vhir_cli.case_io import (
+    KEPT,
     CaseError,
     _at_or_after,
     _at_or_before,
@@ -586,12 +587,15 @@ def _show_evidence(case_dir: Path) -> None:
 
     for raw in evidence:
         e = display_safe(raw)  # for printing inline
-        print(f"\n  {e.get('path', '?')}")
-        print(f"    SHA256: {_hash_shown(case_dir, raw)}")
-        print(f"    Description: {indent_lines(raw.get('description', ''), ' ' * 17)}")
-        print(
-            f"    Registered: {e.get('registered_at', '?')} by {registered_by_text(e)}"
+        path_s = one_line(e.get("path") if e.get("path") is not None else "?")
+        desc_raw = raw.get("description") if raw.get("description") is not None else ""
+        reg_at = one_line(
+            e.get("registered_at") if e.get("registered_at") is not None else "?"
         )
+        print(f"\n  {path_s}")
+        print(f"    SHA256: {one_line(_hash_shown(case_dir, raw))}")
+        print(f"    Description: {indent_lines(desc_raw, ' ' * 17)}")
+        print(f"    Registered: {reg_at} by {one_line(registered_by_text(e))}")
 
     access_log = case_dir / "evidence_access.jsonl"
     if access_log.exists():
@@ -611,19 +615,41 @@ def _show_evidence(case_dir: Path) -> None:
                         continue
                     entry = display_safe(entry)  # for printing inline
                     if isinstance(entry, dict):
-                        print(
-                            f"  {one_line(entry.get('ts', '?'))} | {one_line(entry.get('action', '?'))} | {one_line(entry.get('path', '?'))} | {one_line(entry.get('examiner', '?'))}"
+                        ts_s = one_line(
+                            entry.get("ts") if entry.get("ts") is not None else "?"
                         )
-        except (CaseError, OSError) as e:
+                        act_s = one_line(
+                            entry.get("action")
+                            if entry.get("action") is not None
+                            else "?"
+                        )
+                        p_s = one_line(
+                            entry.get("path") if entry.get("path") is not None else "?"
+                        )
+                        ex_s = one_line(
+                            entry.get("examiner")
+                            if entry.get("examiner") is not None
+                            else "?"
+                        )
+                        print(f"  {ts_s} | {act_s} | {p_s} | {ex_s}")
+        except (CaseError, OSError, UnicodeDecodeError) as e:
             print(
-                f"  Warning: could not read evidence access log: {e}", file=sys.stderr
+                f"  Warning: could not read evidence access log: {one_line(e)}",
+                file=sys.stderr,
             )
 
 
 def _show_audit(case_dir: Path, limit: int) -> None:
     """Show audit trail entries from audit/ using unified Tier-1 audit_log reader."""
     want = limit if limit >= 1 else None
-    entries = load_audit_entries(case_dir, want, per_file_corrupt_warnings=True)
+    try:
+        entries = load_audit_entries(case_dir, want, per_file_corrupt_warnings=True)
+    except (TypeError, UnicodeDecodeError) as err:
+        print(
+            f"Error: Audit trail contains malformed data ({one_line(err)}). {KEPT}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     entries = entries[-limit:] if limit >= 1 else entries
 
     if not entries:
@@ -649,14 +675,36 @@ def _load_evidence(case_dir: Path) -> list[dict]:
     if not reg_file.exists():
         return []
     try:
-        data = json.loads(read_regular(reg_file).decode("utf-8"))
-        return data.get("files", []) if isinstance(data, dict) else []
+        raw_text = read_regular(reg_file).decode("utf-8")
+        if not raw_text.strip():
+            return []
+        data = json.loads(raw_text)
     except json.JSONDecodeError as e:
         print(f"Warning: evidence registry is corrupt: {e}", file=sys.stderr)
         return []
     except (CaseError, OSError, UnicodeDecodeError) as e:
         print(f"Warning: could not read evidence registry: {e}", file=sys.stderr)
         return []
+    if not isinstance(data, dict):
+        print(
+            "Warning: evidence registry is malformed (expected JSON object)",
+            file=sys.stderr,
+        )
+        return []
+    raw_files = data.get("files", [])
+    if not isinstance(raw_files, list):
+        print(
+            "Warning: evidence registry is malformed (expected 'files' list)",
+            file=sys.stderr,
+        )
+        return []
+    valid = [e for e in raw_files if isinstance(e, dict)]
+    if len(valid) != len(raw_files):
+        print(
+            "Warning: skipping malformed entries in evidence registry",
+            file=sys.stderr,
+        )
+    return valid
 
 
 import types as _types  # noqa: E402

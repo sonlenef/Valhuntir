@@ -568,8 +568,15 @@ def verify_target(
                 )
             elif isinstance(raw_chains, dict):
                 for cid, text in raw_chains.items():
-                    if isinstance(text, str):
-                        chains_raw[str(cid)] = [ln for ln in text.splitlines() if ln.strip()]
+                    if not isinstance(cid, str) or not cid or not isinstance(text, str):
+                        failures.append(
+                            {
+                                "code": "BUNDLE_UNREADABLE",
+                                "message": f"ledger.chains[{cid!r}] is not a string",
+                            }
+                        )
+                    else:
+                        chains_raw[cid] = [ln for ln in text.splitlines() if ln.strip()]
     elif target.is_dir():
         case_id = _read_case_id_from_yaml(target)
         for fname, kind in (

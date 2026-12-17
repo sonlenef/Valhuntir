@@ -16,7 +16,7 @@ from vhir_cli import audit_log
 from vhir_cli.audit_log import (
     _load_audit_entries,
 )
-from vhir_cli.case_io import get_case_dir, iter_jsonl_entries
+from vhir_cli.case_io import KEPT, get_case_dir, iter_jsonl_entries
 from vhir_cli.display import display_safe, one_line
 
 
@@ -43,7 +43,14 @@ def _audit_log(args) -> None:
         print("Error: --limit must be a positive integer.", file=sys.stderr)
         sys.exit(1)
 
-    entries = _load_audit_entries(case_dir, limit, mcp_filter, tool_filter)
+    try:
+        entries = _load_audit_entries(case_dir, limit, mcp_filter, tool_filter)
+    except (TypeError, UnicodeDecodeError) as err:
+        print(
+            f"Error: Audit trail contains malformed data ({one_line(err)}). {KEPT}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     entries = entries[-limit:]
 
     if not entries:
@@ -54,11 +61,11 @@ def _audit_log(args) -> None:
     print("-" * 100)
     for e in entries:
         e = display_safe(e)  # for printing inline
-        ts = e.get("ts", "?")[:19]
-        examiner = e.get("examiner", "?")
-        mcp = e.get("mcp", "?")
-        tool = e.get("tool", "?")
-        eid = e.get("audit_id", "")
+        ts = one_line(e.get("ts") if e.get("ts") is not None else "?")[:19]
+        examiner = one_line(e.get("examiner") if e.get("examiner") is not None else "?")
+        mcp = one_line(e.get("mcp") if e.get("mcp") is not None else "?")
+        tool = one_line(e.get("tool") if e.get("tool") is not None else "?")
+        eid = one_line(e.get("audit_id") if e.get("audit_id") is not None else "")
         print(f"{ts:<22} {examiner:<12} {mcp:<20} {tool:<25} {eid}")
 
     print(f"\nShowing {len(entries)} entries")
@@ -80,16 +87,36 @@ def audit_summary_data(case_dir) -> dict:
 
     def count(e) -> bool:
         nonlocal requested
-        mcp = e.get("mcp", "unknown")
+        raw_mcp = e.get("mcp", "unknown")
+        mcp = (
+            raw_mcp
+            if isinstance(raw_mcp, str)
+            else ("?" if raw_mcp is None else one_line(raw_mcp))
+        )
         hook = e.get("source") == "claude-code-hook"  # a call a client hook logged
         asked = hook and e.get("event") == "requested"
         if hook:
-            client = str(e.get("tool") or "Bash")
+            raw_client = e.get("tool")
+            client = (
+                raw_client
+                if isinstance(raw_client, str) and raw_client
+                else ("Bash" if not raw_client else one_line(raw_client))
+            )
             client = "Codex" if e.get("client") == "codex" else client
             tool = f"{client} (hook, requested)" if asked else f"{client} (hook)"
         else:
-            tool = e.get("tool", "unknown")
-        eid = e.get("audit_id", "")
+            raw_tool = e.get("tool", "unknown")
+            tool = (
+                raw_tool
+                if isinstance(raw_tool, str)
+                else ("?" if raw_tool is None else one_line(raw_tool))
+            )
+        raw_eid = e.get("audit_id", "")
+        eid = (
+            raw_eid
+            if isinstance(raw_eid, str)
+            else ("" if raw_eid is None else one_line(raw_eid))
+        )
         name = str(e.get("tool") or "").split("__", 2)
 
         if asked:
@@ -199,7 +226,14 @@ def _case_lookups(case_name: str):
 def _audit_summary(args) -> None:
     """CLI wrapper — prints formatted audit summary."""
     case_dir = get_case_dir(getattr(args, "case", None))
-    data = audit_summary_data(case_dir)
+    try:
+        data = audit_summary_data(case_dir)
+    except (TypeError, UnicodeDecodeError) as err:
+        print(
+            f"Error: Audit trail contains malformed data ({one_line(err)}). {KEPT}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
     if data["total_entries"] == 0:
         print("No audit entries found.")

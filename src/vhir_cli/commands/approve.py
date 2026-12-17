@@ -676,7 +676,12 @@ def _approval_lines(item: dict, checks: dict) -> list[str]:
     if checks.get("detail"):
         lines.append(f"  Checks: not applicable: {_safe(checks['detail'])}")
     if _is_finding_item(item) and not item.get("imported_from"):
-        arts = [a for a in item.get("artifacts") or [] if isinstance(a, dict)]
+        raw_arts = item.get("artifacts")
+        arts = [
+            a
+            for a in (raw_arts if isinstance(raw_arts, list) else [])
+            if isinstance(a, dict)
+        ]
         roots = {}
         for a in arts if item.get("provenance_schema") == 2 else []:
             for r in approval_checks.roots_of(a):
@@ -691,8 +696,9 @@ def _approval_lines(item: dict, checks: dict) -> list[str]:
             label, why = provenance_view.grade(item, a)
             if label != "FULL" or why:
                 lines.append(f"    [{n}] {_safe(provenance_view.grade_label(item, a))}")
-    for i in checks.get("items", []):
-        if i.get("status") == "failed":
+    raw_items = checks.get("items") if isinstance(checks, dict) else None
+    for i in raw_items if isinstance(raw_items, list) else []:
+        if isinstance(i, dict) and i.get("status") == "failed":
             lines.append(
                 f"  Check failed: {_safe(i.get('code', ''))} {_safe(i.get('subject', ''))}: "
                 f"{_safe(i.get('detail', ''))}"

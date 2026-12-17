@@ -83,7 +83,12 @@ def check_item(
     if kind not in ("finding", "timeline") or item.get("provenance_schema") != 2:
         return {"result": "not-applicable", "items": []}
 
-    artifacts = [a for a in item.get("artifacts") or [] if isinstance(a, dict)]
+    raw_arts = item.get("artifacts")
+    artifacts = [
+        a
+        for a in (raw_arts if isinstance(raw_arts, list) else [])
+        if isinstance(a, dict)
+    ]
     found: list[dict] = []
     roots: dict[tuple[str, str], dict] = {}
     for a in artifacts:
@@ -117,12 +122,14 @@ def check_item(
 
 
 def _links(artifacts: list[dict]) -> list[dict]:
-    return [
-        link
-        for a in artifacts
-        for link in a.get("provenance_chain") or []
-        if isinstance(link, dict)
-    ]
+    out: list[dict] = []
+    for a in artifacts:
+        if not isinstance(a, dict):
+            continue
+        raw = a.get("provenance_chain")
+        if isinstance(raw, list):
+            out.extend(link for link in raw if isinstance(link, dict))
+    return out
 
 
 def _entries(links: list[dict]) -> list[tuple[str, str]]:
@@ -139,11 +146,16 @@ def _entries(links: list[dict]) -> list[tuple[str, str]]:
 def chained_ids(item: dict, kind: str) -> set[str]:
     """The audit ids `check_item` looks up for `item`: none when it has
     nothing to check."""
-    if isinstance(item.get("imported_from"), dict):
+    if not isinstance(item, dict) or isinstance(item.get("imported_from"), dict):
         return set()
     if kind not in ("finding", "timeline") or item.get("provenance_schema") != 2:
         return set()
-    artifacts = [a for a in item.get("artifacts") or [] if isinstance(a, dict)]
+    raw_arts = item.get("artifacts")
+    artifacts = [
+        a
+        for a in (raw_arts if isinstance(raw_arts, list) else [])
+        if isinstance(a, dict)
+    ]
     return {audit_id for audit_id, _ in _entries(_links(artifacts))}
 
 
@@ -166,8 +178,13 @@ class PlanTrail:
         return self.read
 
 
+def _check_items_list(checks: dict | None) -> list[dict]:
+    raw = checks.get("items") if isinstance(checks, dict) else None
+    return [i for i in (raw if isinstance(raw, list) else []) if isinstance(i, dict)]
+
+
 def failed_items(checks: dict | None) -> list[dict]:
-    return [i for i in (checks or {}).get("items", []) if i.get("status") == "failed"]
+    return [i for i in _check_items_list(checks) if i.get("status") == "failed"]
 
 
 def failed_sha256(checks: dict | None) -> str:
@@ -184,8 +201,8 @@ _LONE = re.compile(r"[\ud800-\udfff]")
 def failed_codes(checks: dict | None) -> list[str]:
     """The codes of a result's failed items, in order."""
     return [
-        i.get("code", "")
-        for i in (checks or {}).get("items", [])
+        str(i.get("code") or "")
+        for i in _check_items_list(checks)
         if i.get("status") == "failed"
     ]
 
@@ -226,7 +243,9 @@ def _registry(case_dir: Path) -> list[dict]:
     except (OSError, ValueError):
         return []
     files = registry.get("files") if isinstance(registry, dict) else registry
-    return [e for e in files or [] if isinstance(e, dict)]
+    return [
+        e for e in (files if isinstance(files, list) else []) if isinstance(e, dict)
+    ]
 
 
 def _stat_key(st) -> list[int]:
