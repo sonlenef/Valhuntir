@@ -73,16 +73,40 @@ def installed_clients() -> list[str]:
         return []
 
 
+def _codex_not_applied_impl() -> str:
+    """Why Codex's controls aren't in effect as shipped, or "" when they are."""
+    if sys.platform == "win32":
+        from vhir_cli.controls import CODEX_OFF_WINDOWS
+
+        return CODEX_OFF_WINDOWS
+    state = codex_controls_state(["codex"])
+    setup = "run vhir setup client --client=codex"
+    if state == "off":
+        return f"CODEX CONTROLS OFF: {REQUIREMENTS} isn't installed; {setup} to turn them on"
+    if state == "admin-file":
+        return (
+            f"{REQUIREMENTS} is an administrator's own file; Valhuntir doesn't "
+            "check what it requires (merge the block setup prints to have its controls)"
+        )
+    found = _sources()
+    if found is None or not _same(render(found[0], Path.home()), found[1]):
+        return (
+            f"Valhuntir's controls aren't fully applied in {REQUIREMENTS} "
+            f"(declined or edited); {setup} to apply them"
+        )
+    return ""
+
+
 def state_lines(clients=None) -> list[str]:
     """What `vhir setup test` says about Codex: in effect, or the framed
     CODEX CONTROLS OFF warning when the managed requirements are missing, an
     administrator's own file, or edited. Nothing on a box not set up for Codex."""
-    from vhir_cli.controls import CODEX, _codex_not_applied, off_lines
+    from vhir_cli.controls import CODEX, applied, off_lines
 
     state = codex_controls_state(installed_clients() if clients is None else clients)
     if state == "absent":
         return []
-    why = _codex_not_applied()
+    _, why = applied(CODEX)
     if why:
         lines = off_lines(CODEX, why)
     else:
@@ -91,6 +115,11 @@ def state_lines(clients=None) -> list[str]:
     if notice:
         lines.append("    " + notice)
     return lines
+
+
+from vhir_cli import control_state as _control_state  # noqa: E402
+
+_control_state.register_codex_checker(_codex_not_applied_impl)
 
 
 def _yes(prompt: str) -> bool:
@@ -118,6 +147,8 @@ def in_codex_sandbox() -> bool:
 
 
 def userns_restricted() -> bool:
+    if sys.platform != "linux":
+        return False
     try:
         return USERNS.read_text().strip() == "1"
     except OSError:
@@ -137,9 +168,16 @@ def userns_notice() -> str | None:
     """Why Codex's sandbox can't start on this box, or None when it can: the
     kernel restricts unprivileged user namespaces and /usr/bin/bwrap or its
     AppArmor profile is missing. Never inside Codex's sandbox, which runs."""
-    if in_codex_sandbox() or not userns_restricted():
+    if sys.platform != "linux" or in_codex_sandbox() or not userns_restricted():
         return None
-    missing = [str(p) for p in (BWRAP, BWRAP_PROFILE) if _missing(p)]
+    missing: list[str] = []
+    if _missing(BWRAP):
+        missing.append(str(BWRAP))
+    zz_profile = BWRAP_PROFILE.with_name("zz-vhir-bwrap")
+    if _missing(BWRAP_PROFILE) and (
+        BWRAP_PROFILE.name != "bwrap" or _missing(zz_profile)
+    ):
+        missing.append(str(BWRAP_PROFILE))
     if not missing:
         return None
     return (
@@ -155,6 +193,8 @@ def userns_notice() -> str | None:
 def codex_controls_state(clients=()) -> str:
     """ "on" (our file in place), "admin-file" (someone else's), "off" (none,
     on a box set up for Codex: the opt-out) or "absent"."""
+    if sys.platform == "win32":
+        return "absent"
     try:
         text = REQUIREMENTS.read_text()
     except FileNotFoundError:
@@ -182,7 +222,11 @@ def _sources() -> tuple[str, list[tuple[str, Path]]] | None:
 
 
 def render(template: str, home: Path) -> str:
-    return template.replace("{home}", str(home)).replace("{hooks}", str(HOOKS_DIR))
+    import json
+
+    home_escaped = json.dumps(str(home))[1:-1]
+    hooks_escaped = json.dumps(str(HOOKS_DIR))[1:-1]
+    return template.replace("{home}", home_escaped).replace("{hooks}", hooks_escaped)
 
 
 def _commands(staged: Path, hooks) -> list[list[str]]:
@@ -254,6 +298,12 @@ def deploy_codex_controls(consent: bool | None = None) -> str:
     (sudo may ask for a password); False prints the commands. Returns
     "installed", "updated", "unchanged", "admin-file", "printed" or "missing"
     (no sift-mcp assets)."""
+    if sys.platform == "win32":
+        print(
+            "  Codex controls: Windows has no /etc/codex managed layer; "
+            "using user profile settings only."
+        )
+        return "missing"
     notice = userns_notice()
     if notice:
         print("  NOTE: " + notice)
@@ -315,6 +365,8 @@ def deploy_codex_controls(consent: bool | None = None) -> str:
 def remove_codex_controls(consent: bool | None = None) -> str:
     """Remove the managed requirements and hooks: only a file that carries the
     marker. Returns "removed", "printed", "admin-file" or "absent"."""
+    if sys.platform == "win32":
+        return "absent"
     try:
         text = REQUIREMENTS.read_text()
     except FileNotFoundError:

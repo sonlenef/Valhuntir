@@ -15,14 +15,19 @@ a step after the write failed (the folder's sync, Samba's reload or close).
 
 from __future__ import annotations
 
-import grp
 import ipaddress
 import os
-import pwd
 import re
 import stat
 import subprocess
 import sys
+
+try:
+    import grp
+    import pwd
+except ImportError:  # Windows has no POSIX account/group modules
+    grp = None  # type: ignore[assignment]
+    pwd = None  # type: ignore[assignment]
 
 HELPER = "/usr/local/libexec/vhir/samba-repoint"
 CONF = "/etc/vhir/samba-share.conf"
@@ -66,6 +71,7 @@ def section(share_name, path, force_user, force_group, hosts_allow) -> str:
         f"    force user = {force_user}\n"
         f"    force group = {force_group}\n"
         "    browsable = no\n"
+        "    smb encrypt = required\n"
         f"    hosts allow = {hosts_allow}\n"
     )
 
@@ -102,15 +108,15 @@ def check_fields(fields: dict, home: str) -> None:
         raise Refused("the settings' placeholder isn't the install user's")
 
 
-def _parse(text: bytes) -> dict:
+def _parse(raw: bytes) -> dict[str, str]:
     try:
-        text = text.decode("utf-8")
+        decoded = raw.decode("utf-8")
     except UnicodeDecodeError:
         raise Refused("the settings aren't UTF-8") from None
-    if not text.endswith("\n"):
+    if not decoded.endswith("\n"):
         raise Refused("the settings don't end with a line break")
-    fields = {}
-    for line in text[:-1].split("\n"):
+    fields: dict[str, str] = {}
+    for line in decoded[:-1].split("\n"):
         key, sep, value = line.partition("=")
         if not sep or key not in KEYS:
             raise Refused(f"the settings have a line that isn't a setting: {line!r}")
@@ -319,6 +325,8 @@ def _check(argv, env, conf, helper, root_uids) -> tuple[dict, str]:
     The checks hold at the call. Samba serves the path by name, with force
     user fixed to the install user, so the share reaches only what that user
     can already read and write."""
+    if pwd is None or grp is None:
+        raise Refused("Samba share management requires a POSIX SIFT Linux host")
     fields = _fixed_files(conf, helper, root_uids)
     try:
         account = pwd.getpwnam(fields.get("user", ""))

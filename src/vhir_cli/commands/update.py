@@ -10,7 +10,6 @@ command — they would need to re-run their client setup script.
 from __future__ import annotations
 
 import datetime
-import fcntl
 import importlib.metadata
 import json
 import os
@@ -59,11 +58,12 @@ _PACKAGE_PATHS = {
 
 
 _BWRAP_PROFILE_PATH = Path("/etc/apparmor.d/bwrap")
+_BWRAP_ZZ_PROFILE_NAME = "zz-vhir-bwrap"
 
 _BWRAP_PROFILE_CONTENT = """\
 # AppArmor profile for bubblewrap — grants user namespace access.
-# Installed by Valhuntir for Claude Code kernel sandbox.
-# Safe to remove: sudo rm /etc/apparmor.d/bwrap && sudo systemctl reload apparmor
+# Installed by Valhuntir for Claude Code and Codex kernel sandboxes.
+# Safe to remove: sudo rm /etc/apparmor.d/zz-vhir-bwrap /etc/apparmor.d/bwrap && sudo systemctl reload apparmor
 abi <abi/4.0>,
 include <tunables/global>
 
@@ -74,27 +74,40 @@ profile bwrap /usr/bin/bwrap flags=(unconfined) {
 """
 
 
-def _ensure_bwrap_profile() -> None:
-    """Check if bwrap works; if not and AppArmor restricts userns, offer to fix."""
-    import shutil
-
-    if not shutil.which("bwrap"):
-        return  # No bwrap installed, sandbox not applicable
-
-    # Quick test: can bwrap create namespaces?
+def _bwrap_probe_ok() -> bool:
+    """Return True if bubblewrap can create both user and network namespaces."""
     try:
         result = subprocess.run(
-            ["bwrap", "--ro-bind", "/", "/", "--unshare-net", "--", "/bin/true"],
+            [
+                "bwrap",
+                "--ro-bind",
+                "/",
+                "/",
+                "--unshare-user",
+                "--unshare-net",
+                "--",
+                "/bin/true",
+            ],
             capture_output=True,
             text=True,
             timeout=10,
         )
-        if result.returncode == 0:
-            return  # Sandbox works
+        return result.returncode == 0
     except (subprocess.TimeoutExpired, OSError):
-        pass  # Broken — continue to fix
+        return False
 
-    # Check if this is the Ubuntu 23.10+ AppArmor restriction
+
+def _ensure_bwrap_profile() -> None:
+    """Check if bwrap works; if not and AppArmor restricts userns, offer to fix."""
+    import shutil
+
+    if sys.platform != "linux" or not shutil.which("bwrap"):
+        return  # Non-Linux or no bwrap installed, sandbox not applicable
+
+    if _bwrap_probe_ok():
+        return  # Sandbox works
+
+    # Check if this is the Ubuntu 23.10+ / 25.04+ AppArmor restriction
     try:
         sysctl = subprocess.run(
             ["sysctl", "-n", "kernel.apparmor_restrict_unprivileged_userns"],
@@ -107,16 +120,23 @@ def _ensure_bwrap_profile() -> None:
     except (subprocess.TimeoutExpired, OSError):
         return
 
-    if _BWRAP_PROFILE_PATH.is_file():
-        # Profile exists but not loaded or stale — reload it
+    # On Ubuntu 25.04+/26.04, stock `bwrap-userns-restrict` loads after `bwrap`
+    # alphabetically; `zz-vhir-bwrap` loads last and overrides cleanly.
+    default_bwrap_path = Path("/etc/apparmor.d/bwrap")
+    target_path = (
+        _BWRAP_PROFILE_PATH.with_name(_BWRAP_ZZ_PROFILE_NAME)
+        if default_bwrap_path == _BWRAP_PROFILE_PATH
+        else _BWRAP_PROFILE_PATH
+    )
+
+    if target_path.is_file():
         print("  Sandbox: bwrap profile exists but sandbox failing. Reloading...")
     else:
-        # Profile missing — create it
         print("  Sandbox: bwrap blocked by AppArmor (Ubuntu 23.10+).")
         print("  Installing AppArmor profile for bwrap (requires sudo)...")
         try:
             result = subprocess.run(
-                ["sudo", "tee", str(_BWRAP_PROFILE_PATH)],
+                ["sudo", "tee", str(target_path)],
                 input=_BWRAP_PROFILE_CONTENT,
                 capture_output=True,
                 text=True,
@@ -129,41 +149,87 @@ def _ensure_bwrap_profile() -> None:
             print(f"  WARNING: Could not install bwrap profile: {e}")
             return
 
-    # Load/reload the profile
+    # Load/reload the profile and write binary cache (-rTW)
     try:
         r = subprocess.run(
-            ["sudo", "apparmor_parser", "-rT", str(_BWRAP_PROFILE_PATH)],
+            ["sudo", "apparmor_parser", "-rTW", str(target_path)],
             capture_output=True,
             text=True,
             timeout=10,
         )
         if r.returncode == 0:
-            # Verify it actually works now
-            v = subprocess.run(
-                ["bwrap", "--ro-bind", "/", "/", "--unshare-net", "--", "/bin/true"],
-                capture_output=True,
-                timeout=5,
-            )
-            if v.returncode == 0:
+            if _bwrap_probe_ok():
                 print("  Sandbox: bwrap AppArmor profile loaded — sandbox working")
             else:
                 print("  Sandbox: profile loaded but bwrap still fails.")
-                print(f"  stderr: {v.stderr.decode(errors='replace').strip()}")
                 print("  A reboot may be required.")
         else:
             print(f"  WARNING: apparmor_parser failed: {r.stderr.strip()}")
-            human_steps.add(
-                "  Try manually: sudo apparmor_parser -rT /etc/apparmor.d/bwrap"
-            )
+            human_steps.add(f"  Try manually: sudo apparmor_parser -rTW {target_path}")
     except subprocess.TimeoutExpired:
         print("  WARNING: apparmor_parser timed out")
     except OSError as e:
         print(f"  WARNING: Could not run apparmor_parser: {e}")
 
 
+_DEFAULT_LINGER_DIR = Path("/var/lib/systemd/linger")
+_LINGER_DIR = _DEFAULT_LINGER_DIR
+
+
+def _valid_posix_account(user: str) -> bool:
+    import re
+
+    return bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,31}\$?", user))
+
+
+def _check_systemd_linger() -> None:
+    """Ensure systemd user linger is enabled so vhir-gateway survives logout."""
+    import getpass
+    import shutil
+
+    try:
+        user = getpass.getuser()
+    except Exception:  # noqa: BLE001
+        return
+    if not _valid_posix_account(user):
+        return
+    linger_file = _LINGER_DIR / user
+    try:
+        if linger_file.exists():
+            return
+    except OSError:
+        return
+    if not shutil.which("loginctl") and _LINGER_DIR == _DEFAULT_LINGER_DIR:
+        return
+    sudo_cmd = (
+        ["sudo", "loginctl", "enable-linger", user]
+        if sys.stdin.isatty()
+        else ["sudo", "-n", "loginctl", "enable-linger", user]
+    )
+    try:
+        result = subprocess.run(
+            sudo_cmd,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        ok = result.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        ok = False
+    if ok:
+        print(f"  Enabled systemd linger for {user}.")
+    else:
+        human_steps.add(
+            f"  Systemd user linger is not enabled for {user} (the gateway stops at logout).\n"
+            f"  Run: sudo loginctl enable-linger {user}"
+        )
+
+
 def _ensure_password_dir() -> None:
     """Ensure /var/lib/vhir/passwords/ exists, migrating from pins/ if needed,
     and the signing folders keys/ and ledger/ (the case lock lives there)."""
+    from vhir_cli import _platform
+
     passwords_dir = Path("/var/lib/vhir/passwords")
     pins_dir = Path("/var/lib/vhir/pins")
     _ensure_signing_dirs()
@@ -189,30 +255,38 @@ def _ensure_password_dir() -> None:
             return
         print(f"failed ({result.stderr.strip()})")
 
-    # Create fresh directory.
-    # Safety: passwords_dir is a hardcoded constant, not user input.
-    import getpass
-
-    user = getpass.getuser()
+    # Create fresh directory with numeric UID/GID and direct list argv — NEVER sh -c
+    uid, gid = _platform.uid_gid_strings()
     print("  Creating passphrase storage directory... ", end="", flush=True)
-    result = subprocess.run(
-        [
-            "sudo",
-            "sh",
-            "-c",
-            f"mkdir -p {passwords_dir} && chown {user}:{user} {passwords_dir} && chmod 700 {passwords_dir}",
-        ],
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
-    if result.returncode == 0:
+    try:
+        result = subprocess.run(
+            [
+                "sudo",
+                "install",
+                "-d",
+                "-m",
+                "0700",
+                "-o",
+                uid,
+                "-g",
+                gid,
+                "--",
+                str(passwords_dir),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        ok = result.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        ok = False
+    if ok:
         print("done")
     else:
         print("failed")
         human_steps.add(
             f"  Run manually: sudo mkdir -p {passwords_dir} && "
-            f"sudo chown $USER:$USER {passwords_dir} && "
+            f'sudo chown "$(id -u):$(id -g)" {passwords_dir} && '
             f"sudo chmod 700 {passwords_dir}",
         )
 
@@ -242,9 +316,14 @@ def _offer_signing_key(identity: dict) -> None:
             f"  Signing key: can't be read ({e}); run `vhir config --forgot-password`."
         )
         return
-    if current == "schema3":
+    if current in credentials.ACTIVE_SCHEMAS:
         data = keys.load(examiner)
-        fp = keys.key_fingerprint(keys.active(data))
+        if data is None:
+            return
+        active_key = keys.active(data)
+        if active_key is None:
+            return
+        fp = keys.key_fingerprint(active_key)
         print(f"  Signing key for {examiner}: {fp}")
         for k in data["keys"]:  # e.g. one an earlier version set aside
             if keys.held_once_confirmed(k) and not keys.held_here(k):
@@ -344,9 +423,10 @@ def _module_installed(module: str) -> bool:
 
 
 # 0.6.9 is the first with --torch-backend, which the CPU PyTorch lock needs;
-# hash checks of the lock need 0.6.0; 0.8.0 is setup-sift.sh's floor, the first
-# with the private Python's --no-bin.
+# hash checks of the lock need 0.6.0; 0.8.0 added --no-bin; 0.13.4 closes UV
+# archive extraction (CVE-2026-102821, CVE-2026-103711) advisories.
 _UV_FLOOR = (0, 8, 0)
+_UV_SECURITY_FLOOR = (0, 13, 4)
 
 _TORCH_INDEX_HINT = (
     "  CPU PyTorch comes from download.pytorch.org; if you use a package mirror,"
@@ -383,6 +463,13 @@ def _check_uv_floor() -> None:
             "curl -LsSf https://astral.sh/uv/install.sh | sh)",
         )
         sys.exit(1)
+    if uv_version < _UV_SECURITY_FLOOR:
+        shown = ".".join(map(str, uv_version))
+        sec_floor = ".".join(map(str, _UV_SECURITY_FLOOR))
+        print(
+            f"  Note: uv {shown} is older than {sec_floor} "
+            "(CVE-2026-102821, CVE-2026-103711; upgrade via `uv self update`)."
+        )
 
 
 def _stop_part_way(args) -> NoReturn:
@@ -531,14 +618,16 @@ def _take_install_lock(manifest: dict) -> None:
     inherits across the hand-over (same pid). A process this run starts sees
     the holder's pid, not its own, so another update there stops. When it's
     held, the stop names the install's own setup-sift.sh re-run."""
+    from vhir_cli import _platform
+
     global _lock_fd
     if os.environ.get(_LOCK_PID) == str(os.getpid()):
         return  # handed over: the descriptor came with this process
     lock = Path.home() / ".vhir" / "install.lock"
     fd = os.open(lock, os.O_WRONLY | os.O_CREAT, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
+        _platform.lock_ex(fd, nonblocking=True)
+    except (BlockingIOError, OSError):
         os.close(fd)
         _stop(LOCK_HELD.format(_setup_rerun(manifest)))
     os.set_inheritable(fd, True)
@@ -753,8 +842,14 @@ def _offer_data(manifest: dict, venv_python: str) -> bool:
         if package not in manifest.get("packages", {}):
             continue
         state = _data_check(venv_python, module, what)
-        newest = state and state.get("newest")
-        if not newest or not state.get("absent") and state.get("installed") == newest:
+        if state is None:
+            continue
+        newest = state.get("newest")
+        if (
+            not isinstance(newest, str)
+            or not newest
+            or (not state.get("absent") and state.get("installed") == newest)
+        ):
             continue
         mb = -(-int(state.get("download_bytes") or 0) // 1_000_000)
         line = f"{what.capitalize()}: {newest}, a {mb} MB download, " + (
@@ -903,6 +998,17 @@ def _opensearch_mcp_installed_but_missing(source: Path) -> bool:
 
 
 _OPENSEARCH_MCP_GIT = "https://github.com/AppliedIR/opensearch-mcp.git"
+_MIN_SAFE_OPENSEARCH = (3, 10, 1)  # CVE-2026-83497, CVE-2026-18952, CVE-2026-19311
+_OPENSEARCH_CVES = "CVE-2026-83497, CVE-2026-18952, CVE-2026-19311"
+
+
+def _parse_opensearch_ver(ver_str: str) -> tuple[int, int, int] | None:
+    import re
+
+    m = re.match(r"(\d+)\.(\d+)\.(\d+)", ver_str.strip())
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
 
 
 def _opensearch_set_up() -> bool:
@@ -911,8 +1017,28 @@ def _opensearch_set_up() -> bool:
     return os.path.exists(Path.home() / ".vhir" / "opensearch.yaml")
 
 
+def _write_opensearch_security_override(floor_str: str) -> Path | None:
+    """Write a read-only Docker Compose override pinning OpenSearch to ``floor_str``
+    inside ``~/.vhir/opensearch-security-override.yml`` (never dirtying the git tree)."""
+    from vhir_cli import atomic_io
+
+    override = Path.home() / ".vhir" / "opensearch-security-override.yml"
+    content = (
+        "# Generated by Valhuntir for CVE-2026-83497 / CVE-2026-18952 / CVE-2026-19311\n"
+        "services:\n"
+        "  opensearch:\n"
+        f"    image: opensearchproject/opensearch:{floor_str}\n"
+    )
+    try:
+        override.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        atomic_io.atomic_write_text(override, content, mode=0o600)
+        return override
+    except (OSError, ValueError):
+        return None
+
+
 def _check_opensearch_version(source: Path) -> bool | None:
-    """Warn if running OpenSearch container doesn't match pinned version."""
+    """Warn if running OpenSearch container doesn't match pinned version or is < 3.10.1."""
     import re
 
     repo = _resolve_opensearch_mcp_repo(source)
@@ -924,19 +1050,21 @@ def _check_opensearch_version(source: Path) -> bool | None:
                 f" To add it:\n    git clone {_OPENSEARCH_MCP_GIT} {clone}\n"
                 "  then `vhir update`, which offers the install with its cost.",
             )
-        return
+        return None
 
     os_path = repo / "docker" / "docker-compose.yml"
     setup_script = os_path.parent.parent / "scripts" / "setup-opensearch.sh"
     if not os_path.is_file():
-        return _cant_check_snapshots(f"{os_path} is missing")
+        _cant_check_snapshots(f"{os_path} is missing")
+        return None
     text = os_path.read_text()
     m = re.search(r"opensearchproject/opensearch:(\S+)", text)
     if not m:
-        return _cant_check_snapshots(f"{os_path} names no opensearch image")
+        _cant_check_snapshots(f"{os_path} names no opensearch image")
+        return None
     pinned = m.group(1)
 
-    def install():  # the install offer
+    def install() -> bool | None:  # the install offer
         return _offer_opensearch(
             "OpenSearch install", [pinned, "absent"], pinned, "", text,
             setup_script, f"\n  OpenSearch {pinned} isn't installed on this box.",
@@ -953,24 +1081,49 @@ def _check_opensearch_version(source: Path) -> bool | None:
     except (OSError, subprocess.SubprocessError) as e:
         if not _opensearch_set_up():  # no docker, or one that hangs, say
             return install()
-        return _cant_check_snapshots(f"docker: {e}")
+        _cant_check_snapshots(f"docker: {e}")
+        return None
     if result.returncode != 0:
         # no container, or a docker this user can't reach on a box never set up
         if "no such object" in result.stderr.lower() or not _opensearch_set_up():
             return install()
-        return _cant_check_snapshots(
+        _cant_check_snapshots(
             "docker inspect vhir-opensearch: "
             + (result.stderr.strip().splitlines() or ["failed"])[0]
         )
+        return None
     running_image = result.stdout.strip()
     running_m = re.search(r"opensearchproject/opensearch:(\S+)", running_image)
     if not running_m:
-        return _cant_check_snapshots(f"the container runs {running_image!r}")
+        _cant_check_snapshots(f"the container runs {running_image!r}")
+        return None
     running = running_m.group(1)
+    running_ver = _parse_opensearch_ver(running)
+    floor_str = ".".join(map(str, _MIN_SAFE_OPENSEARCH))
+    cve_note = ""
+    if running_ver is not None and running_ver < _MIN_SAFE_OPENSEARCH:
+        cve_note = (
+            f"\n  SECURITY WARNING: OpenSearch {running} is older than {floor_str}"
+            f" ({_OPENSEARCH_CVES})."
+        )
+        print(cve_note)
+        override = _write_opensearch_security_override(floor_str)
+        override_cmd = (
+            f"docker compose -f {shlex.quote(str(os_path))} "
+            f"-f {shlex.quote(str(override))} up -d"
+            if override is not None
+            else f"docker compose -f {shlex.quote(str(os_path))} pull && "
+            f"docker compose -f {shlex.quote(str(os_path))} up -d"
+        )
+        human_steps.add(
+            f"  OpenSearch {running} is below the {floor_str} security floor"
+            f" ({_OPENSEARCH_CVES}); upgrade the container:\n"
+            f"    {override_cmd}"
+        )
     if running == pinned:
         _tell_snapshot_setup(setup_script)
-        return
-    _offer_opensearch(
+        return None
+    return _offer_opensearch(
         "OpenSearch upgrade", [pinned, running], f"{pinned}, running {running}",
         f"Kept OpenSearch {running}.", text, setup_script,
         f"\n  OpenSearch version mismatch: running {running}, code requires {pinned}.\n"
@@ -1014,14 +1167,14 @@ def _offer_opensearch(
     True when it installed OpenSearch."""
     print(intro)
     if not _may_ask(offer, subject, shown, taken):
-        return
+        return None
     print(_opensearch_cost(compose))
     verb = "Install" if subject[1] == "absent" else "Upgrade"
     script = shlex.quote(str(setup_script))
     if not _confirm(offer, subject, f"\n  {verb} OpenSearch now? [y/N] "):
         human_steps.add(f"  Skipped. To {verb.lower()} later: bash {script}")
         print()
-        return
+        return None
     print(f"  Running {setup_script}...")
     try:
         result = subprocess.run(["bash", str(setup_script)], timeout=300)
@@ -1032,7 +1185,7 @@ def _offer_opensearch(
             f" Run it again:\n    bash {script}",
         )
         print()
-        return
+        return None
     done = "installed" if verb == "Install" else "upgraded"
     # setup-opensearch.sh exits 3: OpenSearch runs, but snapshots aren't set up
     if result.returncode == 3:
@@ -1083,7 +1236,8 @@ def _tell_snapshot_setup(setup_script: Path) -> bool | None:
             metric="settings", filter_path="nodes.*.settings.path.repo"
         )
     except Exception as e:  # noqa: BLE001 — any failure is "couldn't check", said once
-        return _cant_check_snapshots(f"{type(e).__name__}: {e}")
+        _cant_check_snapshots(f"{type(e).__name__}: {e}")
+        return None
     problems = []
     if r.stdout.strip() != "bind /var/lib/vhir/snapshots true":
         problems.append(
@@ -1124,6 +1278,10 @@ def _redeploy_clients(manifest: dict) -> list[str]:
         from vhir_cli.commands.client_setup import DESKTOP_DROPPED
 
         human_steps.add(f"  {DESKTOP_DROPPED}")
+    if "open-webui" in clients:
+        from vhir_cli.commands.client_setup import OPENWEBUI_DROPPED
+
+        human_steps.add(f"  {OPENWEBUI_DROPPED}")
     from vhir_cli.controls import MCP, print_block
 
     if "claude-code" in clients:
@@ -1153,7 +1311,9 @@ def _redeploy_clients(manifest: dict) -> list[str]:
             deploy_codex_controls()
         print_block("codex")  # with CODEX CONTROLS OFF, framed, when they're off
     for other in [
-        c for c in clients if c not in ("claude-code", "codex", "claude-desktop")
+        c
+        for c in clients
+        if c not in ("claude-code", "codex", "claude-desktop", "open-webui")
     ]:
         print(f"  Client: {other} (no local controls to redeploy)")
         print_block(MCP)
@@ -1210,6 +1370,11 @@ def _stop(text: str) -> NoReturn:
 
 
 def _update(args, identity: dict, after_pull: str | None) -> None:
+    if sys.platform == "win32":
+        _stop(
+            "vhir update manages a POSIX SIFT workstation installation.\n"
+            "On Windows, re-run setup-client-windows.ps1 or upgrade vhir-cli with pip."
+        )
     check_only = getattr(args, "check", False)
 
     # Step 1: Preflight
@@ -1567,6 +1732,15 @@ def _install_packages(
     _check_lock(args, venv_python, checker, lock, "--strict")
 
     _check_lock(args, venv_python, checker, lock, "--final")
+    from vhir_cli import control_state
+
+    violations, advisories = control_state.audit_venv_security(venv_python)
+    for adv in advisories:
+        human_steps.add(f"  {adv}")
+    if violations:
+        for v in violations:
+            human_steps.add(f"  {v}")
+        _stop_part_way(args)
     # With no terminal these still run their query: the block lists the offer
     if variant == "cpu" and ask:
         _offer_cuda_cleanup(venv_python, checker, lock)
@@ -1691,20 +1865,22 @@ def _write_update_state(
     record (the version installed on disk, read fresh) is written at Step 9.
     status is complete only when the gateway answered /health at Step 8; a
     pending record carries the reason and the fix."""
+    from vhir_cli import atomic_io
+
     state = {
         "version": version,
         "vhir_commit": vhir_commit,
         "status": status,
         "reason": reason,
         "fix": fix,
-        "completed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "completed_at": datetime.datetime.now(datetime.UTC).isoformat(),
     }
     path = Path.home() / ".vhir" / "update-state.json"
-    tmp = path.with_name(path.name + ".tmp")
     try:
-        tmp.write_text(json.dumps(state, indent=2) + "\n")
-        os.replace(tmp, path)
-    except OSError as e:
+        atomic_io.atomic_write_text(
+            path, json.dumps(state, indent=2) + "\n", mode=0o600, preserve_mode=True
+        )
+    except (OSError, ValueError) as e:
         print(f"  Warning: could not record the update: {e}", file=sys.stderr)
 
 
@@ -1754,7 +1930,7 @@ def _finish_update(
             manifest = reread
     except (OSError, ValueError):
         pass  # the copy read at the start
-    manifest["updated_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    manifest["updated_at"] = datetime.datetime.now(datetime.UTC).isoformat()
     manifest["pre_update_git"] = pre_update_git
     git_hashes = {}
     for name, path in repos:
@@ -1764,14 +1940,28 @@ def _finish_update(
     if torch_record:  # the user chose (asked, or --cpu/--gpu)
         manifest["torch_variant"] = torch_record
     try:
-        manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+        from vhir_cli import atomic_io
+
+        atomic_io.atomic_write_text(
+            manifest_path,
+            json.dumps(manifest, indent=2) + "\n",
+            mode=0o600,
+            preserve_mode=True,
+        )
         print("  Updating manifest... done")
-    except OSError as e:
+    except (OSError, ValueError) as e:
         print(f"  Warning: could not update manifest: {e}", file=sys.stderr)
 
     # Step 6.5: the gateway's own launch lines run python -I (other clients;
     # claude-code installs had it at Step 5, so this finds nothing to do)
     client_setup._isolate_gateway_launchers()
+    if (
+        sys.platform == "linux"
+        and (
+            Path.home() / ".config" / "systemd" / "user" / "vhir-gateway.service"
+        ).is_file()
+    ):
+        _check_systemd_linger()
     if client_setup._LAUNCHERS_UPDATED and no_restart:
         human_steps.add(
             "  The update to the gateway's launch files takes effect at the next"
@@ -1952,7 +2142,10 @@ def _offer_sift_tools() -> None:
     if not vol or not _may_ask(offer, [vol], vol, "Kept the installed SIFT tools."):
         return _print_sift_tools_warning()
     hayabusa = sift_tools.hayabusa_missing()
-    problem, _ = sift_tools.parts_for(vol, hayabusa)
+    parts = sift_tools.parts_for(vol, hayabusa)
+    if parts is None:
+        return
+    problem, _ = parts
     print("\n  WARNING: " + problem)
     rerun = (
         f"re-run `{sift_tools.installer()}` with the same options you installed"

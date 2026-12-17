@@ -6,10 +6,11 @@ Without one the join used to go ahead as an examiner join and print
 
 from __future__ import annotations
 
+import io
+import json
 import os
-import sys
+import urllib.request
 from argparse import Namespace
-from unittest.mock import MagicMock, patch
 
 import pytest
 import yaml
@@ -38,22 +39,32 @@ def _snapshot(vhir):
     return {n: (vhir / n).read_bytes() for n in ("config.yaml", "gateway.yaml")}
 
 
-def _requests():
-    """A gateway that accepts the join, so a join that goes ahead succeeds."""
-    mod = MagicMock()
-    resp = MagicMock(status_code=200)
-    resp.json.return_value = OK
-    mod.post.return_value = resp
-    mod.exceptions.ConnectionError = ConnectionError
-    mod.exceptions.SSLError = type("SSLError", (Exception,), {})
-    return mod
+def _urlopen_tracker():
+    """A gateway that accepts the join, recording posted JSON bodies."""
+    sent: list[dict] = []
+    payload = json.dumps(OK).encode("utf-8")
+
+    def _open(req, **kw):
+        sent.append(json.loads(req.data.decode("utf-8")))
+        return io.BytesIO(payload)
+
+    _open.sent = sent  # type: ignore[attr-defined]
+    return _open
 
 
-def _join(monkeypatch, mod):
+def _join(monkeypatch, tracker):
     monkeypatch.setattr(J, "_find_ca_cert", lambda: None)
-    with patch.dict(sys.modules, {"requests": mod}):
-        J.cmd_join(Namespace(sift="10.0.0.5", code="ABCD-EFGH", wintools=True,
-                             ca_cert=None, skip_setup=True), {})  # fmt: skip
+    monkeypatch.setattr(urllib.request, "urlopen", tracker)
+    J.cmd_join(
+        Namespace(
+            sift="10.0.0.5",
+            code="ABCD-EFGH",
+            wintools=True,
+            ca_cert=None,
+            skip_setup=True,
+        ),
+        {},
+    )
 
 
 def _missing(vhir):
@@ -80,9 +91,9 @@ def test_wintools_join_without_a_usable_file_is_refused(
     vhir = _home(tmp_path, monkeypatch)
     make(vhir)
     before = _snapshot(vhir)
-    mod = _requests()
+    tracker = _urlopen_tracker()
     with pytest.raises(SystemExit) as e:
-        _join(monkeypatch, mod)
+        _join(monkeypatch, tracker)
     assert e.value.code == 1
     got = capsys.readouterr()
     assert (
@@ -90,7 +101,7 @@ def test_wintools_join_without_a_usable_file_is_refused(
         in got.err
     )
     assert "Joined" not in got.out
-    mod.post.assert_not_called()
+    assert tracker.sent == []
     assert _snapshot(vhir) == before
 
 
@@ -99,9 +110,9 @@ def test_wintools_join_with_a_valid_file_goes_ahead(tmp_path, monkeypatch, capsy
     (vhir / "wintools.yaml").write_text(
         yaml.dump({"url": "http://10.0.0.20:4624/mcp", "token": "vhir_wt_x"})
     )
-    mod = _requests()
-    _join(monkeypatch, mod)
-    body = mod.post.call_args.kwargs["json"]
+    tracker = _urlopen_tracker()
+    _join(monkeypatch, tracker)
+    body = tracker.sent[0]
     assert body["machine_type"] == "wintools"
     assert (body["wintools_url"], body["wintools_token"]) == (
         "http://10.0.0.20:4624/mcp",

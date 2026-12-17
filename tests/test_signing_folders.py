@@ -35,8 +35,8 @@ def folders(tmp_path, monkeypatch):
         if argv[:1] == ["sudo"]:
             if run.fail:
                 return types.SimpleNamespace(returncode=1, stdout="", stderr="no")
-            made = argv[3].split("mkdir -p ", 1)[1].split(" &&", 1)[0]
-            Path(made).mkdir(parents=True, exist_ok=True)
+            if argv[1:3] == ["install", "-d"]:
+                Path(argv[-1]).mkdir(parents=True, exist_ok=True)
             return types.SimpleNamespace(returncode=0, stdout="", stderr="")
         return types.SimpleNamespace(returncode=1, stdout="", stderr="")
 
@@ -50,7 +50,7 @@ def folders(tmp_path, monkeypatch):
 
 
 def _older_update(monkeypatch):
-    """The update module a 0.6 vhir has loaded while it runs: no folder step."""
+    """The update module an older vhir has loaded while it runs: no folder step."""
     old = types.ModuleType("vhir_cli.commands.update")
     old.cmd_update = lambda args, identity: None
     monkeypatch.setitem(sys.modules, "vhir_cli.commands.update", old)
@@ -75,15 +75,44 @@ def test_under_pytest_the_launcher_step_never_reaches_sudo(folders, monkeypatch)
 def test_an_older_update_makes_the_folders_through_the_launcher_step(
     folders, monkeypatch, capsys
 ):
+    import os
+
     _older_update(monkeypatch)
     assert cs._isolate_gateway_launchers() == []
     sudo = _sudo(folders.calls)
-    assert [c[:3] for c in sudo] == [["sudo", "sh", "-c"]] * 2
-    for cmd, folder in zip(sudo, folders.dirs, strict=True):
-        assert (
-            f"mkdir -p {folder} && find {folder} -xdev -uid 0 -exec chown -h " in cmd[3]
-        )
-        assert cmd[3].endswith(f"chmod 700 {folder}")
+    assert all(c[:3] != ["sudo", "sh", "-c"] for c in sudo)
+    assert len(sudo) == 6
+    uid, gid = str(os.getuid()), str(os.getgid())
+    for idx, folder in enumerate(folders.dirs):
+        inst, find_cmd, chmod_cmd = sudo[idx * 3 : (idx + 1) * 3]
+        assert inst == [
+            "sudo",
+            "install",
+            "-d",
+            "-m",
+            "0700",
+            "-o",
+            uid,
+            "-g",
+            gid,
+            "--",
+            str(folder),
+        ]
+        assert find_cmd == [
+            "sudo",
+            "find",
+            str(folder),
+            "-xdev",
+            "-uid",
+            "0",
+            "-exec",
+            "chown",
+            "-h",
+            f"{uid}:{gid}",
+            "{}",
+            "+",
+        ]
+        assert chmod_cmd == ["sudo", "chmod", "0700", "--", str(folder)]
     assert all(f.is_dir() for f in folders.dirs)
     assert capsys.readouterr().out.count("... done") == 2
 
@@ -103,9 +132,10 @@ def test_an_update_gives_back_a_folder_this_user_can_t_write(
         update._ensure_signing_dirs()
     finally:
         keys_dir.chmod(0o700)
-    (cmd,) = _sudo(folders.calls)
-    assert f"find {keys_dir} -xdev -uid 0 -exec chown -h " in cmd[3]
-    assert cmd[3].endswith(f"chmod 700 {keys_dir}")
+    inst, find_cmd, chmod_cmd = _sudo(folders.calls)
+    assert inst[:3] == ["sudo", "install", "-d"] and inst[-1] == str(keys_dir)
+    assert find_cmd[:4] == ["sudo", "find", str(keys_dir), "-xdev"]
+    assert chmod_cmd == ["sudo", "chmod", "0700", "--", str(keys_dir)]
     assert f"Giving back {keys_dir}... done" in capsys.readouterr().out
 
 
@@ -143,7 +173,7 @@ def test_this_vhir_s_update_makes_them_with_the_same_step(folders):
     from vhir_cli.commands import update
 
     update._ensure_signing_dirs()
-    assert len(_sudo(folders.calls)) == 2 and all(f.is_dir() for f in folders.dirs)
+    assert len(_sudo(folders.calls)) == 6 and all(f.is_dir() for f in folders.dirs)
 
 
 # --- Signing checks for them first ---------------------------------------------------
@@ -274,7 +304,7 @@ def test_a_root_owned_folder_or_root_owned_files_in_it_are_given_back(
     from vhir_cli.commands import update
 
     update._ensure_signing_dirs()
-    assert len(_sudo(folders.calls)) == 2
+    assert len(_sudo(folders.calls)) == 6
     assert capsys.readouterr().out.count("Giving back") == 2
 
 

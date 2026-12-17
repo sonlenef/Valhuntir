@@ -7,13 +7,38 @@ from pathlib import Path
 
 import yaml
 
-from vhir_cli import credentials
+from vhir_cli import approval_auth, atomic_io, credentials
+
+_SECRET_PARTS = ("token", "secret", "pass", "pin", "api_key", "apikey")
+
+
+def _redact_config(obj):
+    """Recursively redact tokens, passphrases, PINs, and secrets for --show."""
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            key_low = str(k).lower()
+            if any(part in key_low for part in _SECRET_PARTS):
+                if isinstance(v, dict):
+                    out[k] = {sub_k: "***REDACTED***" for sub_k in v}
+                elif isinstance(v, str) and v.startswith("vhir_") and len(v) > 10:
+                    out[k] = f"{v[:8]}***REDACTED***"
+                elif v is not None and v != "":
+                    out[k] = "***REDACTED***"
+                else:
+                    out[k] = v
+            else:
+                out[k] = _redact_config(v)
+        return out
+    if isinstance(obj, list):
+        return [_redact_config(item) for item in obj]
+    return obj
 
 
 def _credential(action, name: str, config_path: Path, **kw) -> None:
     try:
         action(name, config_path, **kw)
-    except credentials.CredentialError as e:
+    except (credentials.CredentialError, approval_auth.NoTerminal) as e:
         print(str(e), file=sys.stderr)
         sys.exit(1)
 
@@ -71,20 +96,30 @@ def cmd_config(args, identity: dict) -> None:
     if args.show:
         if config_path.exists():
             try:
-                content = config_path.read_text()
-                # Redact legacy password/PIN material during transition
-                try:
-                    config = yaml.safe_load(content)
-                    if isinstance(config, dict):
-                        for key in ("passwords", "pins"):
-                            if key in config:
-                                config[key] = {k: "***REDACTED***" for k in config[key]}
-                        content = yaml.dump(config, default_flow_style=False)
-                except yaml.YAMLError:
-                    pass
-                print(content)
+                content = config_path.read_text(encoding="utf-8")
             except OSError as e:
                 print(f"Failed to read configuration file: {e}", file=sys.stderr)
+                sys.exit(1)
+            try:
+                parsed_cfg = yaml.safe_load(content)
+            except yaml.YAMLError as e:
+                print(
+                    f"Configuration file {config_path} contains invalid YAML ({e}); "
+                    "refusing to display raw unredacted contents.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            if parsed_cfg is None:
+                print("{}")
+            elif isinstance(parsed_cfg, dict):
+                print(yaml.dump(_redact_config(parsed_cfg), default_flow_style=False))
+            else:
+                print(
+                    f"Configuration file {config_path} is not a YAML mapping; "
+                    "refusing to display raw unredacted contents.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
         else:
             print("No configuration file found.")
             print(
@@ -96,43 +131,55 @@ def cmd_config(args, identity: dict) -> None:
     if examiner_val:
         _refuse_invalid_name(examiner_val)
         try:
-            config_path.parent.mkdir(parents=True, exist_ok=True)
+            config_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         except OSError as e:
             print(
                 f"Failed to create config directory {config_path.parent}: {e}",
                 file=sys.stderr,
             )
-            return
+            sys.exit(1)
 
-        config = {}
+        config: dict[str, object] = {}
         if config_path.exists():
             try:
-                with open(config_path) as f:
-                    config = yaml.safe_load(f) or {}
+                with open(config_path, encoding="utf-8") as f:
+                    loaded = yaml.safe_load(f)
             except yaml.YAMLError as e:
                 print(
-                    f"Warning: existing config is invalid YAML ({e}), overwriting.",
+                    f"Error: existing configuration {config_path} is invalid YAML ({e}); "
+                    "refusing to overwrite.",
                     file=sys.stderr,
                 )
-                config = {}
+                sys.exit(1)
             except OSError as e:
                 print(
-                    f"Warning: could not read existing config ({e}), creating new.",
+                    f"Error: could not read existing configuration {config_path} ({e}); "
+                    "refusing to overwrite.",
                     file=sys.stderr,
                 )
-                config = {}
+                sys.exit(1)
+            if loaded is not None and not isinstance(loaded, dict):
+                print(
+                    f"Error: existing configuration {config_path} is not a YAML mapping; "
+                    "refusing to overwrite.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            config = dict(loaded) if isinstance(loaded, dict) else {}
 
         config["examiner"] = examiner_val
         # Remove deprecated 'analyst' key if present
         config.pop("analyst", None)
 
         try:
-            from vhir_cli.case_io import _atomic_write
-
-            _atomic_write(config_path, yaml.dump(config, default_flow_style=False))
-        except (OSError, yaml.YAMLError) as e:
+            atomic_io.atomic_write_text(
+                config_path,
+                yaml.dump(config, default_flow_style=False),
+                mode=0o600,
+            )
+        except (OSError, ValueError, yaml.YAMLError) as e:
             print(f"Failed to write configuration: {e}", file=sys.stderr)
-            return
+            sys.exit(1)
         print(f"Examiner identity set to: {examiner_val}")
         return
 

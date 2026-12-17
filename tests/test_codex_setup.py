@@ -690,6 +690,8 @@ def test_remote_codex_trusts_the_ca_copied_from_the_sift(laptop, monkeypatch, ca
 def _windows_ca_note(monkeypatch, capsys, ca):
     import vhir_cli.gateway as gw
 
+    monkeypatch.delenv("CODEX_CA_CERTIFICATE", raising=False)
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
     monkeypatch.setattr(gw, "find_ca_cert", lambda: ca)
     monkeypatch.setattr(cs, "_gateway_uses_https", lambda s: True)
     monkeypatch.setattr(cs.sys, "platform", "win32")

@@ -110,6 +110,15 @@ def rows_for(client: str):
 SANDBOX_OFF = "SANDBOX OFF: Bash runs unconfined when the sandbox can't start"
 
 
+SANDBOX_OFF_WINDOWS = (
+    "SANDBOX OFF: Windows has no bubblewrap (bwrap) sandbox for Claude Code"
+)
+CODEX_OFF_WINDOWS = (
+    "CODEX CONTROLS OFF: Windows has no /etc/codex/requirements.toml managed layer; "
+    "profile settings are user-switchable"
+)
+
+
 def block_lines(
     client: str, sandbox_off: bool = False, not_applied: str = ""
 ) -> list[str]:
@@ -117,13 +126,15 @@ def block_lines(
     as MCP-only). `not_applied` says why the client's own controls aren't
     in effect as shipped: the block then claims none of them, only the
     server-side rows."""
+    import sys
+
     kind = client if client in (CLAUDE, CODEX) else MCP
     lines = ["  Controls (as deployed now):"]
     for name, clients, protects, gaps in rows_for(kind):
         if not_applied and clients != ALL:
             continue
         if name == "Sandbox" and sandbox_off:
-            protects = SANDBOX_OFF
+            protects = SANDBOX_OFF_WINDOWS if sys.platform == "win32" else SANDBOX_OFF
         lines.append(f"    {name}: {protects}.")
         lines.append(f"      Doesn't cover: {gaps}.")
     if not_applied:
@@ -134,45 +145,34 @@ def block_lines(
 def _codex_not_applied() -> str:
     """Why Codex's controls aren't in effect as shipped, or "" when they are:
     our requirements file, exactly as setup writes it, with its hooks."""
-    from pathlib import Path
+    import sys
 
-    from vhir_cli.commands import codex_controls as cc
+    if sys.platform == "win32":
+        return CODEX_OFF_WINDOWS
+    from vhir_cli import control_state
 
-    state = cc.codex_controls_state([CODEX])
-    setup = "run vhir setup client --client=codex"
-    if state == "off":
-        return f"CODEX CONTROLS OFF: {cc.REQUIREMENTS} isn't installed; {setup} to turn them on"
-    if state == "admin-file":
-        return (
-            f"{cc.REQUIREMENTS} is an administrator's own file; Valhuntir doesn't "
-            "check what it requires (merge the block setup prints to have its controls)"
-        )
-    found = cc._sources()
-    if found is None or not cc._same(cc.render(found[0], Path.home()), found[1]):
-        return (
-            f"Valhuntir's controls aren't fully applied in {cc.REQUIREMENTS} "
-            f"(declined or edited); {setup} to apply them"
-        )
-    return ""
+    return control_state.codex_not_applied()
 
 
 def applied(client: str, settings_path=None) -> tuple[bool, str]:
     """(sandbox off, why not applied) for `client` as installed now, read
     from the files themselves, never from what setup meant to install. The
     controls are on only when the file holds every control as shipped."""
+    import sys
+
     if client == CLAUDE:
         from pathlib import Path
 
-        from vhir_cli.commands.client_setup import settings_applied
+        from vhir_cli import control_state
 
         path = Path(settings_path or Path.home() / ".claude" / "settings.json")
-        on, sandbox_off = settings_applied(path)
+        on, sandbox_off = control_state.claude_settings_applied(path)
         if not on:
             return False, (
                 f"Valhuntir's controls aren't fully applied in {path} (declined or "
                 "edited); run vhir setup client to apply them"
             )
-        return sandbox_off, ""
+        return (True if sys.platform == "win32" else sandbox_off), ""
     if client == CODEX:
         return False, _codex_not_applied()
     return False, ""

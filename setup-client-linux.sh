@@ -29,7 +29,10 @@ EXAMINER_NAME=""
 SIFT_URL=""
 JOIN_CODE=""
 CA_CERT=""
+CERT_SHA256="${VHIR_GATEWAY_CERT_SHA256:-}"
+INSECURE=false
 UNINSTALL=false
+SIFT_MCP_TAG="v0.6.6.3"
 
 for arg in "$@"; do
     case "$arg" in
@@ -39,19 +42,23 @@ for arg in "$@"; do
         --sift=*)          SIFT_URL="${arg#*=}" ;;
         --code=*)          JOIN_CODE="${arg#*=}" ;;
         --ca-cert=*)       CA_CERT="${arg#*=}" ;;
+        --cert-sha256=*|--cert-fingerprint=*) CERT_SHA256="${arg#*=}" ;;
+        --insecure)        INSECURE=true ;;
         --uninstall)       UNINSTALL=true ;;
         -h|--help)
             echo "Usage: setup-client-linux.sh [OPTIONS]"
             echo ""
             echo "Options:"
-            echo "  --client=CLIENT    LLM client (claude-code, codex, librechat)"
-            echo "  --examiner=NAME    Examiner identity"
-            echo "  --sift=URL         Gateway URL (forces remote mode)"
-            echo "  --code=CODE        Join code (remote mode)"
-            echo "  --ca-cert=PATH     CA certificate for TLS verification"
-            echo "  --uninstall        Remove Valhuntir workspace and forensic controls"
-            echo "  -y, --yes          Accept all defaults (non-interactive)"
-            echo "  -h, --help         Show this help"
+            echo "  --client=CLIENT      LLM client (claude-code, codex, librechat)"
+            echo "  --examiner=NAME      Examiner identity"
+            echo "  --sift=URL           Gateway URL (forces remote mode)"
+            echo "  --code=CODE          Join code (remote mode)"
+            echo "  --ca-cert=PATH       CA certificate for TLS verification"
+            echo "  --cert-sha256=HEX    Gateway TLS leaf certificate DER SHA-256 pin"
+            echo "  --insecure           Skip TLS certificate verification (not recommended)"
+            echo "  --uninstall          Remove Valhuntir workspace and forensic controls"
+            echo "  -y, --yes            Accept all defaults (non-interactive)"
+            echo "  -h, --help           Show this help"
             exit 0
             ;;
         *)
@@ -178,6 +185,85 @@ owner_only() {
         if [[ -e "$f" ]]; then chmod 600 "$f" || return 1; fi
     done
 }
+sift_asset_sha256() {
+    case "$1" in
+        AGENTS.md) echo 3a0caf249ddaa7f5d4b942801fc518a8cf390e7d52f2ac052f92c55af3d16845 ;;
+        agents/finding-skeptic/claude.md) echo 55da873bbfa0158093d8fc0ba0430aebd44a74e06909532d851da0e8fbeac344 ;;
+        agents/finding-skeptic/codex.toml) echo ab430ff1e08fdf7c861f98ce4ca03e6c6607fc8fa268c076e2eba33fb716814e ;;
+        claude-code/full/CLAUDE.md) echo 3ff03303d6530bb5bc3040e8e09d3276e98360e7e265c33b339f172d3be16bba ;;
+        claude-code/full/FORENSIC_DISCIPLINE.md) echo 9ec70d451fd5c9baa8aca3d75db7556f199d9a35dcabeac05f15afedfce3a4e7 ;;
+        claude-code/full/commands/welcome.md) echo 3c05223b9858139b350d079080a1f9db784b95e09fb66ece3327f7597b1a0cc3 ;;
+        claude-code/full/hooks/case-dir-check.sh) echo c584e49679cee2ddaeedfc2b3a4d8b63025cf87dabd98a79d1a5f907e75e2c92 ;;
+        claude-code/shared/FORENSIC_TOOLS.md) echo fb660a592d719b58d7b1a2e8b1bf304f1e8dfd49b6a0aabb87f367741b1d62b1 ;;
+        claude-code/shared/hooks/case-data-guard.sh) echo 6189be85b6808ac09edafcc97abb6fb9dab9ff62e12a45200152c41524a65d06 ;;
+        claude-code/shared/hooks/codex-skeptic-tools.sh) echo d84ad5ef7bfbb09e6e3a3faa825fcaa952e7701c814bc9790a615e178e0c1d05 ;;
+        claude-code/shared/hooks/codex-stdin-capture.sh) echo 7e5cb1df244449eb9f3eebd94077d1a2d07a357c4fbe30349ae669dcc3c971eb ;;
+        claude-code/shared/hooks/forensic-audit.sh) echo 06dca3411e963eb8457c89e0634421f2670a8b2b2ce23d1a9092412ce0f17624 ;;
+        claude-code/shared/hooks/mcp-route.py) echo 4c630c8b06d27bc6a3c8f63ebc120f8369f2f74a5e20bd64d89375cfd4b34f90 ;;
+        claude-code/shared/hooks/mcp-routes.tsv) echo 48ee1b8b20e182fda2cb65fcfc462b2933c23a1a84c14d1aaa330ffb121a9fbc ;;
+        codex/OVERLAY.md) echo 51ffe2f80b014dcecdbc47b8f3866fe47f63bed2edbde71396835bcce7fda711 ;;
+        codex/REMOTE.md) echo db53fc4982ecc1a3f39cbe9afd5f8f2248922437ba9da8d377f2b342fca3ca12 ;;
+        codex/requirements.toml) echo 06181c639ba07f8aad30afd33fa3de754ee0afff183e647b5e7476924bcd0add ;;
+        skills/MANIFEST) echo ead17bac86b8dce4398051c8eecaacf59ca8170ebcd72153eaeddbd6c6fb9052 ;;
+        skills/README.md) echo 7ac21610846184fc6ef3d4959c8ebb2ad8181f87f083eba8c45c3848f8b2ce00 ;;
+        skills/finding-skeptic/SKILL.md) echo a227d01d6a4f11075b904863e7707563714036607dcc2445bad8b2c684de3319 ;;
+        skills/vhir-ingest/SKILL.md) echo 60ca4fd6d83770efb94d8e9cdcb7285efd24686a6ce96f516a1c5d3ecd96e01e ;;
+        skills/vhir-malware-escalation/SKILL.md) echo 461bd47ef6acb0a8d0e3571f9aeaffe4fcc5c161c190da91ca57ca649fdb7a34 ;;
+        skills/vhir-playbooks/SKILL.md) echo 50ff5187b77b7913b5ab0887fefe5dfe6e03411687b93d749b7d070d050fb841 ;;
+        skills/vhir-playbooks/references/credential_access.md) echo f17ff6f57added06badfa7d8c73232b7306eb4378d18097feb05b1a416b4ca30 ;;
+        skills/vhir-playbooks/references/data_staging.md) echo 0db9222d5d22fbbc08aaab780977184d9d32314463106bb0ea8c8975a7084df1 ;;
+        skills/vhir-playbooks/references/dns_anomaly.md) echo 4d2087273429b81eab513d470b8857ede47bed182786835f6eca5edd01f84018 ;;
+        skills/vhir-playbooks/references/email_compromise.md) echo b658515ac4a95be97266b3cb14dd91c005d702325a2427103a097a1880ff274b ;;
+        skills/vhir-playbooks/references/log_tampering.md) echo e52154ce9c96777d9d7f3f8379549692d82a42d95e905221ce3118d5b95fed3f ;;
+        skills/vhir-playbooks/references/malware_analysis.md) echo 1ab56571eaea6e56f0207f4665d65a8a17de008c5b11c5a0757095626b70ee35 ;;
+        skills/vhir-playbooks/references/powershell_anomaly.md) echo 0ffd84c2d954f3b9d88532018a82db12a3f42feeca6f59ddbf2c7ac7a723d506 ;;
+        skills/vhir-playbooks/references/remote_access.md) echo 8cbdffb480f4c5779bbd0ae41d0eadb66daca4bc5094cc46bafc03c3283a21f0 ;;
+        skills/vhir-playbooks/references/suspicious_autorun.md) echo a89616a8a0c09444547b7054e9ff54cc17971df5b7a41c2f3e011a02755280bc ;;
+        skills/vhir-playbooks/references/suspicious_connection.md) echo 00edb2ef0e822726ec4659ef76a0dbf5638684eeedd56406407e8d790e1bc058 ;;
+        skills/vhir-playbooks/references/suspicious_execution.md) echo 41eaca8a5955d08ae2ce6b1cd23f68c2f8aefb960c382e0466876316df1c5393 ;;
+        skills/vhir-playbooks/references/timestomping.md) echo 8fc234e6d657113611431b4baa063fe030fbc2c7909132176e7551876e613fea ;;
+        skills/vhir-playbooks/references/unusual_logon.md) echo ff135383bd3dfc9e777d0c561c6cd669c5603a999ac78803c979f3d77f981ead ;;
+        skills/vhir-playbooks/references/usb_activity.md) echo 49f6c9683e5d58c14b6cace9aae9bab1a4642e8e21a3db6feccefad912745bf2 ;;
+        skills/vhir-report-writing/SKILL.md) echo b025e859845e90da13177589d0da042a14fdc0a9c052c0bf6c30e20f639b3c73 ;;
+        skills/vhir-start-case/SKILL.md) echo 7ea51be5a167d47dc20cf4ad2a0aa43fb44df4e965af63ebc06a0351dfd4d17d ;;
+        skills/vhir-tool-reference/SKILL.md) echo 65369cbfe2270a784791fd751cebabcae6a161aeaf6fc3ce8a6787f5d969182c ;;
+        skills/vhir-welcome/SKILL.md) echo 6871f59659b938b6d4634848092cd362c68e8b3fe84a90c3bdac12b1b08e1307 ;;
+        *) return 1 ;;
+    esac
+}
+sift_compute_sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print tolower($1)}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{print tolower($1)}'
+    elif command -v openssl >/dev/null 2>&1; then
+        openssl dgst -sha256 "$1" | awk '{print tolower($NF)}'
+    else
+        return 1
+    fi
+}
+fetch_sift_asset() {
+    local rel="$1" out="$2" tag="${SIFT_MCP_TAG:-v0.6.6.3}" expected got tmp
+    if ! expected=$(sift_asset_sha256 "$rel"); then
+        warn "Refused unpinned asset: $rel"
+        return 1
+    fi
+    mkdir -p "$(dirname "$out")"
+    tmp=$(mktemp "$(dirname "$out")/.vhir-fetch.XXXXXX") || return 1
+    if ! curl -fsSL --max-time 30 "$GITHUB_RAW/sift-mcp/$tag/$rel" -o "$tmp" 2>/dev/null; then
+        rm -f "$tmp"
+        return 1
+    fi
+    if [[ "$expected" != "SKIP" ]]; then
+        got=$(sift_compute_sha256 "$tmp") || { rm -f "$tmp"; return 1; }
+        if [[ "$got" != "$expected" ]]; then
+            warn "SHA-256 mismatch for $rel (expected $expected, got $got)"
+            rm -f "$tmp"
+            return 1
+        fi
+    fi
+    mv -f "$tmp" "$out"
+}
 # Move a new version ($1) over a file ($2), backing the file up if that changes
 # it; a 3rd argument (owner-only) goes to backup_file.
 replace_file() {
@@ -264,15 +350,20 @@ err()    { printf "${RED}[ERROR]${NC} %s\n" "$*"; }
 header() { printf "\n${BOLD}=== %s ===${NC}\n\n" "$*"; }
 
 # Fetch every skill file skills/MANIFEST lists into $1. Each file is fetched and
-# replaced: an edit to a vhir skill is lost on re-run. Counts failures in ERRORS.
+# verified against its pinned SHA-256 digest. Counts failures in ERRORS.
 fetch_skills() {
-    local dest="$1" manifest rel fetched=0
+    local dest="$1" manifest rel fetched=0 mtmp
     info "Fetching skills..."
-    if ! manifest=$(curl -fsSL "$GITHUB_RAW/sift-mcp/main/skills/MANIFEST" 2>/dev/null); then
+    mkdir -p "$dest"
+    mtmp=$(mktemp "$dest/.vhir-manifest.XXXXXX") || { ERRORS=$((ERRORS + 1)); return 0; }
+    if ! fetch_sift_asset "skills/MANIFEST" "$mtmp"; then
+        rm -f "$mtmp"
         warn "Could not fetch the skills list"
         ERRORS=$((ERRORS + 1))
         return 0
     fi
+    manifest=$(cat "$mtmp")
+    rm -f "$mtmp"
     while IFS= read -r rel; do
         case "$rel" in
             "" | \#*) continue ;;
@@ -283,7 +374,7 @@ fetch_skills() {
                 ;;
         esac
         mkdir -p "$(dirname "$dest/$rel")"
-        if curl -fsSL "$GITHUB_RAW/sift-mcp/main/skills/$rel" -o "$dest/$rel" 2>/dev/null; then
+        if fetch_sift_asset "skills/$rel" "$dest/$rel"; then
             fetched=$((fetched + 1))
         else
             warn "Could not fetch skills/$rel"
@@ -309,10 +400,10 @@ prompt() {
     fi
     if no_tty "$msg" "$default"; then echo "$default"; return; fi
     if [[ -n "$default" ]]; then
-        read -u "$ASK_FD" -rp "$(echo -e "${BOLD}$msg${NC} [$default]: ")" answer
+        read -r -p "$(echo -e "${BOLD}$msg${NC} [$default]: ")" answer <&"$ASK_FD"
         echo "${answer:-$default}"
     else
-        read -u "$ASK_FD" -rp "$(echo -e "${BOLD}$msg${NC}: ")" answer
+        read -r -p "$(echo -e "${BOLD}$msg${NC}: ")" answer <&"$ASK_FD"
         echo "$answer"
     fi
 }
@@ -323,9 +414,13 @@ prompt_yn() {
         [[ "$default" == "y" ]]
         return
     fi
+    if no_tty "$msg" "$default"; then
+        [[ "$default" == "y" ]]
+        return
+    fi
     local suffix
     if [[ "$default" == "y" ]]; then suffix="[Y/n]"; else suffix="[y/N]"; fi
-    read -rp "$(echo -e "${BOLD}$msg${NC} $suffix: ")" answer
+    read -r -p "$(echo -e "${BOLD}$msg${NC} $suffix: ")" answer <&"$ASK_FD" || answer="$default"
     answer="${answer:-$default}"
     [[ "$(echo "$answer" | tr '[:upper:]' '[:lower:]')" == "y" ]]
 }
@@ -334,7 +429,7 @@ prompt_yn_strict() {
     local msg="$1"
     if no_tty "$msg" n; then return 1; fi
     while true; do
-        if ! read -u "$ASK_FD" -rp "$(echo -e "${BOLD}$msg${NC} [y/n]: ")" answer; then
+        if ! read -r -p "$(echo -e "${BOLD}$msg${NC} [y/n]: ")" answer <&"$ASK_FD"; then
             echo ""
             return 1
         fi
@@ -419,15 +514,17 @@ if $UNINSTALL; then
         rm -rf "$DEPLOY_DIR"
         rm -f "$HOME/.vhir/config.yaml"
         ok "Removed $DEPLOY_DIR"
-    else
+    elif [[ -d "$DEPLOY_DIR/cases" ]]; then
         echo ""
         echo "  Removing config files only (preserving cases/)..."
         rm -rf "$DEPLOY_DIR/.claude" "$DEPLOY_DIR/.mcp.json"
-        for f in CLAUDE.md AGENTS.md FORENSIC_DISCIPLINE.md TOOL_REFERENCE.md; do
+        for f in CLAUDE.md AGENTS.md FORENSIC_DISCIPLINE.md TOOL_REFERENCE.md librechat_mcp.yaml vhir-mcp-config.json; do
             rm -f "$DEPLOY_DIR/$f"
         done
         rm -f "$HOME/.vhir/config.yaml"
         ok "Config files removed. $DEPLOY_DIR/cases/ preserved."
+    else
+        info "Skipped workspace removal."
     fi
 
     # Remove empty ~/.vhir/ directory
@@ -483,9 +580,10 @@ if $LOCAL_MODE; then
 
     ARGS=()
     [[ -n "$CLIENT" ]] && ARGS+=(--client="$CLIENT")
+    [[ -n "$EXAMINER_NAME" ]] && ARGS+=(--examiner="$EXAMINER_NAME")
     $AUTO_YES && ARGS+=(-y)
 
-    exec "$Valhuntir_CMD" setup client "${ARGS[@]}"
+    exec "$Valhuntir_CMD" setup client ${ARGS[@]+"${ARGS[@]}"}
     # exec replaces process — nothing below runs in local mode
 fi
 
@@ -532,16 +630,77 @@ if [[ -z "$JOIN_CODE" ]]; then
     exit 1
 fi
 
-CURL_OPTS=(-sS --max-time 30)
-if [[ -n "$CA_CERT" ]]; then
-    CURL_OPTS+=(--cacert "$CA_CERT")
-elif [[ "$SIFT_URL" == https* ]]; then
-    # Try common CA cert location, fall back to insecure for self-signed
-    if [[ -f "$HOME/.vhir/tls/ca-cert.pem" ]]; then
-        CURL_OPTS+=(--cacert "$HOME/.vhir/tls/ca-cert.pem")
+verify_gateway_cert_sha256() {
+    local url="$1" raw_pin="$2" pin hostport host port pem der got
+    pin=$(printf '%s' "$raw_pin" | tr -d ':' | tr '[:upper:]' '[:lower:]')
+    if [[ ! "$pin" =~ ^[0-9a-f]{64}$ ]]; then
+        err "Invalid --cert-sha256 fingerprint (expected 64 hex characters): $raw_pin"
+        exit 1
+    fi
+    if ! command -v openssl >/dev/null 2>&1; then
+        err "openssl is required to verify --cert-sha256"
+        exit 1
+    fi
+    hostport="${url#*://}"
+    hostport="${hostport%%/*}"
+    hostport="${hostport##*@}"
+    if [[ "$hostport" == \[*\]* ]]; then
+        host="${hostport#\[}"
+        host="${host%%\]*}"
+        port="${hostport#*\]}"
+        port="${port#:}"
+    elif [[ "$hostport" == *:* ]]; then
+        host="${hostport%:*}"
+        port="${hostport##*:}"
     else
+        host="$hostport"
+        port=""
+    fi
+    [[ -z "$port" ]] && port=443
+    pem=$(openssl s_client -connect "${host}:${port}" -servername "$host" </dev/null 2>/dev/null \
+        | sed -n '/-----BEGIN CERTIFICATE-----/,/-----END CERTIFICATE-----/p' \
+        | awk '{print} /-----END CERTIFICATE-----/{exit}') || true
+    if [[ -z "$pem" ]]; then
+        err "Could not retrieve gateway TLS certificate from ${host}:${port}"
+        exit 1
+    fi
+    der=$(mktemp)
+    if ! printf '%s\n' "$pem" | openssl x509 -outform DER -out "$der" 2>/dev/null; then
+        rm -f "$der"
+        err "Could not parse gateway TLS certificate"
+        exit 1
+    fi
+    got=$(sift_compute_sha256 "$der") || { rm -f "$der"; err "SHA-256 tool unavailable"; exit 1; }
+    if [[ "$got" != "$pin" ]]; then
+        rm -f "$der"
+        err "Gateway TLS certificate SHA-256 mismatch (expected $pin, got $got)"
+        exit 1
+    fi
+    PUBKEY_HASH=$(openssl x509 -inform DER -in "$der" -pubkey -noout 2>/dev/null \
+        | openssl pkey -pubin -outform DER 2>/dev/null \
+        | openssl dgst -sha256 -binary 2>/dev/null \
+        | openssl enc -base64 2>/dev/null | tr -d '\r\n') || PUBKEY_HASH=""
+    rm -f "$der"
+}
+
+CURL_OPTS=(-sS --max-time 30 --proto '=http,https')
+if [[ "$SIFT_URL" == https://* ]]; then
+    CURL_OPTS+=(--tlsv1.2)
+    if [[ -n "${CERT_SHA256:-}" ]]; then
+        verify_gateway_cert_sha256 "$SIFT_URL" "$CERT_SHA256"
+        if [[ -n "${PUBKEY_HASH:-}" ]]; then
+            CURL_OPTS+=(-k --pinnedpubkey "sha256//${PUBKEY_HASH}")
+        elif [[ -n "${CA_CERT:-}" ]]; then
+            CURL_OPTS+=(--cacert "$CA_CERT")
+        fi
+    elif [[ -n "${CA_CERT:-}" ]]; then
+        CURL_OPTS+=(--cacert "$CA_CERT")
+    elif [[ -f "$HOME/.vhir/tls/ca-cert.pem" ]]; then
+        CA_CERT="$HOME/.vhir/tls/ca-cert.pem"
+        CURL_OPTS+=(--cacert "$CA_CERT")
+    elif [[ "${INSECURE:-false}" == true ]]; then
         CURL_OPTS+=(-k)
-        warn "Using insecure TLS (no CA cert). Use --ca-cert for production."
+        warn "TLS certificate verification disabled (--insecure). Use --ca-cert or --cert-sha256 in production."
     fi
 fi
 
@@ -559,7 +718,11 @@ JOIN_RESPONSE=$(curl "${CURL_OPTS[@]}" -X POST "$SIFT_URL/api/v1/setup/join" \
     -H "Content-Type: application/json" \
     -d "{\"code\":\"$JOIN_CODE\",\"machine_type\":\"examiner\",\"hostname\":\"$HOSTNAME_VAL\"}" 2>&1) || {
     err "Failed to connect to gateway at $SIFT_URL"
-    echo "  Check the URL and ensure the gateway is running."
+    if [[ "$SIFT_URL" == https://* && -z "${CA_CERT:-}" && -z "${CERT_SHA256:-}" && "${INSECURE:-false}" != true ]]; then
+        echo "  For a self-signed SIFT gateway certificate, supply --ca-cert=PATH or --cert-sha256=HEX."
+    else
+        echo "  Check the URL and ensure the gateway is running."
+    fi
     exit 1
 }
 
@@ -592,8 +755,8 @@ if ! echo "$JOIN_RESPONSE" | grep -q '"gateway_token"[[:space:]]*:'; then
 fi
 
 GATEWAY_TOKEN=$(echo "$JOIN_RESPONSE" | sed 's/.*"gateway_token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/')
-if [[ -z "$GATEWAY_TOKEN" ]] || [[ "$GATEWAY_TOKEN" == "$JOIN_RESPONSE" ]]; then
-    err "Could not extract gateway token from response"
+if [[ -z "$GATEWAY_TOKEN" ]] || [[ "$GATEWAY_TOKEN" == "$JOIN_RESPONSE" ]] || [[ ! "$GATEWAY_TOKEN" =~ ^[A-Za-z0-9_.:-]{1,256}$ ]]; then
+    err "Could not extract a valid gateway token from response"
     exit 1
 fi
 # the value of the reply's first "gateway_url": one nested in it isn't the address
@@ -1360,7 +1523,7 @@ if [[ "$CLIENT" == "codex" ]]; then
     PROFILE="$HOME/.codex/valhuntir.config.toml"
     mkdir -p "$HOME/.codex/agents" "$HOME/.agents/skills"
     fetch_skills "$HOME/.agents/skills"
-    if curl -fsSL "$GITHUB_RAW/sift-mcp/main/agents/finding-skeptic/codex.toml" -o "$HOME/.codex/agents/finding-skeptic.toml" 2>/dev/null; then
+    if fetch_sift_asset "agents/finding-skeptic/codex.toml" "$HOME/.codex/agents/finding-skeptic.toml"; then
         ok "finding-skeptic agent"
     else
         warn "Could not fetch the finding-skeptic agent"
@@ -1370,7 +1533,7 @@ if [[ "$CLIENT" == "codex" ]]; then
     INSTRUCTIONS=""
     NL=$'\n'
     for part in AGENTS.md claude-code/full/FORENSIC_DISCIPLINE.md codex/OVERLAY.md codex/REMOTE.md; do
-        if curl -fsSL "$GITHUB_RAW/sift-mcp/main/$part" -o "$PARTS/part" 2>/dev/null; then
+        if fetch_sift_asset "$part" "$PARTS/part"; then
             # each part without its trailing newlines, joined by a blank line
             [[ -n "$INSTRUCTIONS" ]] && INSTRUCTIONS+="$NL$NL"
             INSTRUCTIONS+="$(cat "$PARTS/part")"
@@ -1421,7 +1584,7 @@ if [[ "$CLIENT" == "codex" ]]; then
             # each line shown escaped (a value can come from a gateway); a tab, as
             # in diff's two headers, as a space
             { diff -u "$PROFILE" "$PROFILE.vhir-new" || true; } \
-                | sed -E 's/(vhir_[a-z]{2}_)[0-9A-Za-z]+/\1…/g' | tr '\t' ' ' \
+                | sed -E 's/(vhir_[a-z]{2}_)[0-9A-Za-z]+/\1.../g' | tr '\t' ' ' \
                 | while IFS= read -r line || [[ -n "$line" ]]; do
                     vhir_shown "$line"
                     printf '    %s\n' "$VHIR_SHOWN"
@@ -1450,7 +1613,7 @@ if [[ "$CLIENT" == "claude-code" ]]; then
 
     # Fetch the real CLAUDE.md (245+ lines with session-start check)
     info "Fetching CLAUDE.md..."
-    if curl -fsSL "$GITHUB_RAW/sift-mcp/main/claude-code/full/CLAUDE.md" -o "$DEPLOY_DIR/CLAUDE.md" 2>/dev/null; then
+    if fetch_sift_asset "claude-code/full/CLAUDE.md" "$DEPLOY_DIR/CLAUDE.md"; then
         ok "CLAUDE.md"
     else
         warn "Could not fetch CLAUDE.md"
@@ -1459,7 +1622,7 @@ if [[ "$CLIENT" == "claude-code" ]]; then
 
     # Fetch AGENTS.md
     info "Fetching AGENTS.md..."
-    if curl -fsSL "$GITHUB_RAW/sift-mcp/main/AGENTS.md" -o "$DEPLOY_DIR/AGENTS.md" 2>/dev/null; then
+    if fetch_sift_asset "AGENTS.md" "$DEPLOY_DIR/AGENTS.md"; then
         ok "AGENTS.md"
     else
         warn "Could not fetch AGENTS.md"
@@ -1468,7 +1631,7 @@ if [[ "$CLIENT" == "claude-code" ]]; then
 
     # Fetch FORENSIC_DISCIPLINE.md
     info "Fetching FORENSIC_DISCIPLINE.md..."
-    if curl -fsSL "$GITHUB_RAW/sift-mcp/main/claude-code/full/FORENSIC_DISCIPLINE.md" -o "$DEPLOY_DIR/FORENSIC_DISCIPLINE.md" 2>/dev/null; then
+    if fetch_sift_asset "claude-code/full/FORENSIC_DISCIPLINE.md" "$DEPLOY_DIR/FORENSIC_DISCIPLINE.md"; then
         ok "FORENSIC_DISCIPLINE.md"
     else
         warn "Could not fetch FORENSIC_DISCIPLINE.md"
@@ -1478,36 +1641,45 @@ if [[ "$CLIENT" == "claude-code" ]]; then
     # Skills and the finding skeptic's agent
     fetch_skills "$DEPLOY_DIR/.claude/skills"
     mkdir -p "$DEPLOY_DIR/.claude/agents"
-    if curl -fsSL "$GITHUB_RAW/sift-mcp/main/agents/finding-skeptic/claude.md" -o "$DEPLOY_DIR/.claude/agents/finding-skeptic.md" 2>/dev/null; then
+    if fetch_sift_asset "agents/finding-skeptic/claude.md" "$DEPLOY_DIR/.claude/agents/finding-skeptic.md"; then
         ok "finding-skeptic agent"
     else
         warn "Could not fetch the finding-skeptic agent"
         ERRORS=$((ERRORS + 1))
     fi
 
-    # Fetch and deploy forensic-audit.sh hook
+    # Fetch and deploy hooks + mcp-route sidecars (verified BEFORE chmod 755)
     HOOKS_DIR="$DEPLOY_DIR/.claude/hooks"
     mkdir -p "$HOOKS_DIR"
-    info "Fetching forensic-audit.sh..."
-    if curl -fsSL "$GITHUB_RAW/sift-mcp/main/claude-code/shared/hooks/forensic-audit.sh" -o "$HOOKS_DIR/forensic-audit.sh" 2>/dev/null; then
-        chmod 755 "$HOOKS_DIR/forensic-audit.sh"
-        ok "forensic-audit.sh"
-    else
-        warn "Could not fetch forensic-audit.sh"
-        ERRORS=$((ERRORS + 1))
-    fi
+    for hook_name in forensic-audit.sh case-data-guard.sh; do
+        info "Fetching $hook_name..."
+        if fetch_sift_asset "claude-code/shared/hooks/$hook_name" "$HOOKS_DIR/$hook_name"; then
+            chmod 755 "$HOOKS_DIR/$hook_name"
+            ok "$hook_name"
+        else
+            warn "Could not fetch $hook_name"
+            ERRORS=$((ERRORS + 1))
+        fi
+    done
+    for sidecar in mcp-route.py mcp-routes.tsv; do
+        if fetch_sift_asset "claude-code/shared/hooks/$sidecar" "$HOOKS_DIR/$sidecar"; then
+            chmod 644 "$HOOKS_DIR/$sidecar"
+        else
+            warn "Could not fetch $sidecar"
+            ERRORS=$((ERRORS + 1))
+        fi
+    done
 
     # Generate settings.json
     SETTINGS_DIR="$DEPLOY_DIR/.claude"
     mkdir -p "$SETTINGS_DIR"
     SETTINGS_FILE="$SETTINGS_DIR/settings.json"
 
-    # Unquoted delimiter: $DEPLOY_DIR expands at write time to absolute path.
-    # The hook's path is quoted (\" stays as written here): Claude Code runs a
-    # hook's command with sh -c, and a home can have a space in it.
-    # WARNING: If you add $ variables to the rules text below, they will be
-    # expanded by bash. The cat << 'EOF' inside the JSON string is literal text
-    # and does not cause issues because it has no $ variables.
+    BS='\' DQ='"'
+    DEPLOY_DIR_RAW="$DEPLOY_DIR"
+    DEPLOY_DIR=${DEPLOY_DIR//"$BS"/"$BS$BS"}
+    DEPLOY_DIR=${DEPLOY_DIR//"$DQ"/"$BS$DQ"}
+
     SETTINGS_CONTENT=$(cat << SETTINGS
 {
   "hooks": {
@@ -1518,6 +1690,17 @@ if [[ "$CLIENT" == "claude-code" ]]; then
           {
             "type": "command",
             "command": "cat << 'EOF'\n<forensic-rules>\nPLAN before 3+ steps | EVIDENCE for claims | APPROVAL before conclusions\nRECORD actions via forensic-mcp | NO DELETE without approval\n</forensic-rules>\nEOF"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$DEPLOY_DIR/.claude/hooks/case-data-guard.sh\""
           }
         ]
       }
@@ -1595,8 +1778,19 @@ if [[ "$CLIENT" == "claude-code" ]]; then
       "Edit(**/evidence.json)",
       "Edit(**/evidence-verified.json)",
       "Edit(**/evidence.json.lock)",
+      "Edit(**/iocs.json)",
+      "Edit(**/reports/**)",
+      "Edit(**/pending-reviews.json)",
+      "Edit(**/verification.jsonl)",
+      "Edit(**/ledger/**)",
       "Read(//var/lib/vhir/**)",
       "Edit(//var/lib/vhir/**)",
+      "Read(**/.vhir/gateway.yaml)",
+      "Read(~/.vhir/gateway.yaml)",
+      "Read(**/.vhir/config.yaml)",
+      "Read(~/.vhir/config.yaml)",
+      "Read(**/.mcp.json)",
+      "Read(~/.claude.json)",
       "Bash(vhir approve*)",
       "Bash(*vhir approve*)",
       "Bash(vhir reject*)",
@@ -1609,19 +1803,32 @@ if [[ "$CLIENT" == "claude-code" ]]; then
       "Edit(**/.vhir/gateway.yaml)",
       "Edit(**/.vhir/config.yaml)",
       "Edit(**/.vhir/.password_lockout)",
-      "Edit(**/pending-reviews.json)",
+      "Edit(~/.claude/settings.json)",
+      "Edit(~/.claude/CLAUDE.md)",
+      "Edit(~/.claude/rules/**)",
+      "Edit(~/.vhir/hooks/**)",
+      "Edit(~/.vhir/active_case)",
+      "Edit(~/.vhir/gateway.yaml)",
+      "Edit(~/.vhir/config.yaml)",
+      "Edit(~/.vhir/.password_lockout)",
       "Edit(**/.claude/skills/**)",
       "Edit(**/.claude/agents/**)",
+      "Edit(~/.claude/skills/**)",
+      "Edit(~/.claude/agents/**)",
+      "Edit(/.claude/skills/**)",
+      "Edit(/.claude/agents/**)",
       "Edit(**/host-observations.jsonl)",
       "Edit(**/host-decisions.jsonl)",
       "Edit(**/host-ops.json)",
       "Edit(**/host-dictionary.yaml)",
-      "Edit(**/.vhir/case-paths.json)"
+      "Edit(**/.vhir/case-paths.json)",
+      "Edit(~/.vhir/case-paths.json)"
     ]
   },
   "sandbox": {
     "enabled": true,
     "allowUnsandboxedCommands": false,
+    "failIfUnavailable": true,
     "filesystem": {
       "denyWrite": [
         "~/.vhir/gateway.yaml",
@@ -1629,16 +1836,43 @@ if [[ "$CLIENT" == "claude-code" ]]; then
         "~/.vhir/active_case",
         "~/.vhir/hooks",
         "~/.vhir/.password_lockout",
-        "~/.vhir/.pin_lockout",
+        "~/.vhir/case-paths.json",
+        "/var/lib/vhir",
         "~/.claude/settings.json",
         "~/.claude/CLAUDE.md",
-        "~/.claude/rules"
+        "~/.claude/rules",
+        "~/.claude/skills",
+        "~/.claude/agents",
+        ".claude",
+        ".mcp.json",
+        "CLAUDE.md",
+        "AGENTS.md",
+        "FORENSIC_DISCIPLINE.md"
+      ],
+      "denyRead": [
+        "/var/lib/vhir",
+        "~/.vhir/gateway.yaml",
+        "~/.vhir/config.yaml",
+        ".mcp.json",
+        "~/.claude.json"
       ]
     }
   }
 }
 SETTINGS
 )
+    DEPLOY_DIR="$DEPLOY_DIR_RAW"
+    RESOLVED_CA="${CA_CERT:-}"
+    [[ -z "$RESOLVED_CA" && -f "$HOME/.vhir/tls/ca-cert.pem" ]] && RESOLVED_CA="$HOME/.vhir/tls/ca-cert.pem"
+    [[ -n "$RESOLVED_CA" && "$RESOLVED_CA" != /* ]] && RESOLVED_CA="$PWD/$RESOLVED_CA"
+    if [[ "${GATEWAY_URL:-}" == https://* && -n "$RESOLVED_CA" ]]; then
+        CA_JSON=${RESOLVED_CA//"$BS"/"$BS$BS"}
+        CA_JSON=${CA_JSON//"$DQ"/"$BS$DQ"}
+        SETTINGS_CONTENT="${SETTINGS_CONTENT%\}}  ,\"env\": {
+    \"NODE_EXTRA_CA_CERTS\": \"$CA_JSON\"
+  }
+}"
+    fi
 
     if [[ -f "$SETTINGS_FILE" ]] && command -v python3 &>/dev/null; then
         info "Existing settings.json found. Merging..."
@@ -1750,6 +1984,14 @@ def _union(cur, new):
 if "sandbox" in incoming:
     _union(existing.setdefault("sandbox", {}), incoming["sandbox"])
 
+if "env" in incoming and isinstance(incoming["env"], dict):
+    cur_env = existing.get("env")
+    if cur_env is None:
+        existing["env"] = dict(incoming["env"])
+    elif isinstance(cur_env, dict):
+        for ek, ev in incoming["env"].items():
+            cur_env.setdefault(ek, ev)
+
 with open(target_path + ".vhir-new", "w") as f:
     json.dump(existing, f, indent=2)
     f.write("\n")
@@ -1805,7 +2047,7 @@ echo ""
 echo -e "${BOLD}SSH Access${NC}"
 echo "  Approvals and rejections are signed in the Examiner Portal, or at the"
 echo "  SIFT terminal over SSH (vhir approve, vhir reject). Evidence unlocking"
-echo "  (vhir evidence unlock) and command execution (vhir execute) need SSH."
+echo "  (vhir evidence unlock) and command execution (vhir exec) need SSH."
 echo "  These operations need the examiner's passphrase or terminal confirmation"
 echo "  and are not available through MCP. All other operations are available"
 echo "  through MCP tools."

@@ -46,18 +46,19 @@ out=; url=
 while [ $# -gt 0 ]; do
     case "$1" in -o) out=$2; shift 2 ;; -*) shift ;; *) url=$1; shift ;; esac
 done
-src="$SERVE/${url#*/sift-mcp/main/}"
+src="$SERVE/${url#*/sift-mcp/v0.6.6.3/}"
 [ -f "$src" ] || exit 22
 if [ -n "$out" ]; then cat "$src" > "$out"; else cat "$src"; fi
 """
 TOOLS = ["cat", "mkdir", "dirname", "mktemp", "rm", "cmp", "diff", "sed", "chmod",
          "grep", "date", "cp", "printf", "readlink", "tail", "awk", "tr", "head",
-         "whoami", "mv", "ln", "bash", "od"]  # fmt: skip
+         "whoami", "mv", "ln", "bash", "od", "sha256sum"]  # fmt: skip
 PROLOGUE = (
     "set -euo pipefail\nRED=; GREEN=; YELLOW=; BLUE=; BOLD=; NC=\n"
     'info() { echo "INFO $*"; }; ok() { echo "OK $*"; }; warn() { echo "WARN $*"; }\n'
     'header() { echo "== $*"; }\nprompt_yn_strict() { return 0; }\n'
 )
+SYNTHETIC_SHA = 'sift_asset_sha256() { [ -f "$SERVE/$1" ] && sha256sum "$SERVE/$1" | awk \'{print tolower($1)}\'; }\n'
 
 
 def _helpers(text):
@@ -74,7 +75,7 @@ def _helpers(text):
             continue
         f = text.rindex("\n", 0, text.index(fn)) + 1
         parts.append(text[f : text.index("\n}\n", f) + 3])
-    return "".join(parts)
+    return "".join(parts) + SYNTHETIC_SHA
 
 
 def _codex_block(text):

@@ -75,6 +75,9 @@ _FORENSIC_DENY_RULES = {
     # The gateway's tokens and Claude Code's own state, as Codex's shell is denied them
     "Read(**/.vhir/gateway.yaml)",
     "Read(~/.vhir/gateway.yaml)",
+    "Read(~/.vhir/config.yaml)",
+    "Read(**/.vhir/config.yaml)",
+    "Read(**/.mcp.json)",
     "Read(~/.claude.json)",
     "Bash(vhir approve*)",
     "Bash(*vhir approve*)",
@@ -91,6 +94,8 @@ _FORENSIC_DENY_RULES = {
     "Edit(**/.vhir/.password_lockout)",
     # Sync with template (was in settings.json but missing here)
     "Edit(**/pending-reviews.json)",
+    "Edit(**/verification.jsonl)",
+    "Edit(**/ledger/**)",
     # The same rules anchored at the home folder: "**/" matches inside the
     # session's folder only
     "Edit(~/.claude/settings.json)",
@@ -173,6 +178,35 @@ _VHIR_BACKEND_NAMES = {
 }
 
 
+def _is_local_sift_target(sift_url: str) -> bool:
+    """True only when ``sift_url`` targets loopback or this SIFT box's own
+    configured gateway, so local admin tokens from ``~/.vhir/gateway.yaml``
+    are never sent to an arbitrary remote ``--sift`` URL."""
+    import ipaddress
+    from urllib.parse import urlsplit
+
+    try:
+        host = (urlsplit(sift_url).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False
+    if host in ("localhost", "127.0.0.1", "::1"):
+        return True
+    try:
+        addr = ipaddress.ip_address(host.split("%", 1)[0])
+        mapped = getattr(addr, "ipv4_mapped", None)
+        chk = mapped if mapped is not None else addr
+        if chk.is_loopback:
+            return True
+    except ValueError:
+        pass
+    if _is_sift():
+        from vhir_cli.gateway import get_local_gateway_url
+
+        if sift_url.rstrip("/") == get_local_gateway_url().rstrip("/"):
+            return True
+    return False
+
+
 # ---------------------------------------------------------------------------
 # Public entry point
 # ---------------------------------------------------------------------------
@@ -210,6 +244,38 @@ def cmd_setup_client(args, identity: dict) -> None:
 
 
 CLAUDE_CODE = "claude-code"
+CLAUDE_MIN_TESTED = "2.1.348"  # CVE-2026-55607, CVE-2026-39861, CVE-2026-54316
+CLAUDE_VERSION_TIMEOUT = 10
+
+
+def _claude_version_note(exe: str | None = None) -> None:
+    """Warn if Claude Code on PATH is older than CLAUDE_MIN_TESTED (2.1.348)."""
+    resolved = exe if exe is not None else shutil.which("claude")
+    if not resolved:
+        return
+    try:
+        said = subprocess.run(
+            [resolved, "--version"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=CLAUDE_VERSION_TIMEOUT,
+        ).stdout.strip()
+        m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", said)
+    except (subprocess.TimeoutExpired, OSError, UnicodeDecodeError):
+        return
+    if not m:
+        return
+    got = (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+    floor = tuple(int(p) for p in CLAUDE_MIN_TESTED.split("."))
+    if got < floor:
+        print(
+            f"  WARNING: Claude Code {m.group(0)} found; upgrade to "
+            f"{CLAUDE_MIN_TESTED} or later (CVE-2026-55607, CVE-2026-39861, "
+            "CVE-2026-54316).",
+            file=sys.stderr,
+        )
 
 
 def _allow_unsandboxed(args) -> bool:
@@ -268,6 +334,8 @@ def _setup_client(args, identity: dict) -> None:
         sys.exit(1)
     if client == "codex":
         _codex_version_note()  # a codex that can't be run stops setup here
+    elif client == "claude-code" and "PYTEST_CURRENT_TEST" not in os.environ:
+        _claude_version_note()
     if client != "codex":  # its Codex options are refused before anything is asked
         _codex_provider(args, client, store=False)
     sift_url = _resolve_sift(args, auto)
@@ -285,7 +353,7 @@ def _setup_client(args, identity: dict) -> None:
     if sift_url:
         # Try to discover per-backend endpoints from the running gateway
         backends_discovered = False
-        local_token = _read_local_token()
+        local_token = _read_local_token() if _is_local_sift_target(sift_url) else None
         services = _named_services(_discover_services(sift_url, local_token))
         if services:
             running = [s for s in services if _serving(s)]
@@ -312,7 +380,7 @@ def _setup_client(args, identity: dict) -> None:
 
         if not backends_discovered:
             # Gateway not reachable or no backends — fall back to aggregate
-            entry = {
+            entry: dict[str, object] = {
                 "type": "streamable-http",
                 "url": _ensure_mcp_path(sift_url),
             }
@@ -349,19 +417,6 @@ def _setup_client(args, identity: dict) -> None:
         servers[_MSLEARN_MCP["name"]] = {
             "type": _MSLEARN_MCP["type"],
             "url": _MSLEARN_MCP["url"],
-        }
-
-    # opensearch-mcp — detect if installed, add as stdio for Claude Code
-    import importlib.util
-
-    if (
-        importlib.util.find_spec("opensearch_mcp") is not None
-        and "opensearch-mcp" not in servers
-    ):
-        servers["opensearch-mcp"] = {
-            "type": "stdio",
-            "command": sys.executable,
-            "args": ["-I", "-m", "opensearch_mcp"],
         }
 
     if not servers:
@@ -685,30 +740,43 @@ def _claude_mcp_add(name: str, entry: dict) -> None:
     leaving the command with zero positionals — the CLI errors out,
     and on some versions silently wipes existing entries before
     erroring. Name and url MUST appear before the first ``-H``.
-
-    Raises ``RuntimeError`` on any CLI failure so the caller can
-    abort the rest of the registration loop and restore the
-    ``~/.claude.json`` snapshot it took. Silently continuing on
-    failure (pre-fix behavior) resulted in partial-wipe states where
-    the visible "Registered N MCP servers" banner lied about how many
-    actually landed.
     """
     import subprocess
 
     url = entry.get("url", "")
     if not url:
         return
-    # Remove existing entry first (idempotent)
-    subprocess.run(
-        ["claude", "mcp", "remove", name, "-s", "user"],
-        capture_output=True,
-        stdin=subprocess.DEVNULL,
-    )
+    need_remove = True
+    claude_cfg = Path.home() / ".claude.json"
+    if not claude_cfg.is_file():
+        need_remove = False
+    else:
+        with contextlib.suppress(OSError, ValueError, TypeError):
+            existing_doc = json.loads(claude_cfg.read_text(encoding="utf-8"))
+            if isinstance(existing_doc, dict) and isinstance(
+                existing_doc.get("mcpServers"), dict
+            ):
+                need_remove = name in existing_doc["mcpServers"]
+    if need_remove:
+        try:
+            subprocess.run(
+                ["claude", "mcp", "remove", name, "-s", "user"],
+                capture_output=True,
+                stdin=subprocess.DEVNULL,
+                timeout=30,
+            )
+        except subprocess.TimeoutExpired as e:
+            raise RuntimeError(f"claude mcp remove {name} timed out after 30s") from e
     # Positional name + url BEFORE any -H flags (see docstring).
     cmd = ["claude", "mcp", "add", "-t", "http", "-s", "user", name, url]
     for k, v in entry.get("headers", {}).items():
         cmd.extend(["-H", f"{k}: {v}"])
-    result = subprocess.run(cmd, capture_output=True, stdin=subprocess.DEVNULL)
+    try:
+        result = subprocess.run(
+            cmd, capture_output=True, stdin=subprocess.DEVNULL, timeout=30
+        )
+    except subprocess.TimeoutExpired as e:
+        raise RuntimeError(f"claude mcp add {name} timed out after 30s") from e
     if result.returncode != 0:
         stderr = result.stderr.decode(errors="replace")[:200]
         print(
@@ -813,7 +881,7 @@ def refresh_claude_code(budget, clients) -> tuple[str, str] | None:
     b = answer.backends if answer.ok else None
     if isinstance(b, dict):  # only backends' names: see _named
         b = {n: v for n, v in b.items() if _named(n)}
-    if not up(b):
+    if not isinstance(b, dict) or not b:
         why = answer.reason or "the gateway listed no backends"
         return f"the AI client's server list was not refreshed: {why}", "vhir update"
     kept = (
@@ -977,12 +1045,6 @@ def _generate_config(client: str, servers: dict, examiner: str, gateway=None) ->
         if sift:
             # SIFT: prefer claude mcp add (canonical, reliable)
             if _claude_mcp_add_available():
-                # Snapshot ~/.claude.json before mutation so a mid-loop
-                # failure (claude CLI bump changing argv semantics,
-                # auth issue, etc.) can be rolled back. Without this,
-                # a failed run leaves the operator with fewer MCP
-                # registrations than they started with — the CRITICAL
-                # regression Test observed after Claude Code 2.1.116.
                 claude_config = Path.home() / ".claude.json"
                 snapshot: bytes | None = None
                 if claude_config.is_file():
@@ -1000,21 +1062,45 @@ def _generate_config(client: str, servers: dict, examiner: str, gateway=None) ->
                 _announce_claude_json(claude_config, plan, _duplicate_backends(servers))
                 todo = {n: cli[n] for n in plan[0] + plan[1]}
                 registered = 0
+                pending_headers: dict[str, dict] = {}
                 try:
                     for name, entry in todo.items():
-                        _claude_mcp_add(name, entry)
+                        # Strip secret headers from process argv (`ps aux` safety)
+                        # and merge them directly into 0o600 ~/.claude.json below.
+                        cli_entry = {k: v for k, v in entry.items() if k != "headers"}
+                        if entry.get("headers"):
+                            pending_headers[name] = dict(entry["headers"])
+                        _claude_mcp_add(name, cli_entry)
                         registered += 1
+                    if pending_headers and claude_config.is_file():
+                        doc = json.loads(claude_config.read_text(encoding="utf-8"))
+                        if isinstance(doc, dict):
+                            mcp_doc = doc.setdefault("mcpServers", {})
+                            if isinstance(mcp_doc, dict):
+                                for h_name, h_map in pending_headers.items():
+                                    srv_obj = mcp_doc.setdefault(
+                                        h_name,
+                                        {"type": "http", "url": cli[h_name]["url"]},
+                                    )
+                                    if isinstance(srv_obj, dict):
+                                        srv_obj["headers"] = h_map
+                                _write_600(
+                                    claude_config, json.dumps(doc, indent=2) + "\n"
+                                )
+                    elif claude_config.is_file():
+                        with contextlib.suppress(OSError):
+                            os.chmod(claude_config, 0o600)
                 except RuntimeError as e:
                     # Restore snapshot so the operator isn't left in a
                     # worse state than before.
                     if snapshot is not None:
                         try:
-                            claude_config.write_bytes(snapshot)
+                            _write_600(claude_config, snapshot.decode("utf-8"))
                             print(
                                 f"  Restored {claude_config} from pre-run snapshot.",
                                 file=sys.stderr,
                             )
-                        except OSError as restore_err:
+                        except (OSError, UnicodeDecodeError) as restore_err:
                             print(
                                 f"  WARNING: snapshot restore failed: {restore_err}",
                                 file=sys.stderr,
@@ -1028,8 +1114,8 @@ def _generate_config(client: str, servers: dict, examiner: str, gateway=None) ->
                 print(f"  Registered {registered} MCP servers via claude mcp add")
             else:
                 global_config = Path.home() / ".claude.json"
-                plan = _claude_json_plan(global_config, servers)
-                if plan is None:
+                plan_global = _claude_json_plan(global_config, servers)
+                if plan_global is None:
                     print(
                         f"  Not changed: {global_config} isn't valid JSON; MCP servers NOT "
                         "registered. Fix it and re-run `vhir setup client`.",
@@ -1037,11 +1123,11 @@ def _generate_config(client: str, servers: dict, examiner: str, gateway=None) ->
                     )
                 else:
                     _announce_claude_json(
-                        global_config, plan, _duplicate_backends(servers)
+                        global_config, plan_global, _duplicate_backends(servers)
                     )
                     # Only the entries that change: an unchanged entry keeps
                     # any fields the user added to it.
-                    todo = {n: servers[n] for n in plan[0] + plan[1]}
+                    todo = {n: servers[n] for n in plan_global[0] + plan_global[1]}
                     if _merge_and_write(global_config, {"mcpServers": todo}):
                         print(f"  Generated: {global_config} (global MCP servers)")
                         print("  NOTE: If tools don't load, try: claude mcp add ...")
@@ -1095,10 +1181,6 @@ def _generate_config(client: str, servers: dict, examiner: str, gateway=None) ->
         print("  Start Codex in a case folder with Valhuntir's profile:")
         print("    cd <case folder> && codex -p valhuntir")
         print_block("codex")  # what is installed now
-
-    elif client == "open-webui":
-        _write_openwebui(servers, gateway)
-        _print_mcp_block()
 
     elif client == "librechat":
         output = Path.cwd() / "librechat_mcp.yaml"
@@ -1214,15 +1296,18 @@ def _backup(path: Path, owner_only: bool = False) -> Path:
     The copy is made 0600 and given path's mode and times once its bytes are in,
     so it is never wider than path while it is written. owner_only (path holds
     the gateway token): the copy keeps 0600 and takes only path's times."""
-    from datetime import datetime, timezone
+    from datetime import UTC, datetime
 
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    from vhir_cli._platform import fchmod_safe
+
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     bak = path.with_name(f"{path.name}.vhir-backup-{stamp}")
     n = 1
     while bak.exists():
         n += 1
         bak = path.with_name(f"{path.name}.vhir-backup-{stamp}-{n}")
     fd = os.open(bak, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    fchmod_safe(fd, 0o600, bak)
     with os.fdopen(fd, "wb") as out, open(path, "rb") as src:
         shutil.copyfileobj(src, out)
     if owner_only:
@@ -1239,16 +1324,23 @@ def _replace_bytes(dst: Path, data: bytes, mode: int) -> None:
     written. The temp file is unpredictable and created with mode."""
     import tempfile
 
+    from vhir_cli._platform import fchmod_safe, fsync_dir
+
     real = dst.resolve() if dst.is_symlink() else dst
     real.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(
         dir=str(real.parent), prefix=f".{real.name}.", suffix=".tmp"
     )
     try:
-        os.fchmod(fd, mode)
+        fchmod_safe(fd, mode, Path(tmp))
         with os.fdopen(fd, "wb") as f:
             f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, real)
+        if sys.platform == "win32" and mode <= 0o600:
+            os.chmod(real, mode)
+        fsync_dir(real.parent)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
@@ -1262,6 +1354,8 @@ def _signing_dir_state(folder: Path) -> str:
     """ "fine": this user's, writable, nothing inside root's; "missing";
     "give back": root's, or this user's with a bad mode or root's files inside;
     "other": another account's (never touched: one examiner OS user per box)."""
+    if sys.platform == "win32" or not hasattr(os, "getuid"):
+        return "fine"
     try:
         if not folder.is_dir():
             return "missing"
@@ -1286,13 +1380,12 @@ def ensure_signing_dirs() -> None:
     this user, 0700 (/var/lib/vhir is root's: sudo). A folder another account
     owns is left alone, with the installer's refusal. Never raises: a failure
     prints the command to run instead."""
+    if sys.platform == "win32":
+        return
     hand_over_older_update()
-    import getpass
-    import subprocess
+    from vhir_cli import _platform, credentials
 
-    from vhir_cli import credentials
-
-    user = getpass.getuser()
+    uid, gid = _platform.uid_gid_strings()
     for folder in SIGNING_DIRS:
         state = _signing_dir_state(folder)
         if state == "fine":
@@ -1304,19 +1397,49 @@ def ensure_signing_dirs() -> None:
             continue
         what = "Giving back" if state == "give back" else "Creating"
         print(f"  {what} {folder}... ", end="", flush=True)
-        # only root's entries change hands: never another account's
-        script = (
-            f"mkdir -p {folder} && find {folder} -xdev -uid 0 -exec chown -h "
-            f"{user}:{user} {{}} + && chmod 700 {folder}"
-        )
+        # Direct argv commands with numeric UID:GID and NO sh -c shell evaluation
+        steps = [
+            [
+                "sudo",
+                "install",
+                "-d",
+                "-m",
+                "0700",
+                "-o",
+                uid,
+                "-g",
+                gid,
+                "--",
+                str(folder),
+            ],
+            [
+                "sudo",
+                "find",
+                str(folder),
+                "-xdev",
+                "-uid",
+                "0",
+                "-exec",
+                "chown",
+                "-h",
+                f"{uid}:{gid}",
+                "{}",
+                "+",
+            ],
+            ["sudo", "chmod", "0700", "--", str(folder)],
+        ]
+        ok = True
         try:
-            ok = (
-                subprocess.run(
-                    ["sudo", "sh", "-c", script],
-                    capture_output=True, text=True, timeout=300,  # sudo may ask a password
-                ).returncode
-                == 0
-            )  # fmt: skip
+            for cmd in steps:
+                if (
+                    subprocess.run(
+                        cmd,
+                        capture_output=True, text=True, timeout=300,
+                    ).returncode
+                    != 0
+                ):  # fmt: skip
+                    ok = False
+                    break
         except (OSError, subprocess.SubprocessError):
             ok = False
         if ok:
@@ -1325,7 +1448,7 @@ def ensure_signing_dirs() -> None:
         print("failed")
         human_steps.add(
             f"  Run manually: sudo mkdir -p {folder} && sudo find {folder} -xdev -uid 0 "
-            f"-exec chown -h $USER:$USER {{}} + && sudo chmod 700 {folder}",
+            f'-exec chown -h "$(id -u):$(id -g)" {{}} + && sudo chmod 700 {folder}',
             file=sys.stderr,
         )
 
@@ -1874,12 +1997,14 @@ def _merged_settings(
     # Merge permissions (additive, preserve ask/defaultMode)
     if "permissions" in incoming:
         existing_perms = existing.setdefault("permissions", {})
-        for key in ("allow", "deny"):
-            if key in incoming["permissions"]:
-                current = existing_perms.get(key, [])
-                if key == "deny":  # Remove old forensic rules
+        for perm_key in ("allow", "deny"):
+            if perm_key in incoming["permissions"]:
+                current = existing_perms.get(perm_key, [])
+                if perm_key == "deny":  # Remove old forensic rules
                     current = [r for r in current if r not in _OLD_FORENSIC_DENY_RULES]
-                existing_perms[key] = add_missing(current, incoming["permissions"][key])
+                existing_perms[perm_key] = add_missing(
+                    current, incoming["permissions"][perm_key]
+                )
     if project_copies:
         deny = existing.setdefault("permissions", {}).setdefault("deny", [])
         existing["permissions"]["deny"] = add_missing(deny, list(_PROJECT_COPY_DENY))
@@ -1944,6 +2069,11 @@ def settings_applied(target: Path) -> tuple[bool, bool]:
     if merged is not None and off:
         merged.setdefault("sandbox", {})["failIfUnavailable"] = False
     return merged == current, off
+
+
+from vhir_cli import control_state as _control_state  # noqa: E402
+
+_control_state.register_claude_checker(lambda p: settings_applied(p))
 
 
 def _merge_settings(
@@ -2216,7 +2346,7 @@ def _add_gateway_ca(merged: dict, remote_ca: str | None) -> None:
         )
 
 
-def _deploy_hook(source: Path, target: Path) -> str:
+def _deploy_hook(source: Path | None, target: Path) -> str:
     """Deploy a hook script (executable)."""
     return _deploy_copy(source, target, 0o755)
 
@@ -2304,6 +2434,7 @@ def _deploy_claude_code_assets(
         return None
 
     sift = _is_sift()
+    agents_dir = _sift_root_dir("agents")
 
     if sift:
         # --- SIFT global deployment ---
@@ -2311,6 +2442,7 @@ def _deploy_claude_code_assets(
         # Deploy settings.json to ~/.claude/settings.json
         settings_src = _find_asset("settings.json")
         settings_target = Path.home() / ".claude" / "settings.json"
+        settings: tuple[Path, str] | None = None
         if settings_src:
             hooks_dir = Path.home() / ".vhir" / "hooks"
             settings = (
@@ -2350,8 +2482,8 @@ def _deploy_claude_code_assets(
                 _deploy_copy(skill_file, commands_target / skill_file.name)
         deploy_skills(Path.home() / ".claude" / "skills")
         _deploy_copy(
-            _sift_root_dir("agents") / "finding-skeptic" / "claude.md"
-            if _sift_root_dir("agents")
+            agents_dir / "finding-skeptic" / "claude.md"
+            if agents_dir is not None
             else None,
             Path.home() / ".claude" / "agents" / "finding-skeptic.md",
         )
@@ -2362,16 +2494,18 @@ def _deploy_claude_code_assets(
                 _deploy_copy(_find_asset(doc_name), project_dir / doc_name)
 
             _copy_agents_md(project_dir / "AGENTS.md")
-        return settings if settings_src else None
+        return settings
 
     else:
         # --- Non-SIFT project-level deployment ---
+        target_proj = project_dir if project_dir is not None else Path.cwd()
 
         # Deploy settings.json to project
         settings_src = _find_asset("settings.json")
-        settings_target = project_dir / ".claude" / "settings.json"
+        settings_target = target_proj / ".claude" / "settings.json"
+        proj_settings: tuple[Path, str] | None = None
         if settings_src:
-            settings = (
+            proj_settings = (
                 settings_target,
                 _merge_settings(
                     settings_target,
@@ -2381,46 +2515,46 @@ def _deploy_claude_code_assets(
                     remote=True,  # the case is on the SIFT: the hook's notice says so
                 ),
             )
-            _report_settings(*settings)
+            _report_settings(*proj_settings)
 
         # Deploy hook scripts to project
         for hook_name in _PRODUCT_HOOKS:
             _deploy_hook(
-                _find_hook(hook_name), project_dir / ".claude" / "hooks" / hook_name
+                _find_hook(hook_name), target_proj / ".claude" / "hooks" / hook_name
             )
         for name in _HOOK_DATA:
-            _deploy_copy(_find_hook(name), project_dir / ".claude" / "hooks" / name)
+            _deploy_copy(_find_hook(name), target_proj / ".claude" / "hooks" / name)
 
-        _drop_deprecated_hooks(project_dir / ".claude" / "hooks", settings_target)
+        _drop_deprecated_hooks(target_proj / ".claude" / "hooks", settings_target)
 
         # Deploy CLAUDE.md to project root
         _deploy_claude_md(
             _find_asset("CLAUDE.md"),
-            project_dir / "CLAUDE.md",
+            target_proj / "CLAUDE.md",
         )
 
         # Commands, then the skills and the skeptic's agent, as on SIFT but
         # in the project's .claude/
         commands_src = mode_dir / "commands"
         if commands_src.is_dir():
-            commands_target = project_dir / ".claude" / "commands"
+            commands_target = target_proj / ".claude" / "commands"
             for skill_file in commands_src.glob("*.md"):
                 _deploy_copy(skill_file, commands_target / skill_file.name)
-        deploy_skills(project_dir / ".claude" / "skills")
+        deploy_skills(target_proj / ".claude" / "skills")
         _deploy_copy(
-            _sift_root_dir("agents") / "finding-skeptic" / "claude.md"
-            if _sift_root_dir("agents")
+            agents_dir / "finding-skeptic" / "claude.md"
+            if agents_dir is not None
             else None,
-            project_dir / ".claude" / "agents" / "finding-skeptic.md",
+            target_proj / ".claude" / "agents" / "finding-skeptic.md",
         )
 
         # Copy AGENTS.md to project root
-        _copy_agents_md(project_dir / "AGENTS.md")
+        _copy_agents_md(target_proj / "AGENTS.md")
 
         # Deploy FORENSIC_DISCIPLINE.md and TOOL_REFERENCE.md
         for doc_name in ("FORENSIC_DISCIPLINE.md", "TOOL_REFERENCE.md"):
-            _deploy_copy(_find_asset(doc_name), project_dir / doc_name)
-        return settings if settings_src else None
+            _deploy_copy(_find_asset(doc_name), target_proj / doc_name)
+        return proj_settings
 
 
 def _sift_root_dir(name: str) -> Path | None:
@@ -2491,7 +2625,7 @@ CODEX_OFF_SIFT = (
     "Codex is set up on the SIFT box itself. On another machine, run "
     "`vhir setup client --remote --client=codex`, or the client setup script."
 )
-CODEX_MIN_TESTED = "0.158"  # the oldest Codex tested: a note, never a pin
+CODEX_MIN_TESTED = "0.178"  # CVE-2026-84539 floor: a note, never a pin
 CODEX_VERSION_TIMEOUT = 10  # seconds; a placeholder until measured on a bed
 
 
@@ -2522,6 +2656,13 @@ def _codex_provider(args, client: str, store: bool) -> dict | None:
         return None
     stored = _manifest_get("codex_provider") if store else None
     provider = dict(stored) if isinstance(stored, dict) else {}
+    if url:
+        from vhir_cli._net_pin import validate_endpoint_url
+
+        try:
+            validate_endpoint_url(url.rstrip("/"))
+        except ValueError as e:
+            sys.exit(f"Error: invalid --provider-url: {e}")
     if url and url.rstrip("/") != provider.get("url"):
         provider.pop("windows", None)  # measured on another server
         provider["url"] = url.rstrip("/")
@@ -2561,9 +2702,13 @@ def _context_windows(provider: dict, given: dict, setup: bool) -> dict:
     kept = f"  Kept:      {codex_catalog_path()}: "
     for m in provider["models"]:
         before = old.get(m)
-        mine = before and before["source"] == "operator" and m not in given
+        mine = bool(
+            isinstance(before, dict)
+            and before.get("source") == "operator"
+            and m not in given
+        )
         if listed is not None and m not in listed:
-            if mine:
+            if mine and isinstance(before, dict):
                 w = before["window"]
                 print(
                     f"  Note: {m} is not served by {url}; its stored window {w} is kept."
@@ -2578,7 +2723,7 @@ def _context_windows(provider: dict, given: dict, setup: bool) -> dict:
         if listed is not None and not (isinstance(n, int) and n > 0):
             # vhir update doesn't probe for a stored operator window
             n, source = (_probe(url, m) if setup or not mine else None), "probe"
-        if mine:
+        if mine and isinstance(before, dict):
             windows[m], w = before, before["window"]
             if n and w > n:
                 print(
@@ -2926,10 +3071,8 @@ def _codex_listed(services: list) -> list[str]:
 
 def _codex_servers_from_box(profile: Path) -> tuple[dict, dict[str, str]] | None:
     """Every backend the gateway lists, started or not, as this box serves it
-    now, plus opensearch-mcp, and the profile's other server sections kept as
-    they are. None if the gateway can't be reached or lists none."""
-    import importlib.util
-
+    now, and the profile's other server sections kept as they are. None if the
+    gateway can't be reached or lists none."""
     from vhir_cli.gateway import get_local_gateway_url
 
     url = get_local_gateway_url().rstrip("/")
@@ -2943,11 +3086,6 @@ def _codex_servers_from_box(profile: Path) -> tuple[dict, dict[str, str]] | None
         servers[name] = {"url": f"{url}/mcp/{name}"}
         if token:
             servers[name]["headers"] = {"Authorization": f"Bearer {token}"}
-    if importlib.util.find_spec("opensearch_mcp") is not None:
-        servers.setdefault(
-            "opensearch-mcp",
-            {"command": sys.executable, "args": ["-I", "-m", "opensearch_mcp"]},
-        )
     try:
         old = _profile_sections(profile.read_text()) if profile.is_file() else {}
     except (OSError, UnicodeDecodeError):
@@ -3022,7 +3160,10 @@ def _write_codex_profile(path: Path, text: str) -> str:
     keys = [k.split(".") for k in re.findall(r"^([\w.-]+)[ \t]*=", head, re.M)]
     owner = {tuple(k[: i + 1]): ".".join(k) for k in keys[::-1] for i in range(len(k))}
     for table in tables:  # its header's keys, however spelled, quoted ones unquoted
-        found = re.findall(_TOML_KEY, re.match(_TABLE_HEADER, table, re.M)[1])
+        hdr_m = re.match(_TABLE_HEADER, table, re.M)
+        if hdr_m is None:
+            continue
+        found = re.findall(_TOML_KEY, hdr_m[1])
         key = tuple(
             k[1:-1].encode().decode("unicode_escape", "replace")
             if k[0] == '"'
@@ -3106,7 +3247,7 @@ def _codex_version_note() -> None:
                 f"Error: {exe} --version couldn't be run or read ({e}). Nothing was "
                 "written; fix or remove that codex and re-run."
             )
-    got = [*map(int, m[0].split(".")), *[0] * 9] if m else []  # 0.158 == 0.158.0
+    got = [*map(int, m[0].split(".")), *[0] * 9] if m else []  # 0.178 == 0.178.0
     if not m or got < [*map(int, CODEX_MIN_TESTED.split(".")), *[0] * 9]:
         print(
             f"  Codex {said} found; Valhuntir is tested with Codex {CODEX_MIN_TESTED} or later"
@@ -3120,23 +3261,7 @@ def deploy_codex_assets(
     provider: dict | None = None,
 ) -> str:
     """Write Valhuntir's Codex profile, and deploy the skills to
-    ~/.agents/skills/ and the skeptic's agent to ~/.codex/agents/.
-
-    servers None (vhir update): rebuilt from this box, with the gateway's
-    backends found again; it never prompts for anything new, and keeps the
-    profile as it is when the gateway can't be reached. Returns the profile's
-    status: created, updated, unchanged, written, kept or missing.
-
-    remote (another machine): the skills, agent and instructions are fetched
-    from sift-mcp at the installed tag (v<vhir version>), with the remote
-    overlay; never from main.
-
-    extra: more server entries ({name: {"url": ..., "headers": {...}}} or
-    {"command": ..., "args": [...]}), added to the profile or replacing the
-    same-named entry, e.g. a remnux-mcp added later.
-
-    provider: the open-weight server's url and models; on this box the stored
-    one when not given, so a rerun or update writes it again."""
+    ~/.agents/skills/ and the skeptic's agent to ~/.codex/agents/."""
     hand_over_older_update()
     path = codex_profile_path()
     if provider is None and not remote:
@@ -3184,9 +3309,9 @@ def deploy_codex_assets(
             f"AGENTS.md, FORENSIC_DISCIPLINE.md, codex/OVERLAY.md); {path} not written."
         )
         return "missing"
-    servers = {**servers, **(extra or {})}
-    sections = [t for n, t in kept.items() if n not in servers]
-    text = _codex_profile_text(servers, instructions, sections, provider)
+    resolved_servers = {**(servers or {}), **(extra or {})}
+    sections = [t for n, t in kept.items() if n not in resolved_servers]
+    text = _codex_profile_text(resolved_servers, instructions, sections, provider)
     status = _write_codex_profile(path, text)
     _codex_config_conflicts()
     if update:  # vhir update: the shell block is its last step
@@ -3194,7 +3319,7 @@ def deploy_codex_assets(
 
         me = get_examiner_identity()  # the old export line goes, so pass its value on
         who = me["examiner"] if me["examiner_source"] != "os_user" else None
-        _write_shell_block(who, _codex_gateway_ca(servers, remote=False))
+        _write_shell_block(who, _codex_gateway_ca(resolved_servers, remote=False))
     return status
 
 
@@ -3217,7 +3342,12 @@ _BEGIN, _END = """
 # BEGIN Valhuntir managed block (vhir setup client)
 # END Valhuntir managed block
 """.splitlines()[1:]
-_RC_NAMES = (".bashrc", ".zshenv", ".zshrc")  # every file a vhir version wrote
+_RC_NAMES = (
+    ".bashrc",
+    ".bash_profile",
+    ".zshenv",
+    ".zshrc",
+)  # every file a vhir version wrote
 _OLD_RC = re.compile(  # an older install's lines, wherever they are
     r"# Valhuntir Platform|# ValiHuntIR Platform|export VHIR_(EXAMINER|CASES_DIR)=[^$]*$"
     r"|.*# vhir-(path|gateway-ca)\s*$"
@@ -3267,15 +3397,21 @@ def _rc_lines(rc: Path) -> list[str]:
 
 
 def _write_shell_block(examiner: str | None, ca: str | None) -> None:
-    """Valhuntir's block, first in ~/.bashrc if bash is on PATH and ~/.zshenv if
-    zsh is: PATH and the values, single-quoted (None keeps one, "" drops it).
-    Claude Code's CA line, if vhir wrote one (in a block, or an older install's
-    `# vhir-gateway-ca` line), stays in the block, naming ca when given; none
-    is added, and a line of the user's own is left alone."""
+    """Valhuntir's block, first in ~/.bashrc (plus ~/.bash_profile on macOS login
+    shells) if bash is on PATH and ~/.zshenv if zsh is: PATH and the values,
+    single-quoted (None keeps one, "" drops it)."""
     if sys.platform == "win32":
         return
-    shells = (("bash", ".bashrc"), ("zsh", ".zshenv"))
+    shells: tuple[tuple[str, str], ...] = (
+        (("bash", ".bashrc"), ("bash", ".bash_profile"), ("zsh", ".zshenv"))
+        if sys.platform == "darwin"
+        else (("bash", ".bashrc"), ("zsh", ".zshenv"))
+    )
     files = [Path.home() / f for sh, f in shells if shutil.which(sh)]
+    if sys.platform == "darwin":
+        bp = Path.home() / ".bash_profile"
+        if bp.exists() and bp not in files:
+            files.append(bp)
     if not files and ca:
         print(
             "  Note: neither bash nor zsh was found to set Codex's CA in. Start "
@@ -3292,7 +3428,7 @@ def _write_shell_block(examiner: str | None, ca: str | None) -> None:
         "VHIR_EXAMINER": examiner,
         "CODEX_CA_CERTIFICATE": ca,
     }
-    blocks = [Path(os.path.realpath(rc)) for rc in files]
+    blocks = list(dict.fromkeys(Path(os.path.realpath(rc)) for rc in files))
     zshrc = Path(os.path.realpath(Path.home() / ".zshrc"))  # old lines only
     rcs = blocks + [zshrc] * (zshrc.exists() and zshrc not in blocks)
     keep = {}  # an older install's cases folder line: the env may lack it
@@ -3399,8 +3535,57 @@ def _uninstall_codex_ca() -> None:
 
 
 # the installed tag: the assets match the release this vhir is
-_GITHUB_RAW = f"https://raw.githubusercontent.com/AppliedIR/sift-mcp/v{__version__}"
+_SIFT_MCP_ASSETS_TAG = f"v{__version__}"
+_GITHUB_RAW = (
+    f"https://raw.githubusercontent.com/AppliedIR/sift-mcp/{_SIFT_MCP_ASSETS_TAG}"
+)
 _SKILL_PATH = r"[A-Za-z0-9._/-]+"
+_MAX_RAW_ASSET_BYTES = 2 * 1024 * 1024
+_SIFT_MCP_SHA256: dict[str, str] = {
+    "AGENTS.md": "3a0caf249ddaa7f5d4b942801fc518a8cf390e7d52f2ac052f92c55af3d16845",
+    "agents/finding-skeptic/claude.md": "55da873bbfa0158093d8fc0ba0430aebd44a74e06909532d851da0e8fbeac344",
+    "agents/finding-skeptic/codex.toml": "ab430ff1e08fdf7c861f98ce4ca03e6c6607fc8fa268c076e2eba33fb716814e",
+    "claude-code/full/CLAUDE.md": "3ff03303d6530bb5bc3040e8e09d3276e98360e7e265c33b339f172d3be16bba",
+    "claude-code/full/FORENSIC_DISCIPLINE.md": "9ec70d451fd5c9baa8aca3d75db7556f199d9a35dcabeac05f15afedfce3a4e7",
+    "claude-code/full/TOOL_REFERENCE.md": "7db96d44ea08e9b6a24238a08f9fb58260f38d3b25fcc7f7b5bf68534b35ca1a",
+    "claude-code/full/commands/welcome.md": "3c05223b9858139b350d079080a1f9db784b95e09fb66ece3327f7597b1a0cc3",
+    "claude-code/full/hooks/case-dir-check.sh": "c584e49679cee2ddaeedfc2b3a4d8b63025cf87dabd98a79d1a5f907e75e2c92",
+    "claude-code/full/settings.json": "ed1bf2a4b00231d75bb070eb588be7bd613d3ca131671a2bece9cd95fbd61913",
+    "claude-code/shared/FORENSIC_TOOLS.md": "fb660a592d719b58d7b1a2e8b1bf304f1e8dfd49b6a0aabb87f367741b1d62b1",
+    "claude-code/shared/hooks/case-data-guard.sh": "6189be85b6808ac09edafcc97abb6fb9dab9ff62e12a45200152c41524a65d06",
+    "claude-code/shared/hooks/codex-skeptic-tools.sh": "d84ad5ef7bfbb09e6e3a3faa825fcaa952e7701c814bc9790a615e178e0c1d05",
+    "claude-code/shared/hooks/codex-stdin-capture.sh": "7e5cb1df244449eb9f3eebd94077d1a2d07a357c4fbe30349ae669dcc3c971eb",
+    "claude-code/shared/hooks/forensic-audit.sh": "06dca3411e963eb8457c89e0634421f2670a8b2b2ce23d1a9092412ce0f17624",
+    "claude-code/shared/hooks/mcp-route.py": "4c630c8b06d27bc6a3c8f63ebc120f8369f2f74a5e20bd64d89375cfd4b34f90",
+    "claude-code/shared/hooks/mcp-routes.tsv": "48ee1b8b20e182fda2cb65fcfc462b2933c23a1a84c14d1aaa330ffb121a9fbc",
+    "codex/OVERLAY.md": "51ffe2f80b014dcecdbc47b8f3866fe47f63bed2edbde71396835bcce7fda711",
+    "codex/REMOTE.md": "db53fc4982ecc1a3f39cbe9afd5f8f2248922437ba9da8d377f2b342fca3ca12",
+    "codex/requirements.toml": "06181c639ba07f8aad30afd33fa3de754ee0afff183e647b5e7476924bcd0add",
+    "skills/MANIFEST": "ead17bac86b8dce4398051c8eecaacf59ca8170ebcd72153eaeddbd6c6fb9052",
+    "skills/README.md": "7ac21610846184fc6ef3d4959c8ebb2ad8181f87f083eba8c45c3848f8b2ce00",
+    "skills/finding-skeptic/SKILL.md": "a227d01d6a4f11075b904863e7707563714036607dcc2445bad8b2c684de3319",
+    "skills/vhir-ingest/SKILL.md": "60ca4fd6d83770efb94d8e9cdcb7285efd24686a6ce96f516a1c5d3ecd96e01e",
+    "skills/vhir-malware-escalation/SKILL.md": "461bd47ef6acb0a8d0e3571f9aeaffe4fcc5c161c190da91ca57ca649fdb7a34",
+    "skills/vhir-playbooks/SKILL.md": "50ff5187b77b7913b5ab0887fefe5dfe6e03411687b93d749b7d070d050fb841",
+    "skills/vhir-playbooks/references/credential_access.md": "f17ff6f57added06badfa7d8c73232b7306eb4378d18097feb05b1a416b4ca30",
+    "skills/vhir-playbooks/references/data_staging.md": "0db9222d5d22fbbc08aaab780977184d9d32314463106bb0ea8c8975a7084df1",
+    "skills/vhir-playbooks/references/dns_anomaly.md": "4d2087273429b81eab513d470b8857ede47bed182786835f6eca5edd01f84018",
+    "skills/vhir-playbooks/references/email_compromise.md": "b658515ac4a95be97266b3cb14dd91c005d702325a2427103a097a1880ff274b",
+    "skills/vhir-playbooks/references/log_tampering.md": "e52154ce9c96777d9d7f3f8379549692d82a42d95e905221ce3118d5b95fed3f",
+    "skills/vhir-playbooks/references/malware_analysis.md": "1ab56571eaea6e56f0207f4665d65a8a17de008c5b11c5a0757095626b70ee35",
+    "skills/vhir-playbooks/references/powershell_anomaly.md": "0ffd84c2d954f3b9d88532018a82db12a3f42feeca6f59ddbf2c7ac7a723d506",
+    "skills/vhir-playbooks/references/remote_access.md": "8cbdffb480f4c5779bbd0ae41d0eadb66daca4bc5094cc46bafc03c3283a21f0",
+    "skills/vhir-playbooks/references/suspicious_autorun.md": "a89616a8a0c09444547b7054e9ff54cc17971df5b7a41c2f3e011a02755280bc",
+    "skills/vhir-playbooks/references/suspicious_connection.md": "00edb2ef0e822726ec4659ef76a0dbf5638684eeedd56406407e8d790e1bc058",
+    "skills/vhir-playbooks/references/suspicious_execution.md": "41eaca8a5955d08ae2ce6b1cd23f68c2f8aefb960c382e0466876316df1c5393",
+    "skills/vhir-playbooks/references/timestomping.md": "8fc234e6d657113611431b4baa063fe030fbc2c7909132176e7551876e613fea",
+    "skills/vhir-playbooks/references/unusual_logon.md": "ff135383bd3dfc9e777d0c561c6cd669c5603a999ac78803c979f3d77f981ead",
+    "skills/vhir-playbooks/references/usb_activity.md": "49f6c9683e5d58c14b6cace9aae9bab1a4642e8e21a3db6feccefad912745bf2",
+    "skills/vhir-report-writing/SKILL.md": "b025e859845e90da13177589d0da042a14fdc0a9c052c0bf6c30e20f639b3c73",
+    "skills/vhir-start-case/SKILL.md": "7ea51be5a167d47dc20cf4ad2a0aa43fb44df4e965af63ebc06a0351dfd4d17d",
+    "skills/vhir-tool-reference/SKILL.md": "65369cbfe2270a784791fd751cebabcae6a161aeaf6fc3ce8a6787f5d969182c",
+    "skills/vhir-welcome/SKILL.md": "6871f59659b938b6d4634848092cd362c68e8b3fe84a90c3bdac12b1b08e1307",
+}
 CODEX_REMOTE_LIMITS = (
     "Limits on this machine: Codex's shell commands here aren't in the case "
     "audit (only the MCP tool calls, run on the SIFT box, are), and these "
@@ -3409,14 +3594,40 @@ CODEX_REMOTE_LIMITS = (
 
 
 def _fetch_raw(rel: str) -> bytes | None:
-    """A file from sift-mcp at the installed tag on GitHub, or None."""
+    """A file from sift-mcp at the installed tag on GitHub, verified against
+    its pinned SHA-256 digest, or None."""
+    import hashlib
+    import hmac
     import urllib.request
 
+    expected = _SIFT_MCP_SHA256.get(rel)
+    if expected is None:
+        print(f"  Warning: refused unpinned remote asset {rel!r}.", file=sys.stderr)
+        return None
+    raw_override = os.environ.get("VHIR_GITHUB_RAW_URL", "").strip()
+    base = (
+        f"{raw_override.rstrip('/')}/sift-mcp/{_SIFT_MCP_ASSETS_TAG}"
+        if raw_override
+        else _GITHUB_RAW
+    )
     try:
-        with urllib.request.urlopen(f"{_GITHUB_RAW}/{rel}", timeout=20) as resp:
-            return resp.read() if resp.status == 200 else None
+        with urllib.request.urlopen(f"{base}/{rel}", timeout=20) as resp:
+            if getattr(resp, "status", None) != 200:
+                return None
+            data = resp.read(_MAX_RAW_ASSET_BYTES + 1)
     except Exception:
         return None
+    if len(data) > _MAX_RAW_ASSET_BYTES:
+        print(f"  Warning: remote asset {rel!r} exceeded size cap.", file=sys.stderr)
+        return None
+    got = hashlib.sha256(data).hexdigest()
+    if not hmac.compare_digest(got, expected):
+        print(
+            f"  Warning: SHA-256 mismatch for {rel!r} (expected {expected}, got {got}).",
+            file=sys.stderr,
+        )
+        return None
+    return data
 
 
 def _deploy_fetched(dst: Path, data: bytes) -> str:
@@ -3463,17 +3674,17 @@ def _fetch_codex_assets() -> str | None:
         _deploy_fetched(
             Path.home() / ".codex" / "agents" / "finding-skeptic.toml", agent
         )
-    parts = [
-        _fetch_raw(p)
-        for p in (
-            "AGENTS.md",
-            "claude-code/full/FORENSIC_DISCIPLINE.md",
-            "codex/OVERLAY.md",
-            "codex/REMOTE.md",
-        )
-    ]
-    if any(p is None for p in parts):
-        return None
+    parts: list[bytes] = []
+    for rel_part in (
+        "AGENTS.md",
+        "claude-code/full/FORENSIC_DISCIPLINE.md",
+        "codex/OVERLAY.md",
+        "codex/REMOTE.md",
+    ):
+        part_bytes = _fetch_raw(rel_part)
+        if part_bytes is None:
+            return None
+        parts.append(part_bytes)
     return "\n\n".join(p.decode().strip() for p in parts) + "\n"
 
 
@@ -3544,193 +3755,6 @@ def _uninstall_claude_copies(claude_dir: Path | None = None) -> None:
         [agent] if agent.is_file() or agent.is_symlink() else []
     )
     _remove_listed("Claude Code skills and agent to remove", found)
-
-
-OPENWEBUI_ENV = """\
-# Open WebUI settings for Valhuntir. Start Open WebUI with them, e.g.:
-#   docker run --env-file openwebui-vhir.env ... ghcr.io/open-webui/open-webui
-# They keep tool code off the Open WebUI server: no Python Tools or Functions,
-# no workspace tools, Integrations tab, direct connections or direct tool
-# servers for users, and a code interpreter that runs in the browser (Pyodide)
-# or not at all. Never point the code interpreter at Jupyter or Open Terminal.
-# On an instance that has started before, only ENABLE_PLUGINS applies: Open
-# WebUI keeps the other seven in its database from its first start. Set those
-# in the Admin Panel (docs/open-webui-setup.md lists where).
-# USER_PERMISSIONS_FEATURES_DIRECT_TOOL_SERVERS is a default only: a group that
-# allows it gives it to its users, so turn it off in every group as well.
-ENABLE_PLUGINS=False
-USER_PERMISSIONS_WORKSPACE_TOOLS_ACCESS=False
-ENABLE_DIRECT_INTEGRATIONS=False
-ENABLE_DIRECT_CONNECTIONS=False
-USER_PERMISSIONS_FEATURES_DIRECT_TOOL_SERVERS=False
-ENABLE_CODE_INTERPRETER=False
-CODE_INTERPRETER_ENGINE=pyodide
-CODE_EXECUTION_ENGINE=pyodide
-"""
-
-
-# Where an existing instance sets each lock-profile key the environment no
-# longer reaches (Open WebUI 0.11.4). A user has a permission if the defaults
-# or any group they're in grants it, so Direct Tool Servers is turned off in
-# every group as well.
-OPENWEBUI_ADMIN_PANEL = (
-    ("USER_PERMISSIONS_WORKSPACE_TOOLS_ACCESS=False",
-     "with plugins disabled (as this profile sets), the Tools Access switch "
-     "isn't shown and no tool code can load; nothing to set"),
-    ("ENABLE_DIRECT_INTEGRATIONS=False",
-     "Settings > Integrations > User Connections: Direct Integrations off"),
-    ("ENABLE_DIRECT_CONNECTIONS=False",
-     "Settings > Connections > User Connections: Direct Connections off"),
-    ("USER_PERMISSIONS_FEATURES_DIRECT_TOOL_SERVERS=False",
-     "Users > Groups > Default permissions > Edit, and each group's Edit > "
-     "Permissions; Features Permissions: Direct Tool Servers off"),
-    ("ENABLE_CODE_INTERPRETER=False",
-     "Settings > Code Execution > Code Interpreter: Enable Code Interpreter off"),
-    ("CODE_INTERPRETER_ENGINE=pyodide",
-     "Settings > Code Execution > Code Interpreter: Code Interpreter Engine Pyodide"),
-    ("CODE_EXECUTION_ENGINE=pyodide",
-     "Settings > Code Execution: Code Execution Engine Pyodide"),
-)  # fmt: skip
-
-
-def _initialize_instructions(url: str, token: str | None, context=None) -> str | None:
-    """The `instructions` an MCP endpoint returns at initialize, or None; an
-    https URL with no ``context`` is never asked."""
-    import urllib.request
-
-    body = json.dumps(
-        {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-06-18",
-                "capabilities": {},
-                "clientInfo": {"name": "vhir-setup", "version": "1"},
-            },
-        }
-    ).encode()
-    req = urllib.request.Request(url, data=body, method="POST")
-    req.add_header("Content-Type", "application/json")
-    req.add_header("Accept", "application/json, text/event-stream")
-    if token:
-        req.add_header("Authorization", f"Bearer {token}")
-    kwargs: dict = {"timeout": 10}
-    if url.startswith("https"):
-        if context is None:
-            return None
-        kwargs["context"] = context
-    try:
-        with urllib.request.urlopen(req, **kwargs) as resp:
-            raw = resp.read().decode()
-            stream = "event-stream" in resp.headers.get("Content-Type", "")
-    except Exception:
-        return None
-    payloads = (
-        [ln[5:].strip() for ln in raw.splitlines() if ln.startswith("data:")]
-        if stream
-        else [raw]
-    )
-    for payload in payloads:
-        try:
-            msg = json.loads(payload)
-        except ValueError:
-            continue
-        if isinstance(msg, dict) and msg.get("id") == 1:
-            result = msg.get("result")
-            instructions = (
-                result.get("instructions") if isinstance(result, dict) else None
-            )
-            return instructions if isinstance(instructions, str) else None
-    return None
-
-
-def _instructions_context(name: str, url: str, gateway: str | None):
-    """TLS for an entry's instructions request, by whose server it is: the
-    gateway setup discovered from (same parsed origin, never the name), else
-    wintools-mcp by its join's pin, else the system store. None: http, or a
-    pin that can't be used (then nothing is sent)."""
-    import ssl
-    from urllib.parse import urlsplit
-
-    from vhir_cli.commands.join import _wintools_ssl_context
-    from vhir_cli.gateway import _read_gateway_config, get_local_ssl_context
-
-    def origin(u: str):
-        p = urlsplit(u)
-        return p.scheme, p.hostname, p.port or {"https": 443}.get(p.scheme, 80)
-
-    if not url.startswith("https"):
-        return None
-    try:
-        same = bool(gateway) and origin(url) == origin(gateway)
-    except ValueError:  # a port that isn't one
-        same = False
-    if same:
-        return get_local_ssl_context() or ssl.create_default_context()
-    if name != "wintools-mcp":
-        return ssl.create_default_context()
-    wt = (_read_gateway_config().get("backends") or {}).get("wintools-mcp")
-    return _wintools_ssl_context(wt or {}, "the instructions request")
-
-
-def _write_openwebui(servers: dict, gateway: str | None = None) -> None:
-    """Open WebUI: the lock-profile env file, the system prompt (Open WebUI
-    drops the instructions MCP servers send, so they go here), and the steps
-    to add each backend in its Admin Panel. The token is never printed."""
-    env = Path.cwd() / "openwebui-vhir.env"
-    if _write_user_file(env, OPENWEBUI_ENV, "it differs from vhir's lock profile") in (
-        "created",
-        "written",
-    ):
-        print(f"  Generated: {env}")
-    backends = {
-        n: e for n, e in servers.items() if e.get("url") and n not in _INTERNET_MCPS
-    }
-    sections, missing = [], []
-    for name, entry in backends.items():
-        auth = (entry.get("headers") or {}).get("Authorization", "")
-        token = auth[len("Bearer ") :] if auth.startswith("Bearer ") else None
-        url = entry["url"]
-        text = _initialize_instructions(
-            url, token, _instructions_context(name, url, gateway)
-        )
-        if text is None:
-            missing.append(name)
-        else:
-            sections.append(f"## {name}\n\n{text.strip()}\n")
-    prompt = _PROMPT_PREFIX.rstrip("\n") + "\n\n# Valhuntir backends\n\n"
-    prompt += "\n".join(sections)
-    path = Path.cwd() / "openwebui-system-prompt.md"
-    if _write_user_file(path, prompt, "it differs from what vhir generated") in (
-        "created",
-        "written",
-    ):
-        print(f"  Generated: {path}")
-    if missing:
-        print(
-            "  Note: these backends didn't answer, so their instructions aren't in "
-            f"the system prompt: {', '.join(missing)}. Re-run once they run."
-        )
-    print("")
-    print("  In Open WebUI, as an admin:")
-    print("    1. Start it with --env-file openwebui-vhir.env (the lock profile).")
-    print("       On an instance that has started before, that sets only")
-    print("       ENABLE_PLUGINS: its database keeps the other seven from its first")
-    print("       start. Set them in the Admin Panel (checked on Open WebUI 0.11.4):")
-    for key, where in OPENWEBUI_ADMIN_PANEL:
-        print(f"         {key}: {where}")
-    print("       A group that allows Direct Tool Servers gives it to its users")
-    print(
-        "       whatever the defaults say, so check every group, on a new instance too."
-    )
-    print("    2. Admin Panel > Settings > External Tools: add each backend as")
-    print("       MCP (Streamable HTTP), auth Bearer, with the gateway's token:")
-    for name, entry in backends.items():
-        print(f"         {name:<22s}{entry['url']}")
-    print("    3. Paste openwebui-system-prompt.md into the model's system prompt.")
-    print("    4. Small local models: add only the backends you need, and use the")
-    print("       Function Name Filter List (see sift-mcp docs/open-webui-setup.md).")
 
 
 def _drop_deprecated_hooks(hooks_dir: Path, settings: Path) -> None:
@@ -3881,7 +3905,9 @@ _LIBRECHAT_POST_INSTALL = """\
    role only at first start. After that, check it in LibreChat's Admin Panel
    (role permissions, MCP servers: create off).
 
-4. See full setup guide: docs/librechat-setup.md
+4. SECURITY FLOOR: Run LibreChat v0.8.9 or later (fixes CVE-2026-137586).
+
+5. See full setup guide: docs/librechat-setup.md
 
 """
 
@@ -3952,16 +3978,61 @@ def _lc_shown(text: str) -> str:
 
 
 def _refuse_control_gateway(url: str | None) -> None:
-    """No client's file can hold a gateway URL with a control character: it is
-    refused, as the shell and Windows installers refuse it, before any is
-    written. No gateway (None) is nothing to refuse."""
-    if url and _LC_CONTROL.search(url):
+    """No client's file can hold a gateway URL with a control character, a
+    non-HTTP(S) scheme, or a cloud-metadata / unspecified / broadcast host: it
+    is refused before any request is sent or file is written."""
+    import ipaddress
+    from urllib.parse import urlsplit
+
+    if not url:
+        return
+    if _LC_CONTROL.search(url):
         shown = _lc_shown(url)
         print(
             f"ERROR: The gateway address {shown} can't be used: {LIBRECHAT_CONTROL}.",
             file=sys.stderr,
         )
         sys.exit(1)
+    scheme, sep, _ = url.partition("://")
+    if not sep or scheme.lower() not in ("http", "https"):
+        shown = _lc_shown(url)
+        print(
+            f"ERROR: The gateway address {shown} can't be used: scheme must be http or https.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    try:
+        parsed = urlsplit(url)
+        host = (parsed.hostname or "").lower().rstrip(".")
+    except ValueError:
+        # Malformed bracketed host (e.g. [::ffff:10.0.0.01]): client writer handles it
+        return
+    if host in (
+        "169.254.169.254",
+        "fd00:ec2::254",
+        "metadata.google.internal",
+        "100.100.100.200",
+    ):
+        shown = _lc_shown(url)
+        print(
+            f"ERROR: The gateway address {shown} can't be used: cloud metadata addresses are not permitted.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    if host:
+        try:
+            addr = ipaddress.ip_address(host.split("%", 1)[0])
+            mapped = getattr(addr, "ipv4_mapped", None)
+            chk = mapped if mapped is not None else addr
+            if chk.is_unspecified or chk.is_multicast or str(chk) == "255.255.255.255":
+                shown = _lc_shown(url)
+                print(
+                    f"ERROR: The gateway address {shown} can't be used: {host} is not a unicast host.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+        except ValueError:
+            pass
 
 
 def _lc_private_ipv4(a: int, b: int, c: int) -> bool:
@@ -4252,7 +4323,9 @@ def _librechat_entry(parts: dict, addresses: list[str]) -> list[str]:
         allowed = runtime and _lc_floor_ipv6(host)
         if runtime and not allowed:
             if _LC_MAPPED_DOTTED.fullmatch(host):  # as `new URL` gives it
-                address = f"[{_whatwg_ipv6(host)[0]}]:{port}"
+                mapped_v6 = _whatwg_ipv6(host)
+                if mapped_v6 is not None:
+                    address = f"[{mapped_v6[0]}]:{port}"
             notes.append(LIBRECHAT_FLOOR.format(address=address))
     else:
         if _whatwg_ends_in_a_number(host):  # IPv4, as `new URL` reads it
@@ -4291,9 +4364,15 @@ def _librechat_remote(url: str) -> str:
 
 
 def _yaml_quoted(text: str) -> str:
-    """`text` as a YAML double-quoted scalar: "\\" and '"' escaped, as JSON
-    escapes them, so a URL with either is read back exactly."""
-    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    """`text` as a YAML double-quoted scalar: "\\", '"', and control chars escaped."""
+    out = (
+        text.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+    )
+    return f'"{out}"'
 
 
 def _write_librechat_yaml(path: Path, servers: dict) -> None:
@@ -4314,6 +4393,7 @@ def _write_librechat_yaml(path: Path, servers: dict) -> None:
             as_written = url.removesuffix(f"/mcp/{name}")
             if as_written == url:
                 as_written = url.removesuffix("/mcp")
+            parts: dict | str
             if "?" in url or "#" in url:  # anywhere: it'd be in every server's URL
                 gateway, parts = as_written, LIBRECHAT_QUERY
             else:
@@ -4334,14 +4414,14 @@ def _write_librechat_yaml(path: Path, servers: dict) -> None:
             if isinstance(parts, str):
                 continue
         lines.append(f"  {name}:")
-        lines.append(f'    type: "{info["type"]}"')
+        lines.append(f"    type: {_yaml_quoted(str(info['type']))}")
         lines.append(f"    url: {_yaml_quoted(url)}")
         lines.append("    requiresOAuth: false")
         headers = info.get("headers")
         if headers:
             lines.append("    headers:")
             for hk, hv in headers.items():
-                lines.append(f'      {hk}: "{hv}"')
+                lines.append(f"      {_yaml_quoted(str(hk))}: {_yaml_quoted(str(hv))}")
         timeout = _BACKEND_TIMEOUTS.get(name, _DEFAULT_TIMEOUT)
         init_timeout = _BACKEND_INIT_TIMEOUTS.get(name, _DEFAULT_INIT_TIMEOUT)
         lines.append(f"    timeout: {timeout}")
@@ -4565,6 +4645,8 @@ def _uninstall_sift() -> None:
         "AGENTS.md",
         "FORENSIC_DISCIPLINE.md",
         "TOOL_REFERENCE.md",
+        "librechat_mcp.yaml",
+        "vhir-mcp-config.json",
     ]
     existing_project = [f for f in project_files if (Path.cwd() / f).is_file()]
     if existing_project:
@@ -4594,9 +4676,9 @@ def _uninstall_sift() -> None:
         else:
             print("      Skipped.")
 
-    # Generated config file
+    # Generated config file in home (only with explicit consent)
     mcp_config = Path.home() / "vhir-mcp-config.json"
-    if mcp_config.is_file():
+    if mcp_config.is_file() and _prompt_yn_strict(f"  Remove {mcp_config}?"):
         mcp_config.unlink()
         print("      Removed ~/vhir-mcp-config.json")
 
@@ -4608,29 +4690,32 @@ def _uninstall_project() -> None:
     project_dir = Path.cwd()
     claude_dir = project_dir / ".claude"
     mcp_json = project_dir / ".mcp.json"
+    config_yaml = Path.home() / ".vhir" / "config.yaml"
     _uninstall_claude_copies(claude_dir)
 
     files_to_remove = []
-    for name in ("AGENTS.md", "FORENSIC_DISCIPLINE.md", "TOOL_REFERENCE.md"):
+    for name in (
+        "AGENTS.md",
+        "FORENSIC_DISCIPLINE.md",
+        "TOOL_REFERENCE.md",
+        "librechat_mcp.yaml",
+        "vhir-mcp-config.json",
+    ):
         p = project_dir / name
         if p.is_file():
             files_to_remove.append(p)
 
     claude_md = project_dir / "CLAUDE.md"
     has_claude_md = claude_md.is_file()
-
     has_mcp_json = mcp_json.is_file()
+    has_config_yaml = config_yaml.is_file()
 
     # Surgical .claude/ removal — only remove Valhuntir files, not user settings
     claude_files_to_remove: list[Path] = []
     if claude_dir.is_dir():
         settings_file = claude_dir / "settings.json"
         hooks_dir = claude_dir / "hooks"
-        for hook_name in (
-            "forensic-audit.sh",
-            "case-dir-check.sh",
-            "case-data-guard.sh",
-        ):
+        for hook_name in (*_PRODUCT_HOOKS, *_HOOK_DATA):
             hook_file = hooks_dir / hook_name
             if hook_file.is_file():
                 claude_files_to_remove.append(hook_file)
@@ -4641,7 +4726,13 @@ def _uninstall_project() -> None:
         if settings_file.is_file():
             claude_files_to_remove.append(settings_file)
 
-    if not files_to_remove and not claude_files_to_remove and not has_mcp_json:
+    if (
+        not files_to_remove
+        and not claude_files_to_remove
+        and not has_mcp_json
+        and not has_claude_md
+        and not has_config_yaml
+    ):
         print("  No Valhuntir files found in current directory.")
         _uninstall_codex()
         return
@@ -4655,6 +4746,8 @@ def _uninstall_project() -> None:
         print(f"    {mcp_json} (Valhuntir entries only)")
     for p in claude_files_to_remove:
         print(f"    {p}")
+    if has_config_yaml:
+        print(f"    {config_yaml}")
 
     if _prompt_yn_strict("  Remove all?"):
         for p in files_to_remove:
@@ -4677,17 +4770,14 @@ def _uninstall_project() -> None:
         commands_dir = claude_dir / "commands"
         if commands_dir.is_dir() and not any(commands_dir.iterdir()):
             commands_dir.rmdir()
+        if has_config_yaml:
+            config_yaml.unlink()
+            print("  Removed ~/.vhir/config.yaml")
         print("  Removed.")
     else:
         print("  Skipped.")
 
     _uninstall_codex()
-
-    # Remove gateway credentials
-    config_yaml = Path.home() / ".vhir" / "config.yaml"
-    if config_yaml.is_file():
-        config_yaml.unlink()
-        print("  Removed ~/.vhir/config.yaml")
 
     print("\nUninstall complete.")
 
@@ -4719,6 +4809,37 @@ def _remove_claude_md(path: Path, indent: str) -> None:
     if bak.is_file():
         bak.rename(path)
         print(f"{indent}Restored CLAUDE.md from backup.")
+
+
+_VHIR_SANDBOX_DENY_WRITE = {
+    "~/.vhir/hooks",
+    "~/.vhir/active_case",
+    "~/.vhir/gateway.yaml",
+    "~/.vhir/config.yaml",
+    "~/.vhir/.password_lockout",
+    "~/.vhir/case-paths.json",
+    "/var/lib/vhir",
+    "~/.claude/settings.json",
+    "~/.claude/CLAUDE.md",
+    "~/.claude/rules",
+    "~/.claude/skills",
+    "~/.claude/agents",
+    "~/.agents",
+    "~/.codex",
+    ".claude",
+    ".mcp.json",
+    "CLAUDE.md",
+    "AGENTS.md",
+    "FORENSIC_DISCIPLINE.md",
+}
+_VHIR_SANDBOX_DENY_READ = {
+    "/var/lib/vhir",
+    "~/.vhir/gateway.yaml",
+    "~/.vhir/config.yaml",
+    ".mcp.json",
+    "~/.claude.json",
+}
+_VHIR_SANDBOX_EXCLUDED = {"docker"}
 
 
 def _remove_forensic_settings(path: Path) -> None:
@@ -4769,8 +4890,45 @@ def _remove_forensic_settings(path: Path) -> None:
     if not perms:
         data.pop("permissions", None)
 
-    # Remove sandbox
-    data.pop("sandbox", None)
+    # Surgically remove Valhuntir's sandbox entries while preserving any user custom entries
+    sandbox = data.get("sandbox")
+    if isinstance(sandbox, dict):
+        fs = sandbox.get("filesystem")
+        if isinstance(fs, dict):
+            for fs_key, vhir_items in (
+                ("denyWrite", _VHIR_SANDBOX_DENY_WRITE),
+                ("denyRead", _VHIR_SANDBOX_DENY_READ),
+            ):
+                cur_items = fs.get(fs_key)
+                if isinstance(cur_items, list):
+                    rem = [x for x in cur_items if x not in vhir_items]
+                    if rem:
+                        fs[fs_key] = rem
+                    else:
+                        fs.pop(fs_key, None)
+            if not fs:
+                sandbox.pop("filesystem", None)
+        excl = sandbox.get("excludedCommands")
+        if isinstance(excl, list):
+            rem_excl = [x for x in excl if x not in _VHIR_SANDBOX_EXCLUDED]
+            if rem_excl:
+                sandbox["excludedCommands"] = rem_excl
+            else:
+                sandbox.pop("excludedCommands", None)
+        for sb_key, sb_vals in (
+            ("enabled", (True,)),
+            ("allowUnsandboxedCommands", (False,)),
+            ("failIfUnavailable", (True, False)),
+        ):
+            if sandbox.get(sb_key) in sb_vals and not (
+                sb_key == "enabled"
+                and (sandbox.get("filesystem") or sandbox.get("network"))
+            ):
+                sandbox.pop(sb_key, None)
+        if not sandbox:
+            data.pop("sandbox", None)
+    else:
+        data.pop("sandbox", None)
 
     _backup(path)
     _replace_bytes(path, (json.dumps(data, indent=2) + "\n").encode(), 0o600)
@@ -4782,15 +4940,7 @@ def _remove_forensic_settings(path: Path) -> None:
 
 
 def _read_local_token() -> str | None:
-    """Read the first api_key from ~/.vhir/gateway.yaml.
-
-    The api_keys format in gateway.yaml is a dict keyed by token string:
-        api_keys:
-          vhir_gw_abc123...:
-            examiner: "default"
-            role: "lead"
-    So next(iter(api_keys)) returns the token string itself.
-    """
+    """Read the first api_key from ~/.vhir/gateway.yaml."""
     config_path = Path.home() / ".vhir" / "gateway.yaml"
     if not config_path.is_file():
         return None
@@ -4815,9 +4965,17 @@ def _normalise_url(raw: str, default_port: int, *, scheme: str = "http") -> str:
     if any(c in raw for c in (" ", "\t", "\n", "<", ">", '"', "'")):
         print(f"Warning: invalid characters in URL input: {raw!r}", file=sys.stderr)
         return ""
-    if raw.startswith("http://") or raw.startswith("https://"):
+    if raw.startswith(("http://", "https://")):
         return raw
-    if ":" not in raw:
+    if "://" in raw:
+        print(f"Warning: unsupported URL scheme in: {raw!r}", file=sys.stderr)
+        return ""
+    if raw.startswith("[") and "]" in raw:
+        # Bracketed IPv6 literal with or without :port
+        after_bracket = raw.split("]", 1)[1]
+        if not after_bracket:
+            raw = f"{raw}:{default_port}"
+    elif ":" not in raw:
         raw = f"{raw}:{default_port}"
     return f"{scheme}://{raw}"
 
@@ -4858,7 +5016,9 @@ def _test_remnux_connection(base_url: str, token: str) -> None:
             return None  # connection check does not follow redirects
 
     try:
-        with urllib.request.build_opener(_NoRedirect).open(req, timeout=5):
+        with urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), _NoRedirect
+        ).open(req, timeout=5):
             pass
         print(f"  REMnux: connected to {base_url}")
     except urllib.error.HTTPError as e:
@@ -4889,13 +5049,12 @@ def _probe_health(base_url: str) -> bool:
 
         url = f"{base_url.rstrip('/')}/health"
         req = urllib.request.Request(url, method="GET")
-        kwargs = {"timeout": 5}
-        if base_url.startswith("https"):
-            ssl_ctx = get_local_ssl_context()
-            if ssl_ctx is not None:
-                kwargs["context"] = ssl_ctx
-        with urllib.request.urlopen(req, **kwargs) as resp:
-            return resp.status == 200
+        ssl_ctx = get_local_ssl_context() if base_url.startswith("https") else None
+        if ssl_ctx is not None:
+            with urllib.request.urlopen(req, timeout=5, context=ssl_ctx) as resp:
+                return bool(resp.status == 200)
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return bool(resp.status == 200)
     except OSError as e:
         # Network/connection errors (includes URLError, socket.error)
         import logging
@@ -5031,21 +5190,52 @@ def _cmd_setup_client_remote(args, identity: dict) -> None:
             print("ERROR: --token is required with --remote -y", file=sys.stderr)
             sys.exit(1)
         token = _prompt_gateway_token()
+    if token and not re.fullmatch(r"[A-Za-z0-9_.:-]{1,256}", str(token)):
+        print(
+            "ERROR: Invalid gateway token format (contains forbidden characters).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
     # 3. Test connectivity, verifying the gateway as the client scripts do
-    from vhir_cli.gateway import GatewayCertError, remote_ssl_context
+    from vhir_cli.commands.join import _resolve_cert_fingerprint
+    from vhir_cli.gateway import (
+        GatewayCertError,
+        remote_pinned_opener,
+        remote_ssl_context,
+    )
 
+    explicit_ca = getattr(args, "ca_cert", None)
+    cert_fp = _resolve_cert_fingerprint(args)
     print(f"\nConnecting to {_lc_shown(gateway_url)} ...")
     try:
-        ctx = remote_ssl_context() if gateway_url.startswith("https") else None
-        health = _probe_health_with_auth(gateway_url, token, ssl_ctx=ctx)
+        ctx = None
+        pinned_opener = None
+        if gateway_url.startswith("https"):
+            if cert_fp:
+                pinned_opener = remote_pinned_opener(cert_fp, ca_cert=explicit_ca)
+            elif explicit_ca:
+                ctx = remote_ssl_context(explicit_ca)
+            else:
+                ctx = remote_ssl_context()
+        if pinned_opener is not None:
+            health = _probe_health_with_auth(
+                gateway_url, token, ssl_ctx=ctx, opener=pinned_opener
+            )
+        else:
+            health = _probe_health_with_auth(gateway_url, token, ssl_ctx=ctx)
         if health is None:
             print(f"ERROR: Cannot reach gateway at {gateway_url}", file=sys.stderr)
             sys.exit(1)
         print(f"  Gateway status: {_lc_shown(str(health.get('status', 'unknown')))}")
 
         # 4. Discover backends via service management API
-        services = _named_services(_discover_services(gateway_url, token, ssl_ctx=ctx))
+        raw_services = (
+            _discover_services(gateway_url, token, ssl_ctx=ctx, opener=pinned_opener)
+            if pinned_opener is not None
+            else _discover_services(gateway_url, token, ssl_ctx=ctx)
+        )
+        services = _named_services(raw_services)
     except GatewayCertError as e:
         print(
             f"ERROR: Couldn't verify the gateway's TLS certificate at {gateway_url}: "
@@ -5164,12 +5354,12 @@ def _raise_if_cert_failure(err: OSError) -> None:
 
 
 def _probe_health_with_auth(
-    base_url: str, token: str | None, ssl_ctx=None
+    base_url: str, token: str | None, ssl_ctx=None, opener=None
 ) -> dict | None:
     """Probe /health with optional bearer token. Returns parsed dict or None.
 
-    ssl_ctx None uses the local gateway's context. A given one (remote setup)
-    is used as is, and a TLS failure through it raises GatewayCertError."""
+    ssl_ctx None uses the local gateway's context. A given one or pinned opener
+    (remote setup) is used as is, and a TLS failure raises GatewayCertError."""
     import urllib.request
 
     from vhir_cli.gateway import get_local_ssl_context
@@ -5179,28 +5369,42 @@ def _probe_health_with_auth(
         req = urllib.request.Request(url, method="GET")
         if token:
             req.add_header("Authorization", f"Bearer {token}")
-        kwargs: dict = {"timeout": 5}
+        if opener is not None:
+            with opener.open(req, timeout=5) as resp:
+                if resp.status == 200:
+                    import json as _json
+
+                    return _json.loads(resp.read())
+            return None
+        ctx = None
         if base_url.startswith("https"):
             ctx = ssl_ctx if ssl_ctx is not None else get_local_ssl_context()
-            if ctx is not None:
-                kwargs["context"] = ctx
-        with urllib.request.urlopen(req, **kwargs) as resp:
-            if resp.status == 200:
-                import json as _json
+        if ctx is not None:
+            with urllib.request.urlopen(req, timeout=5, context=ctx) as resp:
+                if resp.status == 200:
+                    import json as _json
 
-                return _json.loads(resp.read())
+                    return _json.loads(resp.read())
+        else:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                if resp.status == 200:
+                    import json as _json
+
+                    return _json.loads(resp.read())
     except OSError as e:
-        if ssl_ctx is not None:
+        if ssl_ctx is not None or opener is not None:
             _raise_if_cert_failure(e)
     except Exception:
         pass
     return None
 
 
-def _discover_services(base_url: str, token: str | None, ssl_ctx=None) -> list | None:
+def _discover_services(
+    base_url: str, token: str | None, ssl_ctx=None, opener=None
+) -> list | None:
     """GET /api/v1/services and return the services list, or None on failure.
 
-    ssl_ctx as in _probe_health_with_auth."""
+    ssl_ctx and opener as in _probe_health_with_auth."""
     import urllib.request
 
     from vhir_cli.gateway import get_local_ssl_context
@@ -5210,19 +5414,33 @@ def _discover_services(base_url: str, token: str | None, ssl_ctx=None) -> list |
         req = urllib.request.Request(url, method="GET")
         if token:
             req.add_header("Authorization", f"Bearer {token}")
-        kwargs: dict = {"timeout": 5}
+        if opener is not None:
+            with opener.open(req, timeout=5) as resp:
+                if resp.status == 200:
+                    import json as _json
+
+                    data = _json.loads(resp.read())
+                    return data.get("services", []) if isinstance(data, dict) else []
+            return None
+        ctx = None
         if base_url.startswith("https"):
             ctx = ssl_ctx if ssl_ctx is not None else get_local_ssl_context()
-            if ctx is not None:
-                kwargs["context"] = ctx
-        with urllib.request.urlopen(req, **kwargs) as resp:
-            if resp.status == 200:
-                import json as _json
+        if ctx is not None:
+            with urllib.request.urlopen(req, timeout=5, context=ctx) as resp:
+                if resp.status == 200:
+                    import json as _json
 
-                data = _json.loads(resp.read())
-                return data.get("services", [])
+                    data = _json.loads(resp.read())
+                    return data.get("services", []) if isinstance(data, dict) else []
+        else:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                if resp.status == 200:
+                    import json as _json
+
+                    data = _json.loads(resp.read())
+                    return data.get("services", []) if isinstance(data, dict) else []
     except OSError as e:
-        if ssl_ctx is not None:
+        if ssl_ctx is not None or opener is not None:
             _raise_if_cert_failure(e)
     except Exception:
         pass
@@ -5233,13 +5451,22 @@ def _save_gateway_config(url: str, token: str | None) -> None:
     """Save gateway URL and token to ~/.vhir/config.yaml."""
     import yaml
 
+    if token and not re.fullmatch(r"[A-Za-z0-9_.:-]{1,256}", str(token)):
+        print(
+            "Warning: refusing to save invalid gateway token format to config.yaml.",
+            file=sys.stderr,
+        )
+        return
+
     config_dir = Path.home() / ".vhir"
     config_file = config_dir / "config.yaml"
 
-    existing = {}
+    existing: dict[str, object] = {}
     if config_file.is_file():
         try:
-            existing = yaml.safe_load(config_file.read_text()) or {}
+            loaded = yaml.safe_load(config_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing = dict(loaded)
         except Exception:
             pass
 
@@ -5248,7 +5475,7 @@ def _save_gateway_config(url: str, token: str | None) -> None:
         existing["gateway_token"] = token
 
     try:
-        config_dir.mkdir(parents=True, exist_ok=True)
+        config_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         _write_600(config_file, yaml.dump(existing, default_flow_style=False))
     except OSError as e:
         print(f"Warning: could not save gateway config: {e}", file=sys.stderr)
