@@ -10,6 +10,18 @@ from pathlib import Path
 import yaml
 
 
+def _valid_port(raw: object, default: int = 4508) -> int:
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw if 1 <= raw <= 65535 else default
+    if isinstance(raw, str):
+        s = raw.strip()
+        if s.isascii() and s.isdigit():
+            val = int(s)
+            if 1 <= val <= 65535:
+                return val
+    return default
+
+
 def _open_url(args, identity: dict, path: str, label: str) -> None:
     """Open a gateway URL in the browser."""
     vhir_dir = Path.home() / ".vhir"
@@ -19,15 +31,24 @@ def _open_url(args, identity: dict, path: str, label: str) -> None:
 
     if config_path.is_file():
         try:
-            config = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
-        except (yaml.YAMLError, OSError) as e:
+            loaded_gw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        except (yaml.YAMLError, OSError, UnicodeDecodeError) as e:
             print(f"Error: Cannot read gateway config: {e}", file=sys.stderr)
             sys.exit(1)
+        if loaded_gw is not None and not isinstance(loaded_gw, dict):
+            print(
+                f"Error: Gateway config {config_path} is not a YAML mapping.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        config = loaded_gw or {}
 
-        gw = config.get("gateway", {})
-        host = str(gw.get("host", "127.0.0.1"))
-        port = gw.get("port", 4508)
-        tls = gw.get("tls", {})
+        raw_gw = config.get("gateway")
+        gw = raw_gw if isinstance(raw_gw, dict) else {}
+        host = str(gw.get("host") if gw.get("host") is not None else "127.0.0.1")
+        port = _valid_port(gw.get("port", 4508))
+        raw_tls = gw.get("tls")
+        tls = raw_tls if isinstance(raw_tls, dict) else {}
         scheme = "https" if tls.get("certfile") else "http"
 
         try:
@@ -59,12 +80,17 @@ def _open_url(args, identity: dict, path: str, label: str) -> None:
                 token = unassigned
     elif client_cfg_path.is_file():
         try:
-            client_cfg = (
-                yaml.safe_load(client_cfg_path.read_text(encoding="utf-8")) or {}
-            )
-        except (yaml.YAMLError, OSError) as e:
+            loaded_client = yaml.safe_load(client_cfg_path.read_text(encoding="utf-8"))
+        except (yaml.YAMLError, OSError, UnicodeDecodeError) as e:
             print(f"Error: Cannot read client config: {e}", file=sys.stderr)
             sys.exit(1)
+        if loaded_client is not None and not isinstance(loaded_client, dict):
+            print(
+                f"Error: Client config {client_cfg_path} is not a YAML mapping.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        client_cfg = loaded_client or {}
         gw_url = str(client_cfg.get("gateway_url", "") or "").rstrip("/")
         if not gw_url:
             print(

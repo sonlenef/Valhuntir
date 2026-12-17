@@ -616,8 +616,8 @@ def _setup_rerun(manifest: dict) -> str:
     if tier := manifest.get("tier"):
         parts.append(f"--{tier}")
     try:
-        config = (Path.home() / ".vhir" / "config.yaml").read_text()
-    except OSError:
+        config = (Path.home() / ".vhir" / "config.yaml").read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
         config = ""
     for line in config.splitlines():  # the examiner line setup-sift.sh writes
         key, sep, value = line.partition(":")
@@ -1121,7 +1121,11 @@ def _check_opensearch_version(source: Path) -> bool | None:
     if not os_path.is_file():
         _cant_check_snapshots(f"{os_path} is missing")
         return None
-    text = os_path.read_text()
+    try:
+        text = os_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        _cant_check_snapshots(f"{os_path} cannot be read ({e})")
+        return None
     m = re.search(r"opensearchproject/opensearch:(\S+)", text)
     if not m:
         _cant_check_snapshots(f"{os_path} names no opensearch image")
@@ -1450,9 +1454,11 @@ def _update(args, identity: dict, after_pull: str | None) -> None:
         )
 
     try:
-        manifest = json.loads(manifest_path.read_text())
-    except (json.JSONDecodeError, OSError) as e:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError) as e:
         _stop(f"Cannot read manifest: {e}")
+    if not isinstance(manifest, dict):
+        _stop("Cannot read manifest: expected a JSON object")
 
     source = Path(manifest.get("source", ""))
     vhir_dir = source.parent / "vhir"

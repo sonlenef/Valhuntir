@@ -64,7 +64,7 @@ def cmd_export(args, identity: dict) -> None:
         except ExportersWithheldError as e:
             print(f"Error: {e}", file=sys.stderr)
             sys.exit(2)
-        except ValueError as e:
+        except (ValueError, TypeError) as e:
             print(f"Error: {e}", file=sys.stderr)
             sys.exit(1)
         except OSError as e:
@@ -95,7 +95,7 @@ def cmd_export(args, identity: dict) -> None:
 
     try:
         bundle = export_bundle(case_dir, since=since)
-    except ValueError as e:
+    except (ValueError, TypeError) as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
     except OSError as e:

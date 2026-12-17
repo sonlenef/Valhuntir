@@ -560,6 +560,7 @@ def _local_join_ssl_context(gateway_url: str):
 
 def _revoke_join_codes(gateway_url: str, token: str) -> None:
     """End every unused join code (DELETE /api/v1/setup/join-code)."""
+    import http.client
     import urllib.error
     import urllib.request
 
@@ -572,7 +573,13 @@ def _revoke_join_codes(gateway_url: str, token: str) -> None:
     try:
         with _open_join_request(req, timeout=10, ctx=ctx) as resp:
             reply = resp.read()
-    except (urllib.error.HTTPError, urllib.error.URLError, OSError) as e:
+    except (
+        urllib.error.HTTPError,
+        urllib.error.URLError,
+        http.client.HTTPException,
+        ValueError,
+        OSError,
+    ) as e:
         print(f"Failed to revoke join codes: {_shown(e)}", file=sys.stderr)
         sys.exit(1)
     try:
@@ -588,6 +595,7 @@ def _revoke_join_codes(gateway_url: str, token: str) -> None:
 
 def _join_code_urllib(gateway_url, token, args) -> dict:
     """Generate join code via local gateway using stdlib urllib."""
+    import http.client
     import urllib.error
     import urllib.request
 
@@ -622,7 +630,12 @@ def _join_code_urllib(gateway_url, token, args) -> dict:
             f"Failed to generate join code: {_shown(str(why)[:300])}", file=sys.stderr
         )
         sys.exit(1)
-    except (urllib.error.URLError, OSError) as e:
+    except (
+        urllib.error.URLError,
+        http.client.HTTPException,
+        ValueError,
+        OSError,
+    ) as e:
         print(f"Failed to connect to local gateway: {_shown(e)}", file=sys.stderr)
         print(f"Is the gateway running at {gateway_url}?", file=sys.stderr)
         sys.exit(1)
@@ -668,16 +681,17 @@ def _write_config(gateway_url: str, gateway_token: str) -> None:
     config_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     config_path = config_dir / "config.yaml"
 
-    # Load existing config to preserve other fields
+    # Load existing config to preserve other fields; never crash if corrupt
     config: dict[str, object] = {}
     if config_path.exists():
-        try:
-            with open(config_path, encoding="utf-8") as f:
-                loaded = yaml.safe_load(f)
-            if isinstance(loaded, dict):
-                config = dict(loaded)
-        except (yaml.YAMLError, OSError):
-            pass
+        loaded, why = _read_yaml_mapping(config_path)
+        if why:
+            print(
+                f"WARNING: {config_path} {why}; writing redeemed gateway credentials to a clean mapping.",
+                file=sys.stderr,
+            )
+        else:
+            config = dict(loaded)
 
     config["gateway_url"] = gateway_url
     config["gateway_token"] = gateway_token
@@ -1166,8 +1180,10 @@ def check_share_path(path: str) -> None:
 def _active_case_dir() -> Path | None:
     """The active case's directory, if the pointer names one with a CASE.yaml."""
     try:
-        case_dir = Path((Path.home() / ".vhir" / "active_case").read_text().strip())
-    except OSError:
+        case_dir = Path(
+            (Path.home() / ".vhir" / "active_case").read_text(encoding="utf-8").strip()
+        )
+    except (OSError, UnicodeDecodeError):
         return None
     if case_dir.is_absolute() and (case_dir / "CASE.yaml").is_file():
         return case_dir
@@ -1458,11 +1474,8 @@ CASE_MARKER = (
 
 def share_settings() -> dict:
     """`~/.vhir/samba.yaml`, or {} when the share isn't set up."""
-    try:
-        doc = yaml.safe_load((Path.home() / ".vhir" / "samba.yaml").read_text())
-    except (OSError, yaml.YAMLError):
-        return {}
-    return doc if isinstance(doc, dict) else {}
+    doc, _why = _read_yaml_mapping(Path.home() / ".vhir" / "samba.yaml")
+    return doc
 
 
 def mark_case(case_dir: Path) -> str | None:
@@ -1497,16 +1510,8 @@ def mark_case(case_dir: Path) -> str | None:
 def share_needs_rejoin() -> bool:
     """A box joined before vhir had its own share name: wintools has to join
     again to reach the case through it."""
-    samba_yaml = Path.home() / ".vhir" / "samba.yaml"
-    try:
-        doc = yaml.safe_load(samba_yaml.read_text()) or {}
-    except (OSError, yaml.YAMLError):
-        return False
-    return (
-        isinstance(doc, dict)
-        and bool(doc.get("share_name"))
-        and (doc["share_name"] != SHARE_NAME)
-    )
+    doc, _why = _read_yaml_mapping(Path.home() / ".vhir" / "samba.yaml")
+    return bool(doc.get("share_name")) and (doc["share_name"] != SHARE_NAME)
 
 
 def _mark_case_for_kept_share() -> None:
@@ -1582,27 +1587,21 @@ def _setup_samba_share(join_code: str) -> str | None:
     samba_yaml = Path.home() / ".vhir" / "samba.yaml"
     keep_ip = reconfigure_ip = moved_ip = None
     if samba_yaml.is_file():
-        try:
-            doc = yaml.safe_load(samba_yaml.read_text()) or {}
-            if doc.get("share_name") and doc.get("wintools_ip"):
-                configured = f"Samba share already configured for {doc['wintools_ip']}"
-                if doc["share_name"] != SHARE_NAME:
-                    print(configured)
-                    print(
-                        f"The share moves from [{doc['share_name']}] to [{SHARE_NAME}]."
-                    )
-                    moved_ip = str(doc["wintools_ip"])
+        doc, bad_samba = _read_yaml_mapping(samba_yaml)
+        if not bad_samba and doc.get("share_name") and doc.get("wintools_ip"):
+            configured = f"Samba share already configured for {doc['wintools_ip']}"
+            if doc["share_name"] != SHARE_NAME:
+                print(configured)
+                print(f"The share moves from [{doc['share_name']}] to [{SHARE_NAME}].")
+                moved_ip = str(doc["wintools_ip"])
+            else:
+                answer = (
+                    _ask(f"{configured}\nReconfigure? [y/N] ", "n", assume=True) or ""
+                )
+                if answer.strip().lower() not in ("y", "yes"):
+                    keep_ip = doc["wintools_ip"]
                 else:
-                    answer = (
-                        _ask(f"{configured}\nReconfigure? [y/N] ", "n", assume=True)
-                        or ""
-                    )
-                    if answer.strip().lower() not in ("y", "yes"):
-                        keep_ip = doc["wintools_ip"]
-                    else:
-                        reconfigure_ip = doc["wintools_ip"]
-        except (yaml.YAMLError, OSError):
-            pass
+                    reconfigure_ip = doc["wintools_ip"]
     if keep_ip:
         _set_smb_password(join_code)
         _mark_case_for_kept_share()
@@ -2014,14 +2013,18 @@ def _push_smb_credentials(password: str, smb_user: str = "vhir-smb") -> None:
     gateway_config = Path.home() / ".vhir" / "gateway.yaml"
     if not gateway_config.is_file():
         return
-    try:
-        config = yaml.safe_load(gateway_config.read_text())
-    except Exception:
+    config, why = _read_yaml_mapping(gateway_config)
+    if why:
         return
-    wt = config.get("backends", {}).get("wintools-mcp", {})
+    backends = config.get("backends", {})
+    if not isinstance(backends, dict):
+        return
+    wt = backends.get("wintools-mcp", {})
+    if not isinstance(wt, dict):
+        return
     url = wt.get("url", "")
     token = wt.get("bearer_token", "")
-    if not url or not token:
+    if not isinstance(url, str) or not isinstance(token, str) or not url or not token:
         return  # wintools not configured
 
     parsed = urlparse(url)
@@ -2100,14 +2103,18 @@ def notify_wintools_case_activated(case_id: str) -> bool:
     gateway_config = Path.home() / ".vhir" / "gateway.yaml"
     if not gateway_config.is_file():
         return True  # not configured -- not a failure
-    try:
-        config = yaml.safe_load(gateway_config.read_text())
-    except Exception:
+    config, why = _read_yaml_mapping(gateway_config)
+    if why:
         return True  # can't read config -- not a wintools failure
-    wt = config.get("backends", {}).get("wintools-mcp", {})
+    backends = config.get("backends", {})
+    if not isinstance(backends, dict):
+        return True
+    wt = backends.get("wintools-mcp", {})
+    if not isinstance(wt, dict):
+        return True
     url = wt.get("url", "")
     token = wt.get("bearer_token", "")
-    if not url or not token:
+    if not isinstance(url, str) or not isinstance(token, str) or not url or not token:
         return True  # wintools not configured -- not a failure
 
     parsed = urlparse(url)
@@ -2152,14 +2159,18 @@ def notify_wintools_case_deactivated() -> bool:
     gateway_config = Path.home() / ".vhir" / "gateway.yaml"
     if not gateway_config.is_file():
         return True  # not configured
-    try:
-        config = yaml.safe_load(gateway_config.read_text())
-    except Exception:
+    config, why = _read_yaml_mapping(gateway_config)
+    if why:
         return True
-    wt = config.get("backends", {}).get("wintools-mcp", {})
+    backends = config.get("backends", {})
+    if not isinstance(backends, dict):
+        return True
+    wt = backends.get("wintools-mcp", {})
+    if not isinstance(wt, dict):
+        return True
     url = wt.get("url", "")
     token = wt.get("bearer_token", "")
-    if not url or not token:
+    if not isinstance(url, str) or not isinstance(token, str) or not url or not token:
         return True  # not configured
 
     parsed = urlparse(url)
@@ -2201,8 +2212,10 @@ def _placeholder() -> Path:
 def share_targets(doc: dict) -> list[str]:
     """Every folder samba.yaml says the share may be serving: the tracked
     target, and after a move whose outcome isn't known, its other side."""
-    named = [doc.get("active_share_target") or "", *(doc.get("share_maybe") or [])]
-    return list(dict.fromkeys(n for n in named if n))
+    raw_maybe = doc.get("share_maybe")
+    maybe = raw_maybe if isinstance(raw_maybe, list) else []
+    named = [doc.get("active_share_target") or "", *maybe]
+    return list(dict.fromkeys(str(n) for n in named if isinstance(n, str) and n))
 
 
 def _track_share(samba_yaml: Path, doc: dict, rc: int | None, target: str) -> None:
@@ -2240,7 +2253,7 @@ def _repoint_samba_share(case_dir: Path | None) -> None:
     if not samba_yaml.is_file():
         return  # Samba not configured
 
-    doc = yaml.safe_load(samba_yaml.read_text()) or {}
+    doc, _why = _read_yaml_mapping(samba_yaml)
     current_target = doc.get("active_share_target", "")
 
     placeholder = _placeholder()
@@ -2574,13 +2587,13 @@ def _apply_static_ip(ip: str, network_yaml: Path) -> str | None:
         if "99-vhir-static" in cfg_path:
             continue
         try:
-            with open(cfg_path) as f:
+            with open(cfg_path, encoding="utf-8") as f:
                 cfg_doc = yaml.safe_load(f)
             if isinstance(cfg_doc, dict) and isinstance(cfg_doc.get("network"), dict):
                 ethernets = cfg_doc["network"].get("ethernets", {})
                 if isinstance(ethernets, dict) and iface in ethernets:
                     conflicting.append(cfg_path)
-        except (yaml.YAMLError, OSError):
+        except (yaml.YAMLError, OSError, UnicodeDecodeError):
             pass
     if conflicting:
         listed = "".join(f"  {c}\n" for c in conflicting)

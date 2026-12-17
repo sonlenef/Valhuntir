@@ -145,7 +145,8 @@ def _load_registered_evidence(case_dir: Path) -> list[dict[str, Any]]:
         doc = json.loads(read_regular(ev_path).decode("utf-8"))
     except (OSError, ValueError):
         return []
-    files = doc.get("files", []) if isinstance(doc, dict) else []
+    raw_files = doc.get("files") if isinstance(doc, dict) else None
+    files = raw_files if isinstance(raw_files, list) else []
     return [e for e in files if isinstance(e, dict)]
 
 
@@ -411,10 +412,19 @@ def export_case_uco(
         evidence_prov_by_path[ev_path] = prov_id
 
     # 4. Approved IOCs (and IOCs cited in approved findings) -> ObservableObject
-    approved_findings: list[dict[str, Any]] = list(view.get("findings") or [])
-    approved_timeline: list[dict[str, Any]] = list(view.get("timeline") or [])
+    raw_vf = view.get("findings")
+    approved_findings: list[dict[str, Any]] = [
+        f for f in (raw_vf if isinstance(raw_vf, list) else []) if isinstance(f, dict)
+    ]
+    raw_vt = view.get("timeline")
+    approved_timeline: list[dict[str, Any]] = [
+        t for t in (raw_vt if isinstance(raw_vt, list) else []) if isinstance(t, dict)
+    ]
+    raw_vi = view.get("iocs")
     approved_iocs: list[dict[str, Any]] = [
-        approved_ioc_context(ioc, approved_findings) for ioc in (view.get("iocs") or [])
+        approved_ioc_context(ioc, approved_findings)
+        for ioc in (raw_vi if isinstance(raw_vi, list) else [])
+        if isinstance(ioc, dict)
     ]
 
     ioc_obs_ids: dict[tuple[str, str], str] = {}
@@ -431,14 +441,16 @@ def export_case_uco(
             inv_object_refs.append({"@id": obs_node["@id"]})
 
     for finding in approved_findings:
-        raw_iocs = finding.get("iocs") or []
+        raw_iocs = finding.get("iocs")
         if isinstance(raw_iocs, list):
             for entry in raw_iocs:
                 if isinstance(entry, dict):
                     val = str(entry.get("value") or "").strip()
                     typ = str(entry.get("type") or "unknown")
+                elif isinstance(entry, str):
+                    val, typ = entry.strip(), "unknown"
                 else:
-                    val, typ = str(entry).strip(), "unknown"
+                    continue
                 if not val:
                     continue
                 key = (ioc_types.canonical(typ) or typ, ioc_types.refang(val).strip())
@@ -484,22 +496,27 @@ def export_case_uco(
         fid = str(f.get("id") or "F-unknown")
         res_prov_id = _uco_id(f"{case_uuid}:finding:{fid}", "provenance-record")
         input_refs: list[dict[str, str]] = []
-        for art in f.get("artifacts") or []:
+        raw_arts = f.get("artifacts")
+        for art in raw_arts if isinstance(raw_arts, list) else []:
             if isinstance(art, dict):
                 for r in roots_of(art):
                     rpath = str(r.get("path") or "")
                     if rpath in evidence_prov_by_path:
                         input_refs.append({"@id": evidence_prov_by_path[rpath]})
-        for entry in (f.get("iocs") or []) if isinstance(f.get("iocs"), list) else []:
+        raw_fiocs = f.get("iocs")
+        for entry in raw_fiocs if isinstance(raw_fiocs, list) else []:
             if isinstance(entry, dict):
                 val = str(entry.get("value") or "").strip()
                 typ = str(entry.get("type") or "unknown")
+            elif isinstance(entry, str):
+                val, typ = entry.strip(), "unknown"
             else:
-                val, typ = str(entry).strip(), "unknown"
+                continue
             key = (ioc_types.canonical(typ) or typ, ioc_types.refang(val).strip())
             if key in ioc_obs_ids:
                 input_refs.append({"@id": ioc_obs_ids[key]})
-        for aid in f.get("audit_ids") or []:
+        raw_aids = f.get("audit_ids")
+        for aid in raw_aids if isinstance(raw_aids, list) else []:
             if isinstance(aid, str) and aid in audit_action_ids:
                 input_refs.append({"@id": audit_action_ids[aid]})
 
@@ -754,9 +771,15 @@ def export_stix21(
     objects: list[dict[str, Any]] = [marking_obj, identity_obj]
     report_refs: list[str] = []
 
-    approved_findings: list[dict[str, Any]] = list(view.get("findings") or [])
+    raw_sf = view.get("findings")
+    approved_findings: list[dict[str, Any]] = [
+        f for f in (raw_sf if isinstance(raw_sf, list) else []) if isinstance(f, dict)
+    ]
+    raw_si = view.get("iocs")
     approved_iocs: list[dict[str, Any]] = [
-        approved_ioc_context(ioc, approved_findings) for ioc in (view.get("iocs") or [])
+        approved_ioc_context(ioc, approved_findings)
+        for ioc in (raw_si if isinstance(raw_si, list) else [])
+        if isinstance(ioc, dict)
     ]
 
     # Collect MITRE ATT&CK attack-pattern SDOs
@@ -792,8 +815,16 @@ def export_stix21(
     indicator_by_key: dict[tuple[str, str], str] = {}
     candidate_iocs: list[dict[str, Any]] = list(approved_iocs)
     for finding in approved_findings:
-        raw_iocs = finding.get("iocs") or []
+        raw_iocs = finding.get("iocs")
         if isinstance(raw_iocs, list):
+            f_mitre = finding.get("mitre_ids")
+            if not isinstance(f_mitre, list) or not f_mitre:
+                f_mitre = finding.get("mitre_techniques")
+            mitre_list = [
+                m.strip()
+                for m in (f_mitre if isinstance(f_mitre, list) else [])
+                if isinstance(m, str) and m.strip()
+            ]
             for raw in raw_iocs:
                 if isinstance(raw, dict) and raw.get("value"):
                     candidate_iocs.append(
@@ -803,7 +834,7 @@ def export_stix21(
                             "value": str(raw["value"]),
                             "description": f"Cited in approved finding {finding.get('id')}",
                             "confidence": finding.get("confidence", "MEDIUM"),
-                            "mitre_techniques": list(finding.get("mitre_ids") or []),
+                            "mitre_techniques": mitre_list,
                             "approved_at": finding.get("approved_at"),
                         }
                     )
@@ -845,7 +876,8 @@ def export_stix21(
         objects.append(ind_obj)
         report_refs.append(ind_id)
 
-        for tech in ioc.get("mitre_techniques") or []:
+        raw_ioc_mitre = ioc.get("mitre_techniques")
+        for tech in raw_ioc_mitre if isinstance(raw_ioc_mitre, list) else []:
             if isinstance(tech, str) and tech.strip():
                 ap_id = ensure_attack_pattern(tech)
                 rel_id = _stix_id("relationship", f"{ind_id}:indicates:{ap_id}")
@@ -871,10 +903,14 @@ def export_stix21(
         note_id = _stix_id("note", f"{case_uuid}:finding:{fid}")
         f_time = _iso_utc(f.get("approved_at") or f.get("staged"), now_iso)
         note_refs: list[str] = [identity_id]
-        for tech in f.get("mitre_ids") or f.get("mitre_techniques") or []:
+        raw_f_mitre = f.get("mitre_ids")
+        if not isinstance(raw_f_mitre, list) or not raw_f_mitre:
+            raw_f_mitre = f.get("mitre_techniques")
+        for tech in raw_f_mitre if isinstance(raw_f_mitre, list) else []:
             if isinstance(tech, str) and tech.strip():
                 note_refs.append(ensure_attack_pattern(tech))
-        for raw in (f.get("iocs") or []) if isinstance(f.get("iocs"), list) else []:
+        raw_f_iocs = f.get("iocs")
+        for raw in raw_f_iocs if isinstance(raw_f_iocs, list) else []:
             if isinstance(raw, dict) and raw.get("value"):
                 k = (
                     ioc_types.canonical(str(raw.get("type") or "unknown"))

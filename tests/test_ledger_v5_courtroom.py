@@ -999,7 +999,10 @@ def test_standalone_verifier_verifies_case_post_head_exit3_and_rejects_torsion_k
         "content_sha256": hashlib.sha256(snap.encode("utf-8")).hexdigest(),
         "content_snapshot": snap,
         "checks": {"result": "not-applicable", "items": []},
-        "genesis": {"legacy_sha256": None, "legacy_bytes": 0},
+        "genesis": {
+            "legacy_sha256": hashlib.sha256(b"").hexdigest(),
+            "legacy_bytes": 0,
+        },
     }
     torsion_sig = base64.b64encode(b"\x01" + b"\x00" * 63).decode("ascii")
     cid_t = ledger.chain_id(torsion_body)
@@ -1147,9 +1150,8 @@ def test_standalone_verifier_detects_cross_chain_retired_key_and_folder_full_has
         supersedes: list[str] | None = None,
         prior_chains: list[dict[str, Any]] | None = None,
     ) -> tuple[dict[str, Any], str]:
-        sha = hashlib.sha256(
-            case_io.signed_text(item_doc, "finding", 3).encode("utf-8")
-        ).hexdigest()
+        snap = case_io.signed_text(item_doc, "finding", 3)
+        sha = hashlib.sha256(snap.encode("utf-8")).hexdigest()
         body: dict[str, Any] = {
             "v": 5,
             "view": 3,
@@ -1161,13 +1163,18 @@ def test_standalone_verifier_detects_cross_chain_retired_key_and_folder_full_has
             "decision": "approve",
             "status_after": "APPROVED",
             "content_sha256": sha,
+            "content_snapshot": snap,
             "examiner": "alice",
             "at": at_ts,
+            "mode": "cli",
             "public_key": _pub_b64(priv),
             "checks": {"result": "not-applicable", "items": []},
         }
         if seq == 1:
-            body["genesis"] = {"legacy_sha256": None, "legacy_bytes": 0}
+            body["genesis"] = {
+                "legacy_sha256": hashlib.sha256(b"").hexdigest(),
+                "legacy_bytes": 0,
+            }
         if supersedes:
             body["supersedes"] = supersedes
         if prior_chains:

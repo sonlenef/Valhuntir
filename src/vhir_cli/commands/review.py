@@ -146,23 +146,36 @@ def _show_todos(case_dir: Path, open_only: bool = False) -> None:
     print("-" * 90)
     for t in todos:
         t = display_safe(t)  # for printing inline
-        todo_id = t.get("todo_id", "(invalid)")
-        status = t.get("status", "open")
-        priority = t.get("priority", "medium")
-        assignee = t.get("assignee", "") or "-"
-        desc = one_line(t.get("description", ""))[:40]  # one row per todo
+        todo_id = one_line(
+            t.get("todo_id") if t.get("todo_id") is not None else "(invalid)"
+        )
+        status = one_line(t.get("status") if t.get("status") is not None else "open")
+        priority = one_line(
+            t.get("priority") if t.get("priority") is not None else "medium"
+        )
+        assignee = one_line(t.get("assignee") or "-")
+        desc = one_line(
+            t.get("description") if t.get("description") is not None else ""
+        )[:40]  # one row per todo
         print(f"{todo_id:<16} {status:<11} {priority:<9} {assignee:<12} {desc}")
 
-    if any(t.get("notes") for t in todos):
+    if any(isinstance(t.get("notes"), list) and t.get("notes") for t in todos):
         print()
         for t in todos:
             t = display_safe(t)
-            tid_safe = t.get("todo_id", "(invalid)")
-            for note in t.get("notes", []):
+            tid_safe = one_line(
+                t.get("todo_id") if t.get("todo_id") is not None else "(invalid)"
+            )
+            notes = t.get("notes")
+            for note in notes if isinstance(notes, list) else []:
                 if isinstance(note, dict):
-                    print(
-                        f"  {tid_safe}: [{note.get('by', '?')}] {note.get('note', '')}"
+                    by_safe = one_line(
+                        note.get("by") if note.get("by") is not None else "?"
                     )
+                    note_safe = one_line(
+                        note.get("note") if note.get("note") is not None else ""
+                    )
+                    print(f"  {tid_safe}: [{by_safe}] {note_safe}")
 
 
 def _show_findings_table(case_dir: Path) -> None:
@@ -176,12 +189,16 @@ def _show_findings_table(case_dir: Path) -> None:
     print("-" * 76)
     for f in findings:
         f = display_safe(f)  # for printing inline
-        title = one_line(f.get("title", "Untitled"))  # any type, as text
+        title = one_line(
+            f.get("title") if f.get("title") is not None else "Untitled"
+        )  # any type, as text
         if len(title) > 37:
             title = title[:37] + "..."
-        confidence = one_line(f.get("confidence", "?"))
-        provenance = grade_label(f, reason=False)
-        status = f.get("status", "?")
+        confidence = one_line(
+            f.get("confidence") if f.get("confidence") is not None else "?"
+        )
+        provenance = one_line(grade_label(f, reason=False))
+        status = one_line(f.get("status") if f.get("status") is not None else "?")
         print(f"{title:<40} {confidence:<12} {provenance:<12} {status:<10}")
 
 
@@ -195,20 +212,22 @@ def _print_evidence_chain(audit_ids: list, audit_index: dict) -> None:
             name = entry.get("_source_file", "")
             fid = name == "file-identity.jsonl" and raw_eid.startswith("fileidentity-")
             entry = display_safe(entry)  # for printing inline
-            source_file = entry.get("_source_file", "")
-            ts = entry.get("ts", "")[:19]
+            source_file = one_line(entry.get("_source_file") or "")
+            ts = one_line(entry.get("ts") if entry.get("ts") is not None else "")[:19]
             if source_file == "claude-code.jsonl":
                 cmd = entry.get("command", "?") if "command" in entry else None
                 if cmd is None:
                     keys = ("path", "pattern", "url", "query", "skill", "description")
                     on = next((entry[k] for k in keys if entry.get(k)), "")
                     cmd = f"{entry.get('tool', '?')} {on}".strip()
-                print(f'    [HOOK]  {eid} {_EM_DASH} "{cmd}" @ {ts}')
+                print(f'    [HOOK]  {eid} {_EM_DASH} "{one_line(cmd)}" @ {ts}')
             elif raw_eid.startswith("hook-"):
                 where = f"recorded in audit/{source_file}, not the hook's file"
                 print(f"    [SHELL] {eid} {_EM_DASH} {where}")
             elif raw_eid.startswith("shell-"):
-                cmd = entry.get("params", {}).get("command", "?")
+                raw_params = entry.get("params")
+                params_d = raw_params if isinstance(raw_params, dict) else {}
+                cmd = one_line(params_d.get("command", "?"))
                 print(f'    [SHELL] {eid} {_EM_DASH} "{cmd}"')
             elif check is None:
                 print(f"    [LOG]   {eid} {_EM_DASH} audit/{source_file}")
@@ -216,10 +235,13 @@ def _print_evidence_chain(audit_ids: list, audit_index: dict) -> None:
                 where = f"recorded in audit/{source_file}, not a backend's audit file"
                 print(f"    [SHELL] {eid} {_EM_DASH} {where}")
             else:
-                tool = entry.get("tool", "?")
-                params = entry.get("params", {})
+                tool = one_line(
+                    entry.get("tool") if entry.get("tool") is not None else "?"
+                )
+                raw_params = entry.get("params")
+                params = raw_params if isinstance(raw_params, dict) else {}
                 params_summary = ", ".join(
-                    f"{k}={v}" for k, v in list(params.items())[:3]
+                    f"{one_line(k)}={one_line(v)}" for k, v in list(params.items())[:3]
                 )
                 print(f"    [MCP]   {eid} {_EM_DASH} {tool}({params_summary}) @ {ts}")
         else:
@@ -262,14 +284,14 @@ def _print_withdrawn(case_dir: Path, withdrawals: list[dict]) -> None:
         result = entry["result_summary"]
         print(f"\n{'=' * 60}")
         print(
-            f"  {entry.get('ts', '')[:19]}  {entry.get('examiner', '')}"
-            f"  {entry.get('audit_id', '')}"
+            f"  {one_line(entry.get('ts') or '')[:19]}  {one_line(entry.get('examiner') or '')}"
+            f"  {one_line(entry.get('audit_id') or '')}"
         )
-        print(f"  Title:         {result.get('title', '')}")
+        print(f"  Title:         {one_line(result.get('title') or '')}")
         print(
             f"  Observation:   {indent_lines(raw['result_summary'].get('observation', ''), ' ' * 17)}"
         )
-        print(f"  Contradiction: {result.get('contradiction', '')}")
+        print(f"  Contradiction: {one_line(result.get('contradiction') or '')}")
         if skeptic_ids:
             print("\n  Skeptic's tool calls:")
             _print_evidence_chain(skeptic_ids, audit_index)
@@ -292,14 +314,19 @@ def _show_findings_detail(case_dir: Path) -> None:
 
     for raw in findings:
         f = display_safe(raw)  # for printing inline
+        fid = one_line(f.get("id") if f.get("id") is not None else "?")
+        title_d = one_line(f.get("title") if f.get("title") is not None else "Untitled")
         print(f"\n{'=' * 60}")
-        print(f"  [{f['id']}] {f.get('title', 'Untitled')}")
+        print(f"  [{fid}] {title_d}")
         print(f"{'=' * 60}")
-        print(f"  ID: {f['id']} | Examiner: {f.get('examiner', '?')}")
-        print(f"  Status:       {f.get('status', '?')}")
-        print(f"  Confidence:   {f.get('confidence', '?')}")
+        ex_d = one_line(f.get("examiner") if f.get("examiner") is not None else "?")
+        st_d = one_line(f.get("status") if f.get("status") is not None else "?")
+        cf_d = one_line(f.get("confidence") if f.get("confidence") is not None else "?")
+        print(f"  ID: {fid} | Examiner: {ex_d}")
+        print(f"  Status:       {st_d}")
+        print(f"  Confidence:   {cf_d}")
         if f.get("confidence_justification"):
-            print(f"  Justification: {f['confidence_justification']}")
+            print(f"  Justification: {one_line(f['confidence_justification'])}")
         print("\n".join(finding_lines(f)))
         audit_ids = _cited(raw.get("audit_ids"))
         print(f"  Evidence:     {', '.join(one_line(eid) for eid in audit_ids)}")
@@ -312,25 +339,35 @@ def _show_findings_detail(case_dir: Path) -> None:
         if mitre := raw.get("mitre_ids") or raw.get("mitre_techniques"):
             print(f"  MITRE:        {one_line(list_text(mitre))}")
         if f.get("approved_at"):
-            print(f"  Approved:     {f['approved_at']}")
+            print(f"  Approved:     {one_line(f['approved_at'])}")
         if f.get("rejected_at"):
-            print(f"  Rejected:     {f['rejected_at']}")
-            print(f"  Reason:       {f.get('rejection_reason', '?')}")
+            print(f"  Rejected:     {one_line(f['rejected_at'])}")
+            rr = f.get("rejection_reason")
+            print(f"  Reason:       {one_line(rr if rr is not None else '?')}")
 
         if audit_ids:
             print("\n  Evidence Chain:")
             _print_evidence_chain(audit_ids, audit_index)
 
-        artifacts = f.get("artifacts", [])
-        if artifacts:
+        artifacts = f.get("artifacts")
+        raw_arts = raw.get("artifacts")
+        if isinstance(artifacts, list) and isinstance(raw_arts, list) and artifacts:
             print("\n  Artifacts:")
             for i, (art, raw_art) in enumerate(
-                zip(artifacts, raw["artifacts"], strict=True), 1
+                zip(artifacts, raw_arts, strict=True), 1
             ):
-                source = art.get("source", "?")
-                extraction = art.get("extraction", "")
+                if not isinstance(art, dict) or not isinstance(raw_art, dict):
+                    continue
+                source = one_line(
+                    art.get("source") if art.get("source") is not None else "?"
+                )
+                extraction = (
+                    one_line(art.get("extraction")) if art.get("extraction") else ""
+                )
                 content = str(raw_art.get("content") or "")
-                content_type = art.get("content_type", "")
+                content_type = (
+                    one_line(art.get("content_type")) if art.get("content_type") else ""
+                )
                 badge = f" [{content_type}]" if content_type else ""
                 print(f"    [{i}]{badge} {source}")
                 if extraction:
@@ -344,13 +381,22 @@ def _show_findings_detail(case_dir: Path) -> None:
                     if cut:
                         print(f"        {one_line(cut)}")
 
-        supporting = f.get("supporting_commands", [])
-        if supporting:
+        supporting = f.get("supporting_commands")
+        if isinstance(supporting, list) and supporting:
             print("\n  Supporting Commands:")
             for i, cmd in enumerate(supporting, 1):
-                print(f"    {i}. {cmd.get('command', '?')}")
-                print(f"       Purpose: {cmd.get('purpose', '?')}")
-                excerpt = cmd.get("output_excerpt", "")
+                if not isinstance(cmd, dict):
+                    continue
+                cmd_s = one_line(
+                    cmd.get("command") if cmd.get("command") is not None else "?"
+                )
+                purp_s = one_line(
+                    cmd.get("purpose") if cmd.get("purpose") is not None else "?"
+                )
+                print(f"    {i}. {cmd_s}")
+                print(f"       Purpose: {purp_s}")
+                raw_exc = cmd.get("output_excerpt")
+                excerpt = one_line(raw_exc) if raw_exc else ""
                 if excerpt:
                     display = excerpt[:120]
                     if len(excerpt) > 120:
@@ -484,25 +530,30 @@ def _show_timeline(
     if detail:
         for raw in timeline:
             t = display_safe(raw)  # for printing inline
+            tid_d = one_line(t.get("id") if t.get("id") is not None else "?")
+            ts_d = one_line(t["timestamp"]) if raw.get("timestamp") else "?"
+            st_d = one_line(t.get("status") if t.get("status") is not None else "?")
             print(f"\n{'=' * 60}")
-            print(f"  [{t['id']}] {t['timestamp'] if raw.get('timestamp') else '?'}")
+            print(f"  [{tid_d}] {ts_d}")
             print(f"{'=' * 60}")
-            print(f"  Status:      {t.get('status', '?')}")
+            print(f"  Status:      {st_d}")
             print(
                 f"  Description: {indent_lines(raw.get('description', ''), ' ' * 15)}"
             )
             if audit_ids := _cited(raw.get("audit_ids")):
                 print(f"  Evidence:    {', '.join(one_line(e) for e in audit_ids)}")
             if t.get("source"):
-                print(f"  Source:      {t['source']}")
+                print(f"  Source:      {one_line(t['source'])}")
             if t.get("approved_at"):
-                print(f"  Approved:    {t['approved_at']}")
+                print(f"  Approved:    {one_line(t['approved_at'])}")
     else:
         print(f"{'ID':<20} {'Status':<10} {'Timestamp':<22} Description")
         print("-" * 80)
         for t in timeline:
-            tid = one_line(t.get("id", "?"))
-            item_status = one_line(t.get("status", "?"))
+            tid = one_line(t.get("id") if t.get("id") is not None else "?")
+            item_status = one_line(
+                t.get("status") if t.get("status") is not None else "?"
+            )
             ts = one_line(display_instant(t.get("timestamp")))
             desc = one_line(text_of(t.get("description")))  # one row per event
             if len(desc) > 40:
@@ -559,9 +610,10 @@ def _show_evidence(case_dir: Path) -> None:
                         print("  Warning: skipping corrupt log line", file=sys.stderr)
                         continue
                     entry = display_safe(entry)  # for printing inline
-                    print(
-                        f"  {entry.get('ts', '?')} | {entry.get('action', '?')} | {entry.get('path', '?')} | {entry.get('examiner', '?')}"
-                    )
+                    if isinstance(entry, dict):
+                        print(
+                            f"  {one_line(entry.get('ts', '?'))} | {one_line(entry.get('action', '?'))} | {one_line(entry.get('path', '?'))} | {one_line(entry.get('examiner', '?'))}"
+                        )
         except (CaseError, OSError) as e:
             print(
                 f"  Warning: could not read evidence access log: {e}", file=sys.stderr
@@ -584,11 +636,11 @@ def _show_audit(case_dir: Path, limit: int) -> None:
 
     for e in entries:
         e = display_safe(e)  # for printing inline
-        ts = e.get("ts", "?")[:19]
-        mcp = e.get("mcp", "?")
-        tool = e.get("tool", "?")
-        eid = e.get("audit_id", "")
-        examiner = e.get("examiner", "?")
+        ts = one_line(e.get("ts") if e.get("ts") is not None else "?")[:19]
+        mcp = one_line(e.get("mcp") if e.get("mcp") is not None else "?")
+        tool = one_line(e.get("tool") if e.get("tool") is not None else "?")
+        eid = one_line(e.get("audit_id") if e.get("audit_id") is not None else "")
+        examiner = one_line(e.get("examiner") if e.get("examiner") is not None else "?")
         print(f"  {ts} | {examiner:10s} | {mcp:20s} | {tool:25s} | {eid}")
 
 

@@ -841,8 +841,13 @@ def approved_ioc_context(ioc: dict, approved_findings: list[dict]) -> dict:
         if rank > best_rank:
             best_rank = rank
             best_conf = conf
-        for tech in f.get("mitre_ids") or f.get("mitre_techniques") or []:
-            t_str = str(tech).strip()
+        raw_mitre = f.get("mitre_ids")
+        if not isinstance(raw_mitre, list) or not raw_mitre:
+            raw_mitre = f.get("mitre_techniques")
+        for tech in raw_mitre if isinstance(raw_mitre, list) else []:
+            if not isinstance(tech, str):
+                continue
+            t_str = tech.strip()
             if t_str and t_str not in mitre:
                 mitre.append(t_str)
     out["confidence"] = (

@@ -40,11 +40,24 @@ def _read_gateway_config() -> dict:
     if not gateway_config.exists():
         return {}
     try:
-        with open(gateway_config) as f:
+        with open(gateway_config, encoding="utf-8") as f:
             doc = yaml.safe_load(f)
     except Exception:
         return {}
     return doc if isinstance(doc, dict) else {}
+
+
+def _valid_port(raw: object, default: int = 4508) -> int:
+    """Coerce gateway.port to an integer in 1..65535, falling back to default."""
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw if 1 <= raw <= 65535 else default
+    if isinstance(raw, str):
+        s = raw.strip()
+        if s.isascii() and s.isdigit():
+            val = int(s)
+            if 1 <= val <= 65535:
+                return val
+    return default
 
 
 def get_local_gateway_url() -> str:
@@ -60,7 +73,7 @@ def get_local_gateway_url() -> str:
     config = _read_gateway_config()
     gw = config.get("gateway", {})
     if isinstance(gw, dict):
-        port = gw.get("port", 4508)
+        port = _valid_port(gw.get("port", 4508))
         tls = gw.get("tls", {})
         scheme = "https" if isinstance(tls, dict) and tls.get("certfile") else "http"
         return f"{scheme}://127.0.0.1:{port}"
@@ -323,7 +336,7 @@ def wait_for_health(
     keep polling (the last pass is returned if time runs out)."""
     gw = _read_gateway_config().get("gateway")
     gw = gw if isinstance(gw, dict) else {}
-    port, host = gw.get("port", 4508), gw.get("host")
+    port, host = _valid_port(gw.get("port", 4508)), gw.get("host")
     url, context = get_local_gateway_url() + "/health", get_local_ssl_context()
     answer = HealthAnswer(False, "no time was left to check the gateway", RESTART_FIX)
     shown = 0

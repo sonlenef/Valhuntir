@@ -1161,8 +1161,9 @@ def _detect_opensearch(case_dir: Path) -> dict:
 
         import yaml
 
-        config = yaml.safe_load(config_path.read_text()) or {}
-        host = config.get("host", "")
+        loaded_cfg = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        config = loaded_cfg if isinstance(loaded_cfg, dict) else {}
+        host = str(config.get("host") or "")
         local = "localhost" in host or "127.0.0.1" in host
 
         client = get_client()
@@ -1785,7 +1786,10 @@ def _name_identity_left_behind(source_path: str) -> None:
         recorded = _read_paths()
     except ValueError:
         return
-    folder = str(Path(source_path).resolve())
+    try:
+        folder = str(Path(source_path).resolve())
+    except (OSError, RuntimeError):
+        return
     for identity, path in recorded.items():
         if path == folder and recorded_folder(identity) is None:
             print(
@@ -1862,6 +1866,16 @@ def cmd_restore(args, identity: dict) -> None:
             file=sys.stderr,
         )
         sys.exit(1)
+    try:
+        resolved_target = target_dir.resolve()
+        resolved_source = Path(source_path).resolve()
+    except (OSError, RuntimeError) as e:
+        print(
+            f"Error: Cannot resolve restore path ({e}); refusing restore. "
+            "Nothing was written.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     # A folder a PARTIAL restore left is never resumed or deleted
     partial = _partial(target_dir)
     if partial is not None:
@@ -1907,7 +1921,7 @@ def cmd_restore(args, identity: dict) -> None:
     # with a case_id, not just any folder with no identity
     original = load_case_meta(Path(source_path))
     alongside = (
-        target_dir.resolve() != Path(source_path).resolve()
+        resolved_target != resolved_source
         and _holds(source_path, backup_uuid)
         and bool(
             backup_uuid or (isinstance(original, dict) and original.get("case_id"))
@@ -1920,7 +1934,7 @@ def cmd_restore(args, identity: dict) -> None:
     older_beside = (
         not backup_uuid
         and not alongside
-        and target_dir.resolve() != Path(source_path).resolve()
+        and resolved_target != resolved_source
         and isinstance(original, dict)
         and original.get("case_id") == case_id
         and bool(_case_uuid(Path(source_path)))

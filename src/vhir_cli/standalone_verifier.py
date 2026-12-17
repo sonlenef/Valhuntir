@@ -338,18 +338,57 @@ def _list_field(obj: dict[str, Any], key: str) -> list[Any]:
     return val if isinstance(val, list) else []
 
 
+_STR_FIELDS = (
+    "prev",
+    "case_id",
+    "item_id",
+    "type",
+    "decision",
+    "status_after",
+    "examiner",
+    "at",
+    "mode",
+    "public_key",
+    "content_sha256",
+    "content_snapshot",
+    "sig",
+)
+_EXAMINER_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,19}$")
+
+
 def _malformed_field(obj: dict[str, Any]) -> str:
-    """Name of the first structurally invalid field the verifier relies on ("" if ok)."""
+    """Name of the first structurally invalid field on a ledger line ("" if ok)."""
     v = obj.get("v")
     if not (_is_int(v) and v in _LINE_FORMS):
         return "v"
     vw = obj.get("view")
     if not (_is_int(vw) and vw in _LINE_FORMS[v] and vw in _VIEW_EXCLUDES):
         return "view"
-    if not isinstance(obj.get("examiner"), str):
+    checks = obj.get("checks")
+    if checks is not None and not (
+        isinstance(checks, dict)
+        and (checks.get("detail") is None or isinstance(checks["detail"], str))
+    ):
+        return "checks"
+    reason = obj.get("approval_override_reason")
+    if reason is not None and not isinstance(reason, str):
+        return "approval_override_reason"
+    rejected = obj.get("rejection_reason")
+    if rejected is not None and not isinstance(rejected, str):
+        return "rejection_reason"
+    peer = obj.get("peer_reason")
+    if peer is not None and not isinstance(peer, str):
+        return "peer_reason"
+    seq = obj.get("seq")
+    if not (_is_int(seq) and seq >= 1):
+        return "seq"
+    for f in _STR_FIELDS:
+        if not isinstance(obj.get(f), str):
+            return f
+    if _EXAMINER_SLUG_RE.fullmatch(obj["examiner"]) is None:
         return "examiner"
-    if not isinstance(obj.get("item_id", ""), str):
-        return "item_id"
+    if obj.get("coupled_from") is not None and not isinstance(obj["coupled_from"], str):
+        return "coupled_from"
     sup = obj.get("supersedes")
     if sup is not None and not (
         isinstance(sup, list) and all(isinstance(x, str) for x in sup)
@@ -367,6 +406,17 @@ def _malformed_field(obj: dict[str, Any]) -> str:
         )
     ):
         return "prior_chains"
+    if obj.get("case_uuid") is not None and not isinstance(obj["case_uuid"], str):
+        return "case_uuid"
+    if obj.get("vhir_version") is not None and not isinstance(obj["vhir_version"], str):
+        return "vhir_version"
+    gen = obj.get("genesis")
+    if gen is not None and not (
+        isinstance(gen, dict)
+        and isinstance(gen.get("legacy_sha256"), str)
+        and _is_int(gen.get("legacy_bytes"))
+    ):
+        return "genesis"
     return ""
 
 
@@ -452,6 +502,45 @@ def verify_target(
     chains_raw: dict[str, list[str]] = {}
     items_by_id: dict[str, tuple[str, dict[str, Any]]] = {}
 
+    def _register_record(
+        source_label: str, entry_idx: int, kind: str, obj: Any
+    ) -> None:
+        if not isinstance(obj, dict):
+            failures.append(
+                {
+                    "code": "MALFORMED_RECORD",
+                    "message": f"{source_label} entry {entry_idx} is not a record",
+                }
+            )
+            return
+        raw_id = obj.get("id")
+        valid_id = isinstance(raw_id, str) and bool(raw_id.strip())
+        status_upper = str(obj.get("status") or "").upper()
+        if not valid_id:
+            if status_upper in ("APPROVED", "REJECTED"):
+                failures.append(
+                    {
+                        "code": "MALFORMED_RECORD",
+                        "message": (
+                            f"{source_label} entry {entry_idx} is "
+                            f"{obj.get('status')} with no id"
+                        ),
+                    }
+                )
+            elif raw_id is not None and raw_id != "":
+                failures.append(
+                    {
+                        "code": "MALFORMED_RECORD",
+                        "message": f"{source_label} entry {entry_idx} has invalid id",
+                    }
+                )
+            return
+        assert isinstance(raw_id, str)
+        if raw_id in items_by_id:
+            failures.append({"code": "DUPLICATE_ID", "message": raw_id})
+        else:
+            items_by_id[raw_id] = (kind, obj)
+
     if target.is_file():
         try:
             bundle = _strict_json_loads(_read_regular_bytes(target).decode("utf-8"))
@@ -461,22 +550,26 @@ def verify_target(
             return 2, {"failures": [{"code": "BUNDLE_UNREADABLE", "message": "not a JSON object"}]}
         case_id = str(bundle.get("case_id") or "")
         for key, kind in (("findings", "finding"), ("timeline", "timeline"), ("iocs", "ioc")):
-            arr = bundle.get(key) or []
+            raw_arr = bundle.get(key)
+            arr = [] if raw_arr is None else raw_arr
             if not isinstance(arr, list):
                 failures.append({"code": "MALFORMED_RECORD", "message": f"{key} is not a list"})
                 continue
-            for obj in arr:
-                if isinstance(obj, dict) and obj.get("id"):
-                    iid = str(obj["id"])
-                    if iid in items_by_id:
-                        failures.append({"code": "DUPLICATE_ID", "message": iid})
-                    else:
-                        items_by_id[iid] = (kind, obj)
+            for entry_idx, obj in enumerate(arr, 1):
+                _register_record(key, entry_idx, kind, obj)
         lblock = bundle.get("ledger")
-        if isinstance(lblock, dict) and isinstance(lblock.get("chains"), dict):
-            for cid, text in lblock["chains"].items():
-                if isinstance(text, str):
-                    chains_raw[str(cid)] = [ln for ln in text.splitlines() if ln.strip()]
+        if lblock is not None and not isinstance(lblock, dict):
+            failures.append({"code": "BUNDLE_UNREADABLE", "message": "ledger is not an object"})
+        elif isinstance(lblock, dict):
+            raw_chains = lblock.get("chains")
+            if raw_chains is not None and not isinstance(raw_chains, dict):
+                failures.append(
+                    {"code": "BUNDLE_UNREADABLE", "message": "ledger.chains is not an object"}
+                )
+            elif isinstance(raw_chains, dict):
+                for cid, text in raw_chains.items():
+                    if isinstance(text, str):
+                        chains_raw[str(cid)] = [ln for ln in text.splitlines() if ln.strip()]
     elif target.is_dir():
         case_id = _read_case_id_from_yaml(target)
         for fname, kind in (
@@ -495,16 +588,8 @@ def verify_target(
             except Exception as e:
                 failures.append({"code": "CASE_FILE_UNREADABLE", "message": f"{fname}: {e}"})
                 continue
-            for obj in arr:
-                if not isinstance(obj, dict):
-                    failures.append({"code": "MALFORMED_RECORD", "message": f"{fname}: non-object"})
-                    continue
-                if obj.get("id"):
-                    iid = str(obj["id"])
-                    if iid in items_by_id:
-                        failures.append({"code": "DUPLICATE_ID", "message": iid})
-                    else:
-                        items_by_id[iid] = (kind, obj)
+            for entry_idx, obj in enumerate(arr, 1):
+                _register_record(fname, entry_idx, kind, obj)
         chains_dir = target / "ledger" / "chains"
         chain_files = sorted(chains_dir.glob("*.jsonl")) if chains_dir.is_dir() else []
         for cfile in chain_files:
@@ -521,7 +606,9 @@ def verify_target(
                 continue
             try:
                 first_obj = _strict_json_loads(raw_lines[0])
-                if not isinstance(first_obj, dict) or first_obj.get("seq") != 1:
+                if not isinstance(first_obj, dict) or not (
+                    _is_int(first_obj.get("seq")) and first_obj["seq"] == 1
+                ):
                     raise ValueError("first line is not seq 1")
                 cid = _chain_id(_body_of(first_obj))
             except Exception as e:
@@ -556,12 +643,12 @@ def verify_target(
                 obj = _strict_json_loads(raw)
             except Exception as e:
                 failures.append({"code": "UNPARSEABLE_LINE", "message": f"chain {cid} line {idx}: {e}"})
-                broken = broken or expected_seq
+                broken = expected_seq if broken is None else min(broken, expected_seq)
                 expected_seq += 1
                 continue
             if not isinstance(obj, dict):
                 failures.append({"code": "UNPARSEABLE_LINE", "message": f"chain {cid} line {idx}: not object"})
-                broken = broken or expected_seq
+                broken = expected_seq if broken is None else min(broken, expected_seq)
                 expected_seq += 1
                 continue
             try:
@@ -570,17 +657,19 @@ def verify_target(
                 canon_str = ""
             if raw != canon_str:
                 failures.append({"code": "TAMPERED_LINE", "message": f"chain {cid} line {idx}: non-canonical JSONL"})
-                broken = broken or expected_seq
+                broken = expected_seq if broken is None else min(broken, expected_seq)
             bad_field = _malformed_field(obj)
             if bad_field:
                 failures.append({"code": "MALFORMED_LINE", "message": f"chain {cid} line {idx}: invalid {bad_field}"})
-                broken = broken or expected_seq
+                broken = expected_seq if broken is None else min(broken, expected_seq)
             if obj.get("case_id") != case_id:
                 failures.append({"code": "WRONG_CASE", "message": f"chain {cid} line {idx}: wrong case_id"})
             seq = obj.get("seq")
-            if not (isinstance(seq, int) and not isinstance(seq, bool)) or seq != expected_seq or obj.get("prev") != expected_prev:
+            valid_seq = _is_int(seq) and seq >= 1
+            if not valid_seq or seq != expected_seq or obj.get("prev") != expected_prev:
                 failures.append({"code": "CHAIN_BROKEN", "message": f"chain {cid} seq {expected_seq}: broken link"})
-                broken = broken or expected_seq
+                cand_b = min(expected_seq, seq) if valid_seq else expected_seq
+                broken = cand_b if broken is None else min(broken, cand_b)
             body = _body_of(obj)
             sig_ok = _verify_ed25519(obj.get("public_key"), obj.get("sig"), _canonical(body))
             if not sig_ok:
@@ -589,10 +678,11 @@ def verify_target(
                 fp = _fingerprint(_strict_unb64(obj.get("public_key"), 32))
             except ValueError:
                 fp = "?"
+            line_seq = seq if valid_seq else expected_seq
             clines.append(
                 {
                     "chain": cid,
-                    "seq": seq if isinstance(seq, int) else expected_seq,
+                    "seq": line_seq,
                     "obj": obj,
                     "sig_ok": sig_ok,
                     "form_ok": not bad_field,
@@ -601,7 +691,7 @@ def verify_target(
                 }
             )
             expected_prev = _body_hash(body)
-            expected_seq = (seq if isinstance(seq, int) else expected_seq) + 1
+            expected_seq = line_seq + 1
         parsed_chains[cid] = clines
         broken_at[cid] = broken
 
@@ -784,6 +874,14 @@ def verify_target(
                     ):
                         chosen = cand
                         break
+            elif len(top) > 1 and status == "REJECTED":
+                for cand in top:
+                    if (cand["obj"].get("examiner"), cand["obj"].get("at")) == (
+                        item.get("rejected_by"),
+                        item.get("rejected_at"),
+                    ):
+                        chosen = cand
+                        break
             o = chosen["obj"]
             b_ch = broken_at.get(chosen["chain"])
             if (
@@ -825,6 +923,40 @@ def verify_target(
                 ):
                     failures.append({"code": "ALTERED_AFTER_APPROVAL", "message": f"{iid} approval stamp altered"})
                     item_verdicts.append({"id": iid, "status": "ALTERED_AFTER_APPROVAL"})
+                    continue
+            elif status == "REJECTED":
+                rejects = [chosen] if o.get("decision") == "reject" else []
+                if not rejects:
+                    rej_per_chain: dict[str, dict[str, Any]] = {}
+                    for m in mine:
+                        if m["obj"].get("decision") != "reject":
+                            continue
+                        if (
+                            m["chain"] not in rej_per_chain
+                            or m["seq"] > rej_per_chain[m["chain"]]["seq"]
+                        ):
+                            rej_per_chain[m["chain"]] = m
+                    rej_cands = list(rej_per_chain.values())
+                    rejects = [
+                        c
+                        for c in rej_cands
+                        if not any(
+                            other is not c and precedes(c, other) for other in rej_cands
+                        )
+                    ]
+                signed_reasons = [
+                    r["obj"]["rejection_reason"]
+                    for r in rejects
+                    if "rejection_reason" in r["obj"]
+                ]
+                if signed_reasons and item.get("rejection_reason") not in signed_reasons:
+                    failures.append(
+                        {
+                            "code": "UNSIGNED_STATUS",
+                            "message": f"{iid} rejection_reason differs from the signed line",
+                        }
+                    )
+                    item_verdicts.append({"id": iid, "status": "UNSIGNED_STATUS"})
                     continue
             # Verify active (non-superseded) peer co-signatures on `iid`
             peer_failed = False
