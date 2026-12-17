@@ -1,5 +1,5 @@
 {
-  "module_sha256": "2596d67932062458052fa6e7a8664c35e56c84113f0c3b5e4cd1fa876718755d",
+  "module_sha256": "354b9b7a5b45e7f2f655d35c0a7918bae744729bfe2b96520d953dd84d3aed55",
   "canonical": [
     ["ipv4-addr", "ipv4-addr"],
     ["IPv4", "ipv4-addr"],
@@ -39,19 +39,26 @@
     ["C:\\Temp\\A.exe", "file", "c:\\temp\\a.exe"],
     ["  jdoe  ", "user", "jdoe"],
     ["10[[.]]20[[[.]]]30[.]41:443", "ipv4-addr", "10.20.30.41"],
-    ["USER[[@]]Evil[[.]]example.com", "email-addr", "user@evil.example.com"]
+    ["USER[[@]]Evil[[.]]example.com", "email-addr", "user@evil.example.com"],
+    ["10(.)0(.)0(.)1:445", "ipv4-addr", "10.0.0.1"],
+    ["evil[dot]com", "domain-name", "evil.com"],
+    ["myhxxpserver.com", "domain-name", "myhxxpserver.com"]
   ],
   "vk": [
     ["10[.]20[.]30[.]41:443", "10.20.30.41:443"],
     ["hxxp://Evil.com", "http://evil.com"],
     ["HXXP://Evil.com", "http://evil.com"],
-    ["evil{.}org", "evil{.}org"],
+    ["evil{.}org", "evil.org"],
     ["ABC", "ABC"],
     ["user[[@]]Evil.example.com", "user@evil.example.com"],
     ["user[[[[@]]]]evil[[[.]]]com", "user@evil.com"],
     ["hxxp[[:]]//evil[[.]]com/a", "http://evil.com/a"],
     ["hXXp[[:]]//EVIL[[.]]com/a", "http://evil.com/a"],
-    ["a[[]]b", "a[]b"]
+    ["a[[]]b", "a[]b"],
+    ["myhxxpserver.com", "myhxxpserver.com"],
+    ["10(.)0(.)0(.)1", "10.0.0.1"],
+    ["evil[dot]com", "evil.com"],
+    ["user(at)evil[dot]com", "user@evil.com"]
   ],
   "rk": [
     ["10[.]20[.]30[.]41", "10[.]20[.]30[.]41"],
@@ -63,6 +70,9 @@
     [["10.20.30.41:443", null], ["10.20.30.41:443", "unknown"], true],
     [["10.20.30.41", null], ["10.20.30.41:443", "unknown"], false],
     [["evil[.]com", null], ["evil.com", "domain"], true],
+    [["evil[dot]com", "domain-name"], ["evil.com", "domain-name"], true],
+    [["10(.)0(.)0(.)1", "ipv4-addr"], ["10.0.0.1", "ipv4-addr"], true],
+    [["myhxxpserver.com", "domain-name"], ["myhttpserver.com", "domain-name"], false],
     [["10.20.30.41:443", "ipv4-addr"], ["10.20.30.42:443", "ipv4-addr"], false],
     [["D41D8CD98F00B204E9800998ECF8427E", "md5"], ["d41d8cd98f00b204e9800998ecf8427e", null], true],
     [["jdoe", "user"], ["JDOE", "user"], false]

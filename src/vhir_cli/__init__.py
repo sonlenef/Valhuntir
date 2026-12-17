@@ -1,5 +1,10 @@
 """Valhuntir CLI: human-in-the-loop forensic investigation management."""
 
-from importlib.metadata import version
+from __future__ import annotations
 
-__version__ = version("vhir-cli")
+from importlib.metadata import PackageNotFoundError, version
+
+try:
+    __version__ = version("vhir-cli")
+except PackageNotFoundError:
+    __version__ = "0.6.6.3"

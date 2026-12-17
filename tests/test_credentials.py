@@ -199,7 +199,7 @@ def test_reset_of_a_0_6_credential_makes_a_key_pair(config, monkeypatch):
     _typed(monkeypatch, OLD_06, NEW, NEW)
     credentials.reset("steve", config)
     assert keys.check_password(keys.load("steve"), NEW)
-    assert credentials.state("steve", config) == "schema3"  # the 0.6 file is a stub now
+    assert credentials.state("steve", config) == "schema4"  # the 0.6 file is a stub now
 
 
 # --- Forgot ------------------------------------------------------------------------
@@ -264,7 +264,7 @@ def test_upgrade_sets_aside_a_keys_file_found_beside_a_0_6_credential(
     assert retired["public_key"] == keys.active(planted)["public_key"]
     assert retired["retired_reason"] == "set aside at upgrade"
     assert not keys.held_here(retired)  # from a file never adopted: waits
-    assert credentials.state("steve", config) == "schema3"
+    assert credentials.state("steve", config) == "schema4"
 
 
 def test_upgrade_of_a_short_0_6_password_asks_for_a_new_passphrase(
@@ -437,11 +437,52 @@ def test_a_0_6_entry_left_in_config_yaml_never_demotes_a_signing_key(
     config.write_text(
         yaml.dump({"passwords": {"steve": {"hash": "00" * 32, "salt": "11" * 32}}})
     )
-    assert credentials.state("steve", config) == "schema3"
+    assert credentials.state("steve", config) == "schema4"
     assert credentials.preflight("steve", config) is False
     _typed(monkeypatch, PW)
     credentials.unlock("steve", "Password: ")
     assert approval_auth._recent_failure_count("steve") == 0
+
+
+def test_enrol_strips_unauthenticated_confirmed_by_and_normalizes_reason(
+    config, monkeypatch
+):
+    planted_pub = keys.b64(keys.public_raw(Ed25519PrivateKey.generate()))
+    pre_enrol = keys.public_only()
+    pre_enrol["keys"].append(
+        {
+            "public_key": planted_pub,
+            "wrapped_private": None,
+            "status": "retired",
+            "retired_at": "2026-01-01T00:00:00+00:00",
+            "retired_reason": "forgotten-passphrase reset",
+            "confirmed_by": "steve",
+            "confirmed_at": "2026-01-01T00:00:00Z",
+        }
+    )
+    keys.save("steve", pre_enrol)
+    assert credentials.state("steve", config) == "none"
+
+    _typed(monkeypatch, PW, PW)
+    credentials.enrol("steve", config)
+    loaded = keys.load("steve")
+    (ret,) = [k for k in loaded["keys"] if k["status"] == "retired"]
+    assert ret["public_key"] == planted_pub
+    assert "confirmed_by" not in ret and "confirmed_at" not in ret
+    assert ret["retired_reason"] == "restored from a backup"
+    assert not keys.held_here(ret)
+
+
+def test_schema3_state_and_in_place_reset_upgrade_to_schema4(config, monkeypatch):
+    v3 = keys.new_credential("steve", PW, schema=3)
+    keys.save("steve", v3)
+    orig_fp = keys.key_fingerprint(keys.active(v3))
+    assert credentials.state("steve", config) == "schema3"
+    _typed(monkeypatch, PW, NEW, NEW)
+    credentials.reset("steve", config)
+    assert credentials.state("steve", config) == "schema4"
+    after = keys.load("steve")
+    assert keys.key_fingerprint(keys.active(after)) == orig_fp
 
 
 def test_forgot_recovers_from_an_invalid_keys_file(config, monkeypatch, capsys):
@@ -524,3 +565,32 @@ def test_keys_save_replaces_an_unreadable_file_only_with_its_copy_just_made(tmp_
     copy.write_text("junk")
     keys.save("steve", data, set_aside=copy)
     assert keys.load("steve") is not None
+
+
+def test_vhir_enrol_without_controlling_tty_exits_cleanly_without_traceback(tmp_path):
+    import subprocess
+    import sys
+
+    runner = (
+        "import sys; from pathlib import Path; "
+        "from vhir_cli import approval_auth, keys, ledger; "
+        f"keys.KEYS_DIR = Path({str(tmp_path / 'keys')!r}); "
+        f"ledger.LEDGER_DIR = Path({str(tmp_path / 'ledger')!r}); "
+        f"approval_auth._PASSWORDS_DIR = Path({str(tmp_path / 'passwords')!r}); "
+        "sys.argv = ['vhir', 'enrol', '--name', 'alice']; "
+        "from vhir_cli.main import main; main()"
+    )
+    home = tmp_path / "home"
+    home.mkdir()
+    proc = subprocess.run(
+        [sys.executable, "-c", runner],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        start_new_session=True,
+        env={"HOME": str(home), "PATH": "/usr/bin:/bin"},
+        check=False,
+    )
+    assert proc.returncode == 1
+    assert "Traceback" not in proc.stderr
+    assert "/dev/tty" in proc.stderr

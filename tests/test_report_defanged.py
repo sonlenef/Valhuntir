@@ -68,23 +68,23 @@ def test_a_url_is_written_defanged_before_its_own_host(case_dir, identity):  # n
 
 HOSTILE = [  # the URL, its host, the URL as a report writes it
     ("http://a@b.example@evil.example/x", "evil.example",
-     "hxxp://a@b[.]example@evil[.]example/x"),
+     "hxxp://a[@]b[.]example[@]evil[.]example/x"),
     ("http://user:p.a.ss@evil.example/", "evil.example",
-     "hxxp://user:p[.]a[.]ss@evil[.]example/"),
+     "hxxp://user:p[.]a[.]ss[@]evil[.]example/"),
     ("http://u:p@203.0.113.7:8080/x", "203.0.113.7",
-     "hxxp://u:p@203[.]0[.]113[.]7:8080/x"),
+     "hxxp://u:p[@]203[.]0[.]113[.]7:8080/x"),
     ("http://evil.example/u@x?from=a@b", "evil.example",
      "hxxp://evil[.]example/u@x?from=a@b"),
-    ("HTTPS://u:p@evil.example/", "evil.example", "HXXPS://u:p@evil[.]example/"),
+    ("HTTPS://u:p@evil.example/", "evil.example", "HXXPS://u:p[@]evil[.]example/"),
 ]  # fmt: skip
 HOSTILE_IDS = ["several-ats", "a-password-with-dots", "an-ipv4-host",
                "an-at-only-in-the-path-and-query",
                "upper-case-https-with-userinfo"]  # fmt: skip
 USERINFO = [
     ("http://user:pw@evil.example/x", "evil.example",
-     "hxxp://user:pw@evil[.]example/x"),
+     "hxxp://user:pw[@]evil[.]example/x"),
     ("http://www.good.com:x@evil.example/", "evil.example",
-     "hxxp://www[.]good[.]com:x@evil[.]example/"),
+     "hxxp://www[.]good[.]com:x[@]evil[.]example/"),
     ("http://host.example:8080/p", "host.example", "hxxp://host[.]example:8080/p"),
     *HOSTILE,
 ]  # fmt: skip
@@ -109,7 +109,7 @@ IN_A_URL = [  # the URL, the URL as a report writes it
     ("http://evil.example/r?u=http://bank.example/",
      "hxxp://evil[.]example/r?u=hxxp://bank[.]example/"),
     ("http://evil.example/go/https://u:p.w@bank.example/x",
-     "hxxp://evil[.]example/go/hxxps://u:p[.]w@bank[.]example/x"),
+     "hxxp://evil[.]example/go/hxxps://u:p[.]w[@]bank[.]example/x"),
     ("http://evil.example/r?a=http://one.example/&b=https://two.example/",
      "hxxp://evil[.]example/r?a=hxxp://one[.]example/&b=hxxps://two[.]example/"),
     ("http://evil.example/r?u=http%3A%2F%2Fbank.example%2F",
@@ -117,7 +117,7 @@ IN_A_URL = [  # the URL, the URL as a report writes it
     ("http://evil.example/p#http://bank.example/",
      "hxxp://evil[.]example/p#hxxp://bank[.]example/"),
     ("http://evil.example/r?u=http://:p@bank.example/",
-     "hxxp://evil[.]example/r?u=hxxp://:p@bank[.]example/"),
+     "hxxp://evil[.]example/r?u=hxxp://:p[@]bank[.]example/"),
     ("http://evil.example/r?u=http:///bank.example/",
      "hxxp://evil[.]example/r?u=hxxp:///bank[.]example/"),
     ("http://http://evil.example", "hxxp://hxxp://evil[.]example"),
@@ -147,7 +147,7 @@ def test_a_url_nested_in_a_urls_path_or_query_is_written_defanged(  # noqa: F811
 
 
 UNREAD = [  # a URL IOC whose host can't be read, the IOC as a report writes it
-    ("http://:p@bank.example/", "hxxp://:p@bank[.]example/"),
+    ("http://:p@bank.example/", "hxxp://:p[@]bank[.]example/"),
     ("http:///evil.example/?u=http://bank.example",
      "hxxp:///evil[.]example/?u=hxxp://bank[.]example"),
 ]  # fmt: skip
@@ -176,7 +176,7 @@ def test_a_url_whose_host_cant_be_read_is_defanged_after_one_slash(  # noqa: F81
     text = f"Beacon https://proxy.example/{url} then."
     finding = {**APPROVED, "observation": text, "iocs": [url]}
     saved = _saved(case_dir, identity, [finding], report_findings="F-tester-001")
-    assert "Beacon https://proxy.example/hxxp://:p@bank[.]example/ then." in saved
+    assert "Beacon https://proxy.example/hxxp://:p[@]bank[.]example/ then." in saved
     assert url not in saved
 
 
@@ -204,7 +204,7 @@ def test_a_url_whose_host_cant_be_read_has_its_host_written_defanged(  # noqa: F
     text = f"Beacon {url} then bank.example again."
     finding = {**APPROVED, "observation": text, "iocs": [url]}
     saved = _saved(case_dir, identity, [finding], report_findings="F-tester-001")
-    assert "Beacon hxxp://:p@bank[.]example/ then bank[.]example again." in saved
+    assert "Beacon hxxp://:p[@]bank[.]example/ then bank[.]example again." in saved
     assert "bank.example" not in saved
 
 
@@ -341,7 +341,7 @@ def test_the_ioc_report_writes_an_ioc_given_in_nested_brackets_defanged(  # noqa
 ):  # fmt: skip
     saved = _saved(case_dir, identity, [NESTED], NESTED_STORED, ioc=True)
     assert "evil13[.]example[.]com" in saved
-    assert "hxxp://user@evil14[.]example[.]com/a" in saved
+    assert "hxxp://user[@]evil14[.]example[.]com/a" in saved
     assert "evil13.example.com" not in saved and "evil14.example.com" not in saved
 
 
@@ -353,7 +353,10 @@ def test_the_findings_report_writes_an_ioc_given_in_nested_brackets_defanged(  #
                    report_findings="F-tester-003")  # fmt: skip
     assert "Beacon to evil13[.]example[.]com." in saved
     assert "C2 at evil13[.]example[.]com" in saved
-    assert "evil13[[.]]example.com" in saved and "user[[@]]evil15.example.com" in saved
+    assert (
+        "evil13[[.]]example.com" in saved
+        and "user[[@]]evil15[.]example[.]com" in saved
+    )
     assert "hxxp://user[[@]]evil14[[[.]]]example.com/a" in saved
     assert "evil13.example.com" not in saved and "evil14.example.com" not in saved
 

@@ -1,13 +1,19 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
 name = "vhir-cli"
 version = "0.6.6.3"
 description = "Valhuntir CLI: human-in-the-loop approval, evidence management, forensic command execution"
+readme = "README.md"
 requires-python = ">=3.11"
-license = {text = "MIT"}
+license = "MIT AND Apache-2.0"
+license-files = [
+    "LICENSE",
+    "src/vhir_cli/data/codex/LICENSE",
+    "src/vhir_cli/data/codex/NOTICE",
+]
 authors = [
     {name = "AppliedIncidentResponse.com"},
 ]
@@ -16,19 +22,21 @@ classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
     "Intended Audience :: Information Technology",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Security",
 ]
 dependencies = [
-    "pyyaml>=6.0",
+    "pyyaml>=6.0.3",
     "argcomplete>=3.6.3",
-    "cryptography>=42",
+    "cryptography>=50.0.2",
 ]
 
 [project.scripts]
 vhir = "vhir_cli.main:main"
+valhuntir = "vhir_cli.main:main"
 
 [project.urls]
 Homepage = "https://github.com/AppliedIR/Valhuntir"
@@ -36,16 +44,29 @@ Repository = "https://github.com/AppliedIR/Valhuntir"
 
 [project.optional-dependencies]
 dev = [
+    "hatchling>=1.27",
     "pytest>=9.0.3",
-    "pytest-cov>=4.0",
+    "pytest-cov>=7.0",
+    "pytest-xdist>=3.6",
     "ruff>=0.15.10",
+    "mypy>=2.4",
+    "types-PyYAML>=6.0.12",
 ]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/vhir_cli"]
 
+[tool.hatch.build.targets.sdist]
+only-include = [
+    "src/vhir_cli",
+    "LICENSE",
+    "README.md",
+    "SECURITY.md",
+    "pyproject.toml",
+]
+
 [tool.ruff]
-target-version = "py310"
+target-version = "py311"
 line-length = 88
 
 [tool.ruff.lint]
@@ -71,3 +92,17 @@ testpaths = ["tests"]
 [tool.coverage.run]
 source = ["src/vhir_cli"]
 branch = true
+
+[tool.mypy]
+python_version = "3.11"
+warn_unused_configs = true
+
+[[tool.mypy.overrides]]
+module = [
+    "sift_common",
+    "sift_common.*",
+    "opensearch_mcp",
+    "opensearch_mcp.*",
+]
+ignore_missing_imports = true
+follow_untyped_imports = true

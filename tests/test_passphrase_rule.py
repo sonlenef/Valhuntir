@@ -35,15 +35,41 @@ def test_8_to_14_is_accepted_with_the_recommendation(pw):
 @pytest.mark.parametrize(
     "pw, reason",
     [
+        ("password", "commonly used"),
+        ("password123", "commonly used"),
         ("passwordpassword", "commonly used"),
+        ("correct horse battery staple", "commonly used"),
         ("aaaaaaaaaaaaaaaa", "repeated, or a run"),
+        ("11111111", "repeated, or a run"),
         ("abcdefghijklmnop", "repeated, or a run"),
-        ("steve-sift-vhir-2026", "your name or product words"),
+        ("987654321", "repeated, or a run"),
     ],
 )
-def test_weak_choices_are_accepted_with_a_reason(pw, reason):
+def test_common_and_run_passphrases_are_refused(pw, reason):
     error, warnings = check(pw, "steve")
-    assert error is None and len(warnings) == 1 and reason in warnings[0]
+    assert error is not None and reason in error and warnings == []
+
+
+def test_name_and_product_words_are_accepted_with_a_reason():
+    error, warnings = check("steve-sift-vhir-2026", "steve")
+    assert (
+        error is None
+        and len(warnings) == 1
+        and "your name or product words" in warnings[0]
+    )
+
+
+def test_unicode_nfc_and_nfd_count_identical_code_points():
+    import unicodedata
+
+    nfd_7 = unicodedata.normalize("NFD", "seveén")  # 6 NFC code points, 7 NFD
+    err_7, _ = check(nfd_7, "steve")
+    assert err_7 is not None and "(yours is 6)" in err_7
+
+    nfd_8 = unicodedata.normalize("NFD", "eighét88")  # 8 NFC code points, 9 NFD
+    err_8, warn_8 = check(nfd_8, "steve")
+    assert err_8 is None
+    assert warn_8 == ["Your passphrase is 8 characters; 15 or more is recommended."]
 
 
 def test_anchor_a_long_unrelated_phrase_gets_no_warning():

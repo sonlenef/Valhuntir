@@ -1,16 +1,17 @@
 """The passphrase rule, applied wherever a passphrase is set.
 
-At least 8 code points (as in 0.6) and at most 256, with no composition rules.
-15 or more is recommended and printed at every point that sets one; the
-examiner decides. A passphrase that is a common one, is built mostly from the
-examiner's name or product words, or is one repeated character or a keyboard
-run, is accepted with a warning that names the reason. Code points are
-counted after UTF-8 decoding; nothing is normalised.
+At least 8 code points (after UTF-8 decoding and Unicode NFC normalization) and
+at most 256, with no arbitrary character-class composition rules. 15 or more is
+recommended and printed at every point that sets one. Commonly used passphrases
+and single-character repeats or sequential runs are refused outright; a
+passphrase built mostly from the examiner's name or product words is accepted
+with a warning naming the reason.
 """
 
 from __future__ import annotations
 
 import re
+import unicodedata
 
 MIN_LENGTH = 8
 MAX_LENGTH = 256
@@ -24,27 +25,47 @@ RECOMMENDATION = (
 
 _PRODUCT_WORDS = frozenset({"vhir", "valhuntir", "sift"})
 
-# Common passphrases of 15 or more characters (shorter ones get the length
-# warning). Matched ignoring case. A short list: the warning names the reason,
-# and the examiner decides.
+# Commonly used weak passphrases (8+ characters), matched ignoring case and
+# refused outright.
 _COMMON = frozenset(
     {
-        "passwordpassword",
+        "password",
+        "password1",
+        "password12",
+        "password123",
+        "password1234",
+        "password12345",
+        "password123456",
         "password1234567",
         "password12345678",
         "password123456789",
+        "passwordpassword",
+        "passphrase",
+        "passphrase123",
+        "12345678",
+        "123456789",
+        "1234567890",
         "123456789012345",
         "1234567890123456",
+        "qwertyui",
+        "qwertyuiop",
+        "qwerty123",
         "qwertyuiopasdfgh",
         "qwertyuiopasdfghjkl",
         "1q2w3e4r5t6y7u8i",
         "correcthorsebatterystaple",
         "correct horse battery staple",
-        "iloveyouiloveyou",
+        "letmein1",
         "letmeinletmein1",
+        "welcome1",
         "welcome12345678",
-        "changemechangeme",
+        "admin123",
         "administrator123",
+        "changeme",
+        "changemechangeme",
+        "iloveyou",
+        "iloveyouiloveyou",
+        "trustno1",
     }
 )
 
@@ -58,10 +79,12 @@ def _run(text: str) -> bool:
 
 
 def check(passphrase: str, examiner: str = "") -> tuple[str | None, list[str]]:
-    """`(error, warnings)`: an error when the length is outside 8-256 code
-    points (the passphrase is refused); otherwise the reasons to choose a
-    stronger one, each a sentence (the passphrase is accepted)."""
-    n = len(passphrase)
+    """`(error, warnings)`: an error when the NFC-normalized passphrase length
+    is outside 8-256 code points, or when it is a common weak passphrase or a
+    repeated/sequential character run (the passphrase is refused); otherwise
+    warnings recommending a stronger choice (the passphrase is accepted)."""
+    pw = unicodedata.normalize("NFC", passphrase)
+    n = len(pw)
     if n < MIN_LENGTH:
         return (
             f"Passphrase must be at least {MIN_LENGTH} characters (yours is {n}).",
@@ -69,23 +92,25 @@ def check(passphrase: str, examiner: str = "") -> tuple[str | None, list[str]]:
         )
     if n > MAX_LENGTH:
         return f"Passphrase must be at most {MAX_LENGTH} characters (yours is {n}).", []
-    warnings = []
+    if pw.lower() in _COMMON:
+        return "Passphrase refused: it's a commonly used passphrase.", []
+    if _run(pw):
+        return (
+            "Passphrase refused: it's one character repeated, or a run of characters.",
+            [],
+        )
+    warnings: list[str] = []
     if n < RECOMMENDED:
         warnings.append(
             f"Your passphrase is {n} characters; {RECOMMENDED} or more is recommended."
         )
-    if passphrase.lower() in _COMMON:
-        warnings.append("It's a commonly used passphrase.")
-    elif _run(passphrase):
-        warnings.append("It's one character repeated, or a run of characters.")
-    else:
-        context = set(_PRODUCT_WORDS)
-        if len(examiner) >= 3:
-            context.add(examiner.lower())
-        tokens = [t for t in re.split(r"\W+", passphrase) if t]
-        rest = [t for t in tokens if t.lower() not in context]
-        if len(rest) < len(tokens) and len("".join(rest)) < RECOMMENDED:
-            warnings.append(
-                "Most of it is your name or product words (vhir, valhuntir, sift)."
-            )
+    context = set(_PRODUCT_WORDS)
+    if len(examiner) >= 3:
+        context.add(examiner.lower())
+    tokens = [t for t in re.split(r"\W+", pw) if t]
+    rest = [t for t in tokens if t.lower() not in context]
+    if len(rest) < len(tokens) and len("".join(rest)) < RECOMMENDED:
+        warnings.append(
+            "Most of it is your name or product words (vhir, valhuntir, sift)."
+        )
     return None, warnings

@@ -236,7 +236,7 @@ def test_a_typed_domain_with_its_root_dot_counts_without_it():
 
     assert network_ioc("evil.com.", True) == "evil.com"
     got = defang_iocs("evil.com. and https://evil.com./x", ["evil.com"])
-    assert got == "evil[.]com. and https://evil[.]com./x"
+    assert got == "evil[.]com. and hxxps://evil[.]com./x"
 
 
 # Where a domain IOC names a host, whatever the separators before it (a browser

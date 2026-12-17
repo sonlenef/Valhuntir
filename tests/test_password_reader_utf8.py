@@ -47,8 +47,20 @@ def test_backspace_removes_one_code_point(monkeypatch):
     assert _read(monkeypatch, "café".encode() + b"\x7f" + "é!\r".encode()) == "café!"
 
 
+def test_combining_mark_cluster_backspace(monkeypatch):
+    # NFD 'e' + U+0301 combining acute + Backspace removes both in one step
+    typed = "cafe\u0301".encode() + b"\x7f" + b"!\r"
+    assert _read(monkeypatch, typed) == "caf!"
+
+
+def test_vietnamese_nfd_input_normalizes_to_nfc(monkeypatch):
+    # Vietnamese 2-combining-mark NFD cluster normalizes to NFC
+    vn_nfd = "tie\u0302\u0301ng-viet\r".encode()
+    assert _read(monkeypatch, vn_nfd) == "tiếng-viet"
+
+
 def test_the_0_6_reading_is_reproduced_for_the_upgrade_only():
-    assert approval_auth.legacy_decoded("café") == "caf��"
+    assert approval_auth.legacy_decoded("café") == "caf\ufffd\ufffd"
     assert approval_auth.legacy_decoded("plain") == "plain"
 
 
@@ -142,7 +154,7 @@ def test_a_0_6_non_ascii_password_upgrades_inline_and_signs_with_what_was_typed(
     data = keys.load("steve")
     assert keys.check_password(data, pw)  # the text typed
     assert not keys.check_password(data, approval_auth.legacy_decoded(pw))
-    assert credentials.state("steve", config) == "schema3"
+    assert credentials.state("steve", config) == "schema4"
     result = verify_case(case)
     assert [v.status for v in result.items] == ["APPROVED_UNDER_0_6", "VALID"]
     assert result.exit_code == 0
