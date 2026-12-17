@@ -1,0 +1,887 @@
+"""Generator for the zero-dependency standalone courtroom verifier `vhir-verify.py`
+(`M-MED-50` / `CV-10`, fulfilling `docs/security.md:231`).
+
+The generated single-file Python 3.11+ script runs on any air-gapped opposing-counsel
+or court-master machine with zero third-party packages required:
+- Uses `cryptography` automatically as a fast path when installed.
+- Falls back seamlessly to an embedded pure-Python RFC 8032 §5.1.7 Ed25519
+  elliptic-curve verifier (including Curve25519 low-order torsion $E[8]$,
+  non-canonical $y \\ge p$, negative-zero, and $S \\ge L$ checks) when
+  `cryptography` is absent.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from vhir_cli.atomic_io import atomic_write_text
+
+STANDALONE_VERIFIER_SOURCE = r'''#!/usr/bin/env python3
+"""Valhuntir Standalone Zero-Dependency Courtroom Ledger Verifier (vhir-verify.py).
+
+Independently verifies Ed25519 signatures, SHA-256 hash-chain links, canonical
+JSONL structure, VIEW 0..3 content snapshots (including signed examiner_notes
+under VIEW=3), causal multi-chain vector clocks, cross-chain key retirement,
+and optional full SHA-256 evidence re-hashing on any machine with Python 3.11+
+and zero external pip packages installed.
+
+Exit codes:
+  0  Every APPROVED record and signed ledger chain verified cleanly.
+  2  Cryptographic or structural verification FAILURE (tampering, broken chain,
+     forged/low-order key, retired key reuse, duplicate JSON key, or evidence
+     hash mismatch).
+  3  Anchor mismatch (e.g., extra post-head lines after --expect-head, or
+     unpinned key under --strict-anchors).
+  5  CLI usage error or invalid target path.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import errno
+import hashlib
+import json
+import os
+import re
+import stat
+import sys
+from pathlib import Path
+from typing import Any
+
+try:
+    from cryptography.exceptions import InvalidSignature as _CryptoInvalidSig
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+        Ed25519PublicKey as _CryptoEd25519Pub,
+    )
+
+    _HAS_CRYPTO = True
+except Exception:
+    _HAS_CRYPTO = False
+
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+# Edwards25519 parameters (RFC 8032 §5.1)
+_ED_P = (1 << 255) - 19
+_ED_L = (1 << 252) + 27742317777372353535851937790883648493
+_ED_D = (-121665 * pow(121666, _ED_P - 2, _ED_P)) % _ED_P
+_ED_SQRT_M1 = pow(2, (_ED_P - 1) // 4, _ED_P)
+
+_LOW_ORDER_E8 = frozenset(
+    {
+        bytes.fromhex("0100000000000000000000000000000000000000000000000000000000000000"),
+        bytes.fromhex("ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
+        bytes.fromhex("0000000000000000000000000000000000000000000000000000000000000000"),
+        bytes.fromhex("0000000000000000000000000000000000000000000000000000000000000080"),
+        bytes.fromhex("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a"),
+        bytes.fromhex("26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05"),
+        bytes.fromhex("26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85"),
+        bytes.fromhex("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa"),
+    }
+)
+_NEG_ZERO_X = frozenset(
+    {
+        bytes.fromhex("0100000000000000000000000000000000000000000000000000000000000080"),
+        bytes.fromhex("ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
+    }
+)
+
+_LINE_FORMS: dict[int, tuple[int, ...]] = {3: (0, 1), 4: (2,), 5: (2, 3)}
+_HASH_EXCLUDE_KEYS = frozenset(
+    {
+        "status",
+        "approved_at",
+        "approved_by",
+        "rejected_at",
+        "rejected_by",
+        "rejection_reason",
+        "examiner_notes",
+        "examiner_modifications",
+        "content_hash",
+        "verification",
+        "modified_at",
+        "provenance",
+        "provenance_warnings",
+        "timeline_event_id",
+        "source_evidence",
+    }
+)
+_REATTEST_KEYS = frozenset({"reattested_at", "reattested_by"})
+_IOC_DERIVED_KEYS = frozenset(
+    {"source_findings", "sightings", "confidence", "mitre_techniques"}
+)
+_VIEW_EXCLUDES: dict[int, frozenset[str]] = {
+    0: _HASH_EXCLUDE_KEYS,
+    1: (_HASH_EXCLUDE_KEYS - {"timeline_event_id"}) | _REATTEST_KEYS,
+}
+_VIEW_EXCLUDES[2] = _VIEW_EXCLUDES[1] - {
+    "source_evidence",
+    "provenance",
+    "provenance_warnings",
+    "examiner_modifications",
+}
+_VIEW_EXCLUDES[3] = _VIEW_EXCLUDES[2] - {"examiner_notes"}
+
+_PIN_RE = re.compile(
+    r"^(?P<name>[a-z0-9][a-z0-9-]{0,19})[:=](?P<fp>SHA256:[A-Za-z0-9+/]{43})"
+    r"(?::(?:(?P<chain>[0-9a-f]{16}|[0-9a-f]{32})@)?(?P<first>\d+)-(?P<last>\d*))?$"
+)
+_HEAD_RE = re.compile(
+    r"^(?:(?P<chain>[0-9a-f]{16}|[0-9a-f]{32})[@:])?(?P<seq>\d+):(?P<hash>[0-9a-f]{64})$"
+)
+
+
+def _strict_unb64(text: object, expected_len: int) -> bytes:
+    if not isinstance(text, str):
+        raise ValueError("base64 value must be str")
+    raw = base64.b64decode(text.encode("ascii"), validate=True)
+    if base64.b64encode(raw).decode("ascii") != text or len(raw) != expected_len:
+        raise ValueError("non-canonical base64")
+    return raw
+
+
+def _fingerprint(pub_raw: bytes) -> str:
+    return "SHA256:" + base64.b64encode(hashlib.sha256(pub_raw).digest()).decode(
+        "ascii"
+    ).rstrip("=")
+
+
+# --- Pure-Python RFC 8032 §5.1.7 Ed25519 Fallback ----------------------------
+
+
+def _ed_decompress(raw: bytes) -> tuple[int, int, int, int]:
+    y = int.from_bytes(raw, "little") & ((1 << 255) - 1)
+    x_0 = raw[31] >> 7
+    if y >= _ED_P:
+        raise ValueError("y >= p")
+    y2 = (y * y) % _ED_P
+    u = (y2 - 1) % _ED_P
+    v = (_ED_D * y2 + 1) % _ED_P
+    x2 = (u * pow(v, _ED_P - 2, _ED_P)) % _ED_P
+    x = pow(x2, (_ED_P + 3) // 8, _ED_P)
+    if (x * x - x2) % _ED_P != 0:
+        x = (x * _ED_SQRT_M1) % _ED_P
+    if (x * x - x2) % _ED_P != 0:
+        raise ValueError("point not on Edwards25519")
+    if x == 0 and x_0 == 1:
+        raise ValueError("negative zero x")
+    if (x & 1) != x_0:
+        x = _ED_P - x
+    return (x, y, 1, (x * y) % _ED_P)
+
+
+def _ed_add(
+    p1: tuple[int, int, int, int], p2: tuple[int, int, int, int]
+) -> tuple[int, int, int, int]:
+    x1, y1, z1, t1 = p1
+    x2, y2, z2, t2 = p2
+    a = ((y1 - x1) * (y2 - x2)) % _ED_P
+    b = ((y1 + x1) * (y2 + x2)) % _ED_P
+    c = (t1 * 2 * _ED_D * t2) % _ED_P
+    d = (z1 * 2 * z2) % _ED_P
+    e = (b - a) % _ED_P
+    f = (d - c) % _ED_P
+    g = (d + c) % _ED_P
+    h = (b + a) % _ED_P
+    return ((e * f) % _ED_P, (g * h) % _ED_P, (f * g) % _ED_P, (e * h) % _ED_P)
+
+
+def _ed_mul(pt: tuple[int, int, int, int], scalar: int) -> tuple[int, int, int, int]:
+    acc = (0, 1, 1, 0)
+    cur = pt
+    k = scalar
+    while k > 0:
+        if k & 1:
+            acc = _ed_add(acc, cur)
+        cur = _ed_add(cur, cur)
+        k >>= 1
+    return acc
+
+
+_ED_BASE = _ed_decompress(((4 * pow(5, _ED_P - 2, _ED_P)) % _ED_P).to_bytes(32, "little"))
+
+
+def _verify_ed25519(pub_b64: object, sig_b64: object, message: bytes) -> bool:
+    try:
+        pub_raw = _strict_unb64(pub_b64, 32)
+        sig_raw = _strict_unb64(sig_b64, 64)
+    except ValueError:
+        return False
+    y_pub = int.from_bytes(pub_raw, "little") & ((1 << 255) - 1)
+    if y_pub >= _ED_P or pub_raw in _NEG_ZERO_X or pub_raw in _LOW_ORDER_E8:
+        return False
+    r_bytes, s_bytes = sig_raw[:32], sig_raw[32:]
+    y_r = int.from_bytes(r_bytes, "little") & ((1 << 255) - 1)
+    s_int = int.from_bytes(s_bytes, "little")
+    if y_r >= _ED_P or r_bytes in _NEG_ZERO_X or s_int >= _ED_L:
+        return False
+    if _HAS_CRYPTO:
+        try:
+            _CryptoEd25519Pub.from_public_bytes(pub_raw).verify(sig_raw, message)
+            return True
+        except (_CryptoInvalidSig, ValueError):
+            return False
+    try:
+        a_pt = _ed_decompress(pub_raw)
+        r_pt = _ed_decompress(r_bytes)
+    except ValueError:
+        return False
+    k_int = (
+        int.from_bytes(hashlib.sha512(r_bytes + pub_raw + message).digest(), "little")
+        % _ED_L
+    )
+    lhs = _ed_mul(_ED_BASE, 8 * s_int)
+    rhs = _ed_add(_ed_mul(r_pt, 8), _ed_mul(a_pt, 8 * k_int))
+    return (
+        (lhs[0] * rhs[2] - rhs[0] * lhs[2]) % _ED_P == 0
+        and (lhs[1] * rhs[2] - rhs[1] * lhs[2]) % _ED_P == 0
+    )
+
+
+# --- Safe Regular-File & Duplicate-Key JSON Reader ---------------------------
+
+
+def _read_regular_bytes(path: Path) -> bytes:
+    if os.path.islink(path):
+        raise ValueError(f"{path} is a symbolic link")
+    flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
+    try:
+        fd = os.open(path, flags)
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            raise ValueError(f"{path} is a symbolic link") from e
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{path} is not a regular file")
+        chunks: list[bytes] = []
+        while True:
+            buf = os.read(fd, 1 << 20)
+            if not buf:
+                break
+            chunks.append(buf)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _no_dup_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON object key: {k!r}")
+        out[k] = v
+    return out
+
+
+def _reject_nan(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant forbidden: {token!r}")
+
+
+def _strict_json_loads(raw: str) -> Any:
+    return json.loads(
+        raw, object_pairs_hook=_no_dup_pairs, parse_constant=_reject_nan
+    )
+
+
+def _canonical(body: dict[str, Any]) -> bytes:
+    return json.dumps(
+        body,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    ).encode("ascii")
+
+
+def _body_of(line: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in line.items() if k != "sig"}
+
+
+def _body_hash(body: dict[str, Any]) -> str:
+    return hashlib.sha256(_canonical(body)).hexdigest()
+
+
+def _chain_id(first_body: dict[str, Any]) -> str:
+    v = first_body.get("v")
+    width = 32 if isinstance(v, int) and not isinstance(v, bool) and v >= 5 else 16
+    return _body_hash(first_body)[:width]
+
+
+def _genesis_prev(case_id: str) -> str:
+    return hashlib.sha256(f"vhir-ledger-genesis|{case_id}".encode("utf-8")).hexdigest()
+
+
+def _signed_text(item: dict[str, Any], item_type: str, view: int) -> str:
+    excluded = _VIEW_EXCLUDES[view] | (
+        _IOC_DERIVED_KEYS if item_type == "ioc" else frozenset()
+    )
+    return json.dumps(
+        {k: v for k, v in item.items() if k not in excluded},
+        sort_keys=True,
+        default=str,
+    )
+
+
+def _read_case_id_from_yaml(case_dir: Path) -> str:
+    meta_path = case_dir / "CASE.yaml"
+    if not meta_path.exists():
+        return case_dir.name
+    try:
+        text = _read_regular_bytes(meta_path).decode("utf-8")
+    except (OSError, ValueError):
+        return case_dir.name
+    for line in text.splitlines():
+        m = re.match(r"^\s*case_id\s*:\s*(.+?)\s*$", line)
+        if m:
+            val = m.group(1).strip()
+            if (val.startswith('"') and val.endswith('"')) or (
+                val.startswith("'") and val.endswith("'")
+            ):
+                val = val[1:-1]
+            if val:
+                return val
+    return case_dir.name
+
+
+def verify_target(
+    target: Path,
+    *,
+    expect_keys: list[str] | None = None,
+    expect_heads: list[str] | None = None,
+    full_hash: bool = False,
+    strict_anchors: bool = False,
+) -> tuple[int, dict[str, Any]]:
+    failures: list[dict[str, str]] = []
+    after_head: list[str] = []
+    unanchored: list[str] = []
+
+    pins: list[dict[str, Any]] = []
+    for raw_pin in expect_keys or []:
+        mp = _PIN_RE.match(raw_pin)
+        if not mp:
+            return 5, {"error": f"Invalid --expect-key: {raw_pin!r}"}
+        first_s = int(mp["first"]) if mp["first"] else 1
+        last_s = int(mp["last"]) if mp["last"] else None
+        if first_s < 1 or (last_s is not None and last_s < first_s):
+            return 5, {"error": f"Invalid --expect-key range: {raw_pin!r}"}
+        pins.append(
+            {
+                "examiner": mp["name"],
+                "fp": mp["fp"],
+                "chain": mp["chain"],
+                "first": first_s,
+                "last": last_s,
+            }
+        )
+
+    heads: list[dict[str, Any]] = []
+    for raw_head in expect_heads or []:
+        mh = _HEAD_RE.match(raw_head)
+        if not mh or int(mh["seq"]) < 1:
+            return 5, {"error": f"Invalid --expect-head: {raw_head!r}"}
+        heads.append(
+            {"chain": mh["chain"], "seq": int(mh["seq"]), "hash": mh["hash"]}
+        )
+
+    if not target.exists():
+        return 5, {"error": f"Target not found: {target}"}
+
+    chains_raw: dict[str, list[str]] = {}
+    items_by_id: dict[str, tuple[str, dict[str, Any]]] = {}
+
+    if target.is_file():
+        try:
+            bundle = _strict_json_loads(_read_regular_bytes(target).decode("utf-8"))
+        except Exception as e:
+            return 2, {"failures": [{"code": "BUNDLE_UNREADABLE", "message": str(e)}]}
+        if not isinstance(bundle, dict):
+            return 2, {"failures": [{"code": "BUNDLE_UNREADABLE", "message": "not a JSON object"}]}
+        case_id = str(bundle.get("case_id") or "")
+        for key, kind in (("findings", "finding"), ("timeline", "timeline"), ("iocs", "ioc")):
+            arr = bundle.get(key) or []
+            if not isinstance(arr, list):
+                failures.append({"code": "MALFORMED_RECORD", "message": f"{key} is not a list"})
+                continue
+            for obj in arr:
+                if isinstance(obj, dict) and obj.get("id"):
+                    iid = str(obj["id"])
+                    if iid in items_by_id:
+                        failures.append({"code": "DUPLICATE_ID", "message": iid})
+                    else:
+                        items_by_id[iid] = (kind, obj)
+        lblock = bundle.get("ledger")
+        if isinstance(lblock, dict) and isinstance(lblock.get("chains"), dict):
+            for cid, text in lblock["chains"].items():
+                if isinstance(text, str):
+                    chains_raw[str(cid)] = [ln for ln in text.splitlines() if ln.strip()]
+    elif target.is_dir():
+        case_id = _read_case_id_from_yaml(target)
+        for fname, kind in (
+            ("findings.json", "finding"),
+            ("timeline.json", "timeline"),
+            ("iocs.json", "ioc"),
+        ):
+            fpath = target / fname
+            if not fpath.exists():
+                continue
+            try:
+                raw_text = _read_regular_bytes(fpath).decode("utf-8")
+                arr = _strict_json_loads(raw_text) if raw_text.strip() else []
+                if not isinstance(arr, list):
+                    raise ValueError("not a list")
+            except Exception as e:
+                failures.append({"code": "CASE_FILE_UNREADABLE", "message": f"{fname}: {e}"})
+                continue
+            for obj in arr:
+                if not isinstance(obj, dict):
+                    failures.append({"code": "MALFORMED_RECORD", "message": f"{fname}: non-object"})
+                    continue
+                if obj.get("id"):
+                    iid = str(obj["id"])
+                    if iid in items_by_id:
+                        failures.append({"code": "DUPLICATE_ID", "message": iid})
+                    else:
+                        items_by_id[iid] = (kind, obj)
+        chains_dir = target / "ledger" / "chains"
+        chain_files = sorted(chains_dir.glob("*.jsonl")) if chains_dir.is_dir() else []
+        for cfile in chain_files:
+            try:
+                raw_lines = [
+                    ln
+                    for ln in _read_regular_bytes(cfile).decode("utf-8").splitlines()
+                    if ln.strip()
+                ]
+            except Exception as e:
+                failures.append({"code": "CHAIN_UNREADABLE", "message": f"{cfile.name}: {e}"})
+                continue
+            if not raw_lines:
+                continue
+            try:
+                first_obj = _strict_json_loads(raw_lines[0])
+                if not isinstance(first_obj, dict) or first_obj.get("seq") != 1:
+                    raise ValueError("first line is not seq 1")
+                cid = _chain_id(_body_of(first_obj))
+            except Exception as e:
+                failures.append({"code": "CHAIN_BROKEN", "message": f"{cfile.name}: {e}"})
+                continue
+            if cid in chains_raw:
+                prev_lines = chains_raw[cid]
+                longer, shorter = (
+                    (raw_lines, prev_lines)
+                    if len(raw_lines) >= len(prev_lines)
+                    else (prev_lines, raw_lines)
+                )
+                if longer[: len(shorter)] != shorter:
+                    failures.append({"code": "CHAIN_COPY_DIVERGED", "message": f"chain {cid} copies diverge"})
+                chains_raw[cid] = longer
+            else:
+                chains_raw[cid] = raw_lines
+    else:
+        return 5, {"error": f"Unsupported target: {target}"}
+
+    # Parse & verify every chain line
+    parsed_chains: dict[str, list[dict[str, Any]]] = {}
+    broken_at: dict[str, int | None] = {}
+
+    for cid, raw_lines in chains_raw.items():
+        expected_seq = 1
+        expected_prev = _genesis_prev(case_id)
+        broken: int | None = None
+        clines: list[dict[str, Any]] = []
+        for idx, raw in enumerate(raw_lines, 1):
+            try:
+                obj = _strict_json_loads(raw)
+            except Exception as e:
+                failures.append({"code": "UNPARSEABLE_LINE", "message": f"chain {cid} line {idx}: {e}"})
+                broken = broken or expected_seq
+                expected_seq += 1
+                continue
+            if not isinstance(obj, dict):
+                failures.append({"code": "UNPARSEABLE_LINE", "message": f"chain {cid} line {idx}: not object"})
+                broken = broken or expected_seq
+                expected_seq += 1
+                continue
+            try:
+                canon_str = _canonical(obj).decode("ascii")
+            except Exception:
+                canon_str = ""
+            if raw != canon_str:
+                failures.append({"code": "TAMPERED_LINE", "message": f"chain {cid} line {idx}: non-canonical JSONL"})
+                broken = broken or expected_seq
+            v = obj.get("v")
+            vw = obj.get("view")
+            if (
+                not (isinstance(v, int) and not isinstance(v, bool) and v in _LINE_FORMS)
+                or not (isinstance(vw, int) and not isinstance(vw, bool) and vw in _LINE_FORMS[v])
+            ):
+                failures.append({"code": "MALFORMED_LINE", "message": f"chain {cid} line {idx}: invalid v/view"})
+                broken = broken or expected_seq
+            if obj.get("case_id") != case_id:
+                failures.append({"code": "WRONG_CASE", "message": f"chain {cid} line {idx}: wrong case_id"})
+            seq = obj.get("seq")
+            if not (isinstance(seq, int) and not isinstance(seq, bool)) or seq != expected_seq or obj.get("prev") != expected_prev:
+                failures.append({"code": "CHAIN_BROKEN", "message": f"chain {cid} seq {expected_seq}: broken link"})
+                broken = broken or expected_seq
+            body = _body_of(obj)
+            sig_ok = _verify_ed25519(obj.get("public_key"), obj.get("sig"), _canonical(body))
+            if not sig_ok:
+                failures.append({"code": "TAMPERED", "message": f"chain {cid} seq {seq}: invalid signature or key"})
+            try:
+                fp = _fingerprint(_strict_unb64(obj.get("public_key"), 32))
+            except ValueError:
+                fp = "?"
+            clines.append(
+                {
+                    "chain": cid,
+                    "seq": seq if isinstance(seq, int) else expected_seq,
+                    "obj": obj,
+                    "sig_ok": sig_ok,
+                    "fp": fp,
+                    "body_hash": _body_hash(body),
+                }
+            )
+            expected_prev = _body_hash(body)
+            expected_seq = (seq if isinstance(seq, int) else expected_seq) + 1
+        parsed_chains[cid] = clines
+        broken_at[cid] = broken
+
+    # Hash-verified causal vector clocks across chains
+    seq_idx = {
+        cid: {ln["seq"]: i for i, ln in enumerate(clines)}
+        for cid, clines in parsed_chains.items()
+    }
+    clocks: dict[str, list[dict[str, int]]] = {
+        cid: [{} for _ in clines] for cid, clines in parsed_chains.items()
+    }
+    for _ in range(len(parsed_chains) + 1):
+        changed = False
+        for cid, clines in parsed_chains.items():
+            known: dict[str, int] = {}
+            for i, ln in enumerate(clines):
+                known = dict(known)
+                known[cid] = max(known.get(cid, 0), ln["seq"])
+                for ref in ln["obj"].get("prior_chains") or []:
+                    if not isinstance(ref, dict):
+                        continue
+                    rc = str(ref.get("chain_id") or "")
+                    rs = ref.get("head_seq")
+                    rh = ref.get("head_hash")
+                    j = seq_idx.get(rc, {}).get(rs) if isinstance(rs, int) else None
+                    if j is None:
+                        continue
+                    target_ln = parsed_chains[rc][j]
+                    b_at = broken_at.get(rc)
+                    if (
+                        target_ln["sig_ok"]
+                        and (b_at is None or target_ln["seq"] < b_at)
+                        and target_ln["body_hash"] == rh
+                    ):
+                        for other_c, other_s in clocks[rc][j].items():
+                            known[other_c] = max(known.get(other_c, 0), other_s)
+                if clocks[cid][i] != known:
+                    clocks[cid][i] = known
+                    changed = True
+        if not changed:
+            break
+
+    def precedes(a: dict[str, Any], b: dict[str, Any]) -> bool:
+        if a["chain"] == b["chain"]:
+            return bool(a["seq"] < b["seq"])
+        bi = seq_idx[b["chain"]].get(b["seq"])
+        return bi is not None and clocks[b["chain"]][bi].get(a["chain"], 0) >= a["seq"]
+
+    all_lines = [ln for clines in parsed_chains.values() for ln in clines]
+
+    # Check prior_chains reference validity
+    for ln in all_lines:
+        for ref in ln["obj"].get("prior_chains") or []:
+            if not isinstance(ref, dict):
+                continue
+            rc, rs, rh = ref.get("chain_id"), ref.get("head_seq"), ref.get("head_hash")
+            if rc not in parsed_chains:
+                failures.append({"code": "CHAIN_MISSING", "message": f"missing referenced chain {rc}"})
+            else:
+                j = seq_idx[rc].get(rs) if isinstance(rs, int) else None
+                if j is None or parsed_chains[rc][j]["body_hash"] != rh:
+                    failures.append({"code": "HEAD_MISMATCH", "message": f"head mismatch on chain {rc} seq {rs}"})
+
+    # Pin checks & cross-chain retired key checks
+    pinned_names = {p["examiner"] for p in pins}
+
+    def is_pinned(ln: dict[str, Any]) -> bool:
+        ex = ln["obj"].get("examiner")
+        return any(
+            p["examiner"] == ex
+            and p["fp"] == ln["fp"]
+            and (p["chain"] is None or p["chain"] == ln["chain"])
+            and p["first"] <= ln["seq"]
+            and (p["last"] is None or ln["seq"] <= p["last"])
+            for p in pins
+        )
+
+    for ln in all_lines:
+        ex = ln["obj"].get("examiner")
+        if ex in pinned_names and not is_pinned(ln):
+            failures.append({"code": "KEY_NOT_PINNED", "message": f"{ex} {ln['fp']} not pinned at seq {ln['seq']}"})
+        elif strict_anchors and not is_pinned(ln):
+            unanchored.append(f"{ex} {ln['fp']}")
+        for m in all_lines:
+            if m is ln or m["obj"].get("examiner") != ex or not m["sig_ok"]:
+                continue
+            if ln["fp"] in (m["obj"].get("supersedes") or []) and precedes(m, ln):
+                failures.append({"code": "RETIRED_KEY_USE", "message": f"retired key {ln['fp']} used at chain {ln['chain']} seq {ln['seq']}"})
+
+    # Group lines by item_id
+    by_item: dict[str, list[dict[str, Any]]] = {}
+    for ln in all_lines:
+        iid = str(ln["obj"].get("item_id") or "")
+        by_item.setdefault(iid, []).append(ln)
+        if iid not in items_by_id:
+            failures.append({"code": "ITEM_MISSING", "message": f"{iid} missing from case files"})
+
+    # Verify items against latest causal line(s)
+    item_verdicts: list[dict[str, Any]] = []
+    for iid, (kind, item) in sorted(items_by_id.items()):
+        status = str(item.get("status") or "DRAFT")
+        mine = by_item.get(iid, [])
+        if mine:
+            # Exclude peer co-sign lines (`decision == "attest"`) when picking primary state line,
+            # while still verifying every `"attest"` line's content_sha256 & signature!
+            state_lines = [m for m in mine if m["obj"].get("decision") != "attest"] or mine
+            last_per_chain: dict[str, dict[str, Any]] = {}
+            for m in state_lines:
+                if m["chain"] not in last_per_chain or m["seq"] > last_per_chain[m["chain"]]["seq"]:
+                    last_per_chain[m["chain"]] = m
+            cands = list(last_per_chain.values())
+            top = [c for c in cands if not any(o is not c and precedes(c, o) for o in cands)]
+            if len(top) > 1 and any(
+                (t["obj"].get("status_after"), t["obj"].get("content_sha256"))
+                != (top[0]["obj"].get("status_after"), top[0]["obj"].get("content_sha256"))
+                for t in top
+            ):
+                failures.append({"code": "CHAIN_FORK", "message": f"{iid} forked across chains"})
+                item_verdicts.append({"id": iid, "status": "CHAIN_FORK"})
+                continue
+            # Match stamp when identical concurrent branches exist
+            chosen = top[0]
+            if len(top) > 1 and status == "APPROVED":
+                for cand in top:
+                    if (cand["obj"].get("examiner"), cand["obj"].get("at")) == (
+                        item.get("approved_by"),
+                        item.get("approved_at"),
+                    ):
+                        chosen = cand
+                        break
+            o = chosen["obj"]
+            if o.get("type") != kind:
+                failures.append({"code": "WRONG_CASE", "message": f"{iid} type mismatch"})
+                item_verdicts.append({"id": iid, "status": "WRONG_CASE"})
+                continue
+            if status != o.get("status_after"):
+                failures.append({"code": "UNSIGNED_STATUS", "message": f"{iid} status {status} != {o.get('status_after')}"})
+                item_verdicts.append({"id": iid, "status": "UNSIGNED_STATUS"})
+                continue
+            vw = int(o.get("view", 1))
+            cur_sha = hashlib.sha256(_signed_text(item, kind, vw).encode("utf-8")).hexdigest()
+            if cur_sha != o.get("content_sha256"):
+                code = "ALTERED_AFTER_APPROVAL" if status == "APPROVED" else "UNSIGNED_STATUS"
+                failures.append({"code": code, "message": f"{iid} content altered since signing"})
+                item_verdicts.append({"id": iid, "status": code})
+                continue
+            if status == "APPROVED":
+                if o.get("decision") == "reattest":
+                    if (item.get("reattested_by"), item.get("reattested_at")) != (
+                        o.get("examiner"),
+                        o.get("at"),
+                    ):
+                        failures.append({"code": "ALTERED_AFTER_APPROVAL", "message": f"{iid} reattest stamp altered"})
+                        item_verdicts.append({"id": iid, "status": "ALTERED_AFTER_APPROVAL"})
+                        continue
+                elif (item.get("approved_by"), item.get("approved_at")) != (
+                    o.get("examiner"),
+                    o.get("at"),
+                ):
+                    failures.append({"code": "ALTERED_AFTER_APPROVAL", "message": f"{iid} approval stamp altered"})
+                    item_verdicts.append({"id": iid, "status": "ALTERED_AFTER_APPROVAL"})
+                    continue
+            # Also verify any peer co-signatures on `iid` match current content snapshot
+            for att_ln in [m for m in mine if m["obj"].get("decision") == "attest"]:
+                att_vw = int(att_ln["obj"].get("view", 3))
+                att_sha = hashlib.sha256(_signed_text(item, kind, att_vw).encode("utf-8")).hexdigest()
+                if status == "APPROVED" and att_sha != att_ln["obj"].get("content_sha256"):
+                    failures.append({"code": "ALTERED_AFTER_APPROVAL", "message": f"{iid} altered after peer co-signature"})
+            item_verdicts.append({"id": iid, "status": "VALID", "examiner": o.get("examiner"), "fingerprint": chosen["fp"]})
+        elif status == "APPROVED":
+            failures.append({"code": "APPROVED_NO_LINE", "message": f"{iid} is APPROVED with no signed ledger line"})
+            item_verdicts.append({"id": iid, "status": "APPROVED_NO_LINE"})
+
+    if any(it[1].get("status") == "APPROVED" for it in items_by_id.values()) and not parsed_chains:
+        failures.append({"code": "LEDGER_MISSING", "message": "APPROVED items present with no signed ledger chains"})
+
+    # Head expectations
+    for h in heads:
+        target_cids = [h["chain"]] if h["chain"] else list(parsed_chains)
+        if h["chain"] and h["chain"] not in parsed_chains:
+            failures.append({"code": "CHAIN_MISSING", "message": f"expected chain {h['chain']} missing"})
+            continue
+        matched_cid: str | None = None
+        for cid in target_cids:
+            for ln in parsed_chains.get(cid, []):
+                if ln["seq"] == h["seq"] and ln["body_hash"] == h["hash"]:
+                    matched_cid = cid
+                    break
+            if matched_cid:
+                break
+        if matched_cid is None:
+            failures.append({"code": "HEAD_MISMATCH", "message": f"expected head seq {h['seq']}:{h['hash']} not found"})
+        else:
+            tip_seq = parsed_chains[matched_cid][-1]["seq"]
+            if h["seq"] < tip_seq:
+                after_head.append(f"chain {matched_cid} has {tip_seq - h['seq']} post-head line(s)")
+
+    # Optional --full-hash evidence verification
+    if full_hash and target.is_dir():
+        ev_file = target / "evidence.json"
+        if ev_file.exists():
+            try:
+                ev_doc = _strict_json_loads(_read_regular_bytes(ev_file).decode("utf-8"))
+                ev_entries = ev_doc.get("files", []) if isinstance(ev_doc, dict) else []
+            except Exception as e:
+                failures.append({"code": "EVIDENCE_UNREADABLE", "message": str(e)})
+                ev_entries = []
+            for ev in ev_entries:
+                if not isinstance(ev, dict) or ev.get("kind") == "folder":
+                    continue
+                expected_sha = str(ev.get("sha256") or "")
+                raw_p = str(ev.get("path") or "")
+                if not expected_sha or not raw_p:
+                    continue
+                cand = Path(raw_p)
+                if not cand.exists() and not cand.is_absolute():
+                    cand = target / raw_p
+                if not cand.exists():
+                    rel_cand = target / "evidence" / Path(raw_p).name
+                    if rel_cand.exists():
+                        cand = rel_cand
+                try:
+                    actual_sha = hashlib.sha256(_read_regular_bytes(cand)).hexdigest()
+                    if actual_sha != expected_sha:
+                        failures.append(
+                            {
+                                "code": "EVIDENCE_HASH_MISMATCH",
+                                "message": f"{cand}: expected {expected_sha}, got {actual_sha}",
+                            }
+                        )
+                except Exception as e:
+                    failures.append({"code": "EVIDENCE_HASH_MISMATCH", "message": f"{raw_p}: {e}"})
+
+    exit_code = 2 if failures else (3 if (after_head or unanchored) else 0)
+    summary = {
+        "case_id": case_id,
+        "exit_code": exit_code,
+        "chains": {
+            cid: {
+                "lines": len(clines),
+                "head_seq": clines[-1]["seq"] if clines else 0,
+                "head_hash": clines[-1]["body_hash"] if clines else "",
+            }
+            for cid, clines in parsed_chains.items()
+        },
+        "items": item_verdicts,
+        "failures": failures,
+        "after_head": after_head,
+    }
+    return exit_code, summary
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="vhir-verify.py",
+        description="Standalone zero-dependency Valhuntir signed ledger verifier.",
+    )
+    parser.add_argument("target", help="Path to case directory or exported bundle JSON")
+    parser.add_argument(
+        "--expect-key",
+        action="append",
+        default=[],
+        metavar="EXAMINER=SHA256:FP",
+        help="Pin expected Ed25519 key fingerprint for an examiner (repeatable)",
+    )
+    parser.add_argument(
+        "--expect-head",
+        action="append",
+        default=[],
+        metavar="[CHAIN@]SEQ:SHA256",
+        help="Pin expected ledger chain head (repeatable)",
+    )
+    parser.add_argument(
+        "--full-hash",
+        action="store_true",
+        help="Re-hash all registered evidence files end-to-end (SHA-256)",
+    )
+    parser.add_argument(
+        "--strict-anchors",
+        action="store_true",
+        help="Exit 3 when signatures verify but no --expect-key pins were supplied",
+    )
+    parser.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Emit machine-readable JSON verification report",
+    )
+    args = parser.parse_args(argv)
+    code, summary = verify_target(
+        Path(args.target),
+        expect_keys=args.expect_key,
+        expect_heads=args.expect_head,
+        full_hash=args.full_hash,
+        strict_anchors=args.strict_anchors,
+    )
+    if args.as_json:
+        print(json.dumps(summary, indent=2, sort_keys=True))
+    else:
+        if "error" in summary:
+            print(f"vhir-verify.py: error: {summary['error']}", file=sys.stderr)
+            return code
+        print(f"Case {summary['case_id']}: exit {code}")
+        for cid, cinfo in summary["chains"].items():
+            print(
+                f"  Chain {cid}: {cinfo['lines']} line(s), head seq {cinfo['head_seq']} sha256:{cinfo['head_hash']}"
+            )
+        for iv in summary["items"]:
+            who = f" ({iv['examiner']} {iv['fingerprint']})" if iv.get("examiner") else ""
+            print(f"  Item {iv['id']}: {iv['status']}{who}")
+        for f in summary["failures"]:
+            print(f"  FAILURE {f['code']}: {f['message']}", file=sys.stderr)
+        for ah in summary["after_head"]:
+            print(f"  UNANCHORED HEAD: {ah}", file=sys.stderr)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+'''
+
+
+def generate_standalone_verifier() -> str:
+    """Return the complete source code of the zero-dependency `vhir-verify.py` verifier."""
+    return STANDALONE_VERIFIER_SOURCE
+
+
+def write_standalone_verifier(dest_path: Path | str, *, mode: int = 0o444) -> Path:
+    """Atomically write the self-contained zero-dependency `vhir-verify.py` script."""
+    target = Path(dest_path)
+    atomic_write_text(target, STANDALONE_VERIFIER_SOURCE, mode=mode)
+    return target
+
+
+__all__ = [
+    "STANDALONE_VERIFIER_SOURCE",
+    "generate_standalone_verifier",
+    "write_standalone_verifier",
+]

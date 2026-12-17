@@ -23,13 +23,14 @@ import copy
 import json
 import os
 import sys
-import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from vhir_cli import approval_auth, case_io, credentials, keys, ledger
+from vhir_cli.atomic_io import atomic_write_text
 from vhir_cli.case_io import (
     case_id_of,
     compute_content_hash,
@@ -49,20 +50,42 @@ from vhir_cli.display import one_line
 # "iocs" is excluded: IOCs are structured {value, type} and are read-only in
 # the portal (no IOC editor), so a modifications.iocs entry is dropped here
 # (and noted as not applied) rather than overwriting the structured list.
-DELTA_EDITABLE_FIELDS = frozenset(
+FINDING_DELTA_FIELDS = frozenset(
     {
-        "title", "observation", "interpretation", "confidence", "confidence_justification",
-        "mitre_ids", "context", "alternatives", "timestamp", "description", "source",
+        "title",
+        "observation",
+        "interpretation",
+        "confidence",
+        "confidence_justification",
+        "mitre_ids",
+        "context",
+        "type",
+        "alternatives",
         "tags",
     }
-)  # fmt: skip
+)
+TIMELINE_DELTA_FIELDS = frozenset({"timestamp", "description", "source", "tags"})
+IOC_DELTA_FIELDS = frozenset({"tags", "description"})
+DELTA_EDITABLE_FIELDS = FINDING_DELTA_FIELDS | TIMELINE_DELTA_FIELDS | IOC_DELTA_FIELDS
+
+
+def delta_editable_for(kind: str) -> frozenset[str]:
+    """Return the strict per-item-type allowlist of `pending-reviews.json`
+    `modifications` keys (`M-HIGH-08` / `LEDG-03`)."""
+    if kind == "finding":
+        return FINDING_DELTA_FIELDS
+    if kind == "timeline":
+        return TIMELINE_DELTA_FIELDS
+    if kind == "ioc":
+        return IOC_DELTA_FIELDS
+    return frozenset()
 
 
 @dataclass
 class Decision:
     item: dict  # as it will be signed (edits applied)
     type: str  # finding, timeline or ioc
-    decision: str  # approve, reject, edit or reattest
+    decision: str  # approve, reject, edit, reattest or attest
     status_after: str
     loaded: dict = field(default_factory=dict)  # as loaded and displayed
     coupled_from: str | None = None
@@ -75,6 +98,7 @@ class Decision:
     # failed, the reason the examiner typed: both are signed
     checks: dict | None = None
     approval_override_reason: str | None = None
+    full_hash: bool = False
 
     @property
     def id(self) -> str:
@@ -82,13 +106,11 @@ class Decision:
 
 
 class Held(tuple):
-    """An item linked to a finding decided here that isn't signed with it: a
-    timeline event made from a finding edited since, or an IOC the rule
-    (`IOC_RULE`) leaves DRAFT or can't move with a finding decided here. For an IOC,
-    `citing` is each citing finding's id and status after this commit,
-    `status` its status now and `target` the rule's; all empty for an event.
-    It unpacks as `(id, finding id)`, as the held pairs did before IOCs were
-    held."""
+    """An item linked to a finding decided here that isn't signed with it."""
+
+    citing: tuple[Any, ...]
+    status: str
+    target: str
 
     def __new__(cls, item_id: str, coupled_from: str, citing=(), status="", target=""):
         self = super().__new__(cls, (item_id, coupled_from))
@@ -122,21 +144,16 @@ def cascades(
 def split_cascades(
     direct: list[Decision], findings, timeline, iocs, skipped=()
 ) -> tuple[list[Decision], list[Held]]:
-    """The cascades of `direct`, and the linked items held back from them:
-    each timeline event linked to a finding edited here or in an earlier
-    review, then each IOC the rule leaves DRAFT or can't sign a move for.
-
-    An event was made from its finding's text, so it would be signed with the
-    text the edit replaced. It needs its own decision, and stays as it is until
-    the examiner decides it. So does such an IOC."""
+    """The cascades of `direct`, and the linked items held back from them."""
     edited = {d.id: d.item for d in direct}
-    findings = [edited.get(f.get("id"), f) for f in findings if isinstance(f, dict)]
+    findings = [
+        edited.get(str(f.get("id") or ""), f) for f in findings if isinstance(f, dict)
+    ]
     decided = {
         d.id: d.status_after
         for d in direct
         if d.type == "finding" and d.decision in ("approve", "reject", "edit")
     }
-    # Only an applied edit changes the finding; a dropped one (iocs) doesn't.
     changed = {
         d.id
         for d in direct
@@ -154,7 +171,7 @@ def split_cascades(
                      c["status_after"], loaded=copy.deepcopy(c["item"]), coupled_from=c["coupled_from"])
         )  # fmt: skip
     for u in undecided_iocs(decided, findings, iocs, exclude):
-        held.append(Held(u["item"].get("id"), u["coupled_from"], tuple(u["citing"]),
+        held.append(Held(str(u["item"].get("id") or ""), u["coupled_from"], tuple(u["citing"]),
                          u["status"], u["target"]))  # fmt: skip
     return planned, held
 
@@ -199,7 +216,7 @@ def confirm_plan(
     planned: list[Decision],
     display: Callable[[dict], None],
     lead: str = "",
-    held: list[Held] = (),
+    held: Sequence[Held] = (),
 ) -> None:
     """Print every cascaded item, after the direct ones, then the linked
     items held back, `lead` and the ids to be signed, just above the prompt."""
@@ -232,7 +249,7 @@ def read_delta(path: Path) -> dict | None:
     that doesn't read as an object with a list of items is set aside as
     `.corrupt-<UTC>`, unchanged, and reported; it is never overwritten."""
     try:
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return None
     try:
@@ -241,7 +258,7 @@ def read_delta(path: Path) -> dict | None:
         data = None
     if isinstance(data, dict) and isinstance(data.get("items", []), list):
         return data
-    aside = _set_aside(path, datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
+    aside = _set_aside(path, datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ"))
     print(
         f"WARNING: {path.name} couldn't be read; it was set aside, unchanged, as "
         f"{aside.name}. Its staged entries are in that file.",
@@ -274,29 +291,21 @@ def _set_aside(path: Path, stamp: str) -> Path:
 
 
 def _write_delta(path: Path, delta: dict) -> None:
-    fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
-    with os.fdopen(fd, "w") as f:
-        json.dump(delta, f, indent=2)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, str(path))
+    atomic_write_text(path, json.dumps(delta, indent=2), mode=0o600)
 
 
 def save_unsigned(
     case_dir: Path, examiner: str, direct: list[Decision], why: str, todos=()
 ) -> tuple[list[str], list[str]]:
     """Save the decisions and TODOs to pending-reviews.json, unsigned and
-    marked so, merged under the case lock: an entry of this examiner's for
-    the same id is replaced, others are kept. An entry from the file that
-    another examiner staged is left as it is. Returns (what couldn't be
-    saved, the entries left as another examiner staged them)."""
-    now = datetime.now(timezone.utc).isoformat()
+    marked so, merged under the case lock."""
+    now = datetime.now(UTC).isoformat()
     path = case_dir / "pending-reviews.json"
     not_saved: list[str] = []
     left: list[str] = []
+    lock: ledger.CaseLock | None
     try:
-        lock = ledger.case_lock(case_id_of(case_dir))
-        lock.acquire()
+        lock = ledger.case_lock(case_id_of(case_dir)).acquire()
     except ledger.LockDirMissing:
         lock = None  # nothing else can hold it either; save the work anyway
     try:
@@ -320,6 +329,9 @@ def save_unsigned(
                 continue
             if d.decision == "reattest":
                 not_saved.append(f"{d.id} (re-run `vhir approve --reattest`)")
+                continue
+            if d.decision == "attest":
+                not_saved.append(f"{d.id} (re-run `vhir attest-peer --item {d.id}`)")
                 continue
             dropped = sorted(set(d.modifications) - DELTA_EDITABLE_FIELDS)
             if dropped:
@@ -420,10 +432,7 @@ def mint_identity(case_dir: Path) -> None:
 def record_folder(case_dir: Path) -> None:
     """Record this folder as its case identity's folder on this box, as
     activation does (`record_case_path`); the first folder to sign is taken as
-    the original. Called under the case lock just before a commit, so a
-    preview or a cancelled review records nothing. A folder another one
-    holds the identity for, a folder marked a copy, or a record that can't be
-    read: CaseCopy."""
+    the original."""
     from vhir_cli.case_identity import copy_of, record_case_path
 
     if _marked_copy(load_case_meta(case_dir)):
@@ -444,8 +453,7 @@ def record_folder(case_dir: Path) -> None:
 
 def copy_problem(case_dir: Path) -> str:
     """Why this case folder can't sign (it's marked a copy of its case, or the
-    case's chain on this box began in another folder), or "". Read-only:
-    checked before any item is shown; the commit checks again under the lock."""
+    case's chain on this box began in another folder), or ""."""
     from vhir_cli.case_identity import copy_of, recorded_folder
 
     case_id = case_id_of(case_dir)
@@ -455,8 +463,6 @@ def copy_problem(case_dir: Path) -> str:
     own = meta.get("case_uuid")
     problem = ledger.copy_problem(case_id, own)
     if problem and problem != ledger.CHAIN_UNREADABLE:
-        # name the folder that signed first while it holds the binding (true
-        # whichever folder is the original), or an upgraded case's way on
         try:
             bound = ledger.bound_uuid(ledger.read_lines(ledger.chain_path(case_id)))
         except (OSError, ValueError):
@@ -481,9 +487,7 @@ def _find(lists: dict[str, list[dict]], kind: str, item_id: str) -> dict | None:
 
 def _reload(case_dir: Path) -> tuple[dict[str, list[dict]], list[str]]:
     """The case files as they are now, and the names of any that exist but
-    don't read as a list (a commit never goes ahead on, or saves over, them).
-    A 0-byte or blank file reads as [] (verify still names an approved item
-    it no longer holds, through the chain)."""
+    don't read as a list (a commit never goes ahead on, or saves over, them)."""
     lists: dict[str, list[dict]] = {}
     bad: list[str] = []
     for kind, name in (
@@ -493,7 +497,7 @@ def _reload(case_dir: Path) -> tuple[dict[str, list[dict]], list[str]]:
     ):
         path = case_dir / name
         try:
-            text = path.read_text() if path.exists() else ""
+            text = path.read_text(encoding="utf-8") if path.exists() else ""
             data = json.loads(text) if text.strip() else []
         except (OSError, ValueError):
             data = None
@@ -524,11 +528,11 @@ def sign_and_commit(
     inside_lock: Callable[[dict[str, list[dict]], list[Decision]], None] | None = None,
     todos: list[dict] | tuple = (),
     make_todos: Callable[[list[dict]], None] | None = None,
+    tsa_url: str | None = None,
+    tsa_ca_cert: str | Path | None = None,
+    anchor_out: str | Path | None = None,
 ) -> None:
-    """Sign `direct` and `planned` (cascades) and apply them. `todos`: the
-    TODOs the examiner asked for in this session, created by `make_todos`
-    once the commit has run, or saved with the decisions when it can't.
-    Every exit after the review keeps the examiner's work."""
+    """Sign `direct` and `planned` (cascades) and apply them."""
     examiner = identity["examiner"]
     prompt = _prompt_text(direct, planned, new_passphrase)
     todos = list(todos)
@@ -540,7 +544,7 @@ def sign_and_commit(
 
     try:
         private, public = credentials.unlock(examiner, prompt)
-    except KeyboardInterrupt:  # the examiner chose to stop (at the prompt, or deriving)
+    except KeyboardInterrupt:
         print(f"\n{INTERRUPTED}", file=sys.stderr)
         sys.exit(130)
     except keys.KeyUnwrapFailed:
@@ -548,7 +552,7 @@ def sign_and_commit(
              "after `vhir config --forgot-password`")  # fmt: skip
     except credentials.AttemptsExhausted:
         keep("attempts", "No attempts are left.", "after the lockout ends")
-    except approval_auth.NoTerminal:  # no examiner here (an AI's run): nothing saved
+    except approval_auth.NoTerminal:
         refused = direct + planned
         action = "reject" if all(d.decision == "reject" for d in refused) else "approve"
         case_io.record_no_terminal(case_dir, examiner, action, [d.id for d in refused])
@@ -563,8 +567,12 @@ def sign_and_commit(
     from vhir_cli.ledger_verify import chain_references
 
     case_id = case_id_of(case_dir)
-    head, every, items, discarded = None, [], [], []
-    refs, ref_notes = [], []
+    head: tuple[int, str] | None = None
+    every: list[Decision] = []
+    items: list[dict] = []
+    discarded: list[str] = []
+    refs: list[dict] = []
+    ref_notes: list[str] = []
     unreadable: list[str] = []
     committed, save_error = False, None
     try:
@@ -580,8 +588,10 @@ def sign_and_commit(
                     lists, direct, planned, skipped, case_dir
                 )
             if every:
-                at = datetime.now(timezone.utc).isoformat()
-                items = [_find(lists, d.type, d.id) for d in every]
+                at = datetime.now(UTC).isoformat()
+                found_items = [_find(lists, d.type, d.id) for d in every]
+                assert all(x is not None for x in found_items)
+                items = [x for x in found_items if x is not None]
                 decisions = [
                     {"item_id": d.id, "type": d.type, "decision": d.decision,
                      "status_after": d.status_after, "coupled_from": d.coupled_from,
@@ -590,7 +600,9 @@ def sign_and_commit(
                      **({"approval_override_reason": d.approval_override_reason}
                         if d.approval_override_reason is not None else {}),
                      **({"rejection_reason": d.reason}
-                        if d.decision == "reject" and d.reason else {})}
+                        if d.decision == "reject" and d.reason else {}),
+                     **({"peer_reason": d.reason}
+                        if d.decision == "attest" and d.reason else {})}
                     for d, item in zip(every, items, strict=True)
                 ]  # fmt: skip
                 refs, ref_notes = chain_references(case_dir, case_id)
@@ -608,11 +620,15 @@ def sign_and_commit(
                 )  # fmt: skip
                 committed = True
                 for d, item, body in zip(every, items, bodies, strict=True):
+                    if d.decision == "attest":
+                        continue  # peer co-signing records its signed line without altering primary approver
                     set_status(item, d.decision, d.status_after, body["examiner"],
                                body["at"],  # only a reject line signs a reason
                                reason=d.reason if d.decision == "reject" else "",
                                fresh_approver=d.fresh_approver)  # fmt: skip
-                save_error = _save_twice(case_dir, lists, {d.type for d in every})
+                touched = {d.type for d in every if d.decision != "attest"}
+                if touched:
+                    save_error = _save_twice(case_dir, lists, touched)
             if inside_lock is not None and not unreadable and save_error is None:
                 inside_lock(lists, every)  # `every`: exactly the decisions signed
     except SystemExit:
@@ -629,8 +645,6 @@ def sign_and_commit(
         sys.exit(130)
     except Exception as e:  # noqa: BLE001 - never a traceback that loses the work
         if isinstance(e, ledger.LedgerTorn):
-            # part of the write may be in the chain: stage nothing new, only
-            # mark the review entries and keep the TODOs
             marked = [d for d in direct if d.delta_entry]
             try:
                 if marked or todos:
@@ -674,6 +688,7 @@ def sign_and_commit(
         print(line, file=sys.stderr)
     if every:
         _activity_log(case_dir, identity, every, items, mode)
+        assert head is not None
         _report(case_id, every, head, examiner, public)
         for r in refs:
             print(
@@ -682,6 +697,27 @@ def sign_and_commit(
             )
         for note in ref_notes:
             print(f"  WARNING: {one_line(note)}", file=sys.stderr)
+        if tsa_url or anchor_out is not None:
+            from vhir_cli import rfc3161
+
+            try:
+                receipt = rfc3161.create_head_anchor_receipt(
+                    case_dir,
+                    tsa_url=tsa_url,
+                    tsa_ca_cert=tsa_ca_cert,
+                    anchor_out=anchor_out,
+                    persist_in_case=(case_dir / "ledger").is_dir(),
+                )
+                if anchor_out is not None:
+                    print(f"  Anchor receipt written to: {one_line(str(anchor_out))}")
+                elif receipt.get("mode") == "rfc3161":
+                    print("  RFC 3161 timestamp receipt recorded.")
+            except Exception as anchor_exc:  # noqa: BLE001
+                print(
+                    f"  WARNING: signed decisions stand, but anchor receipt failed: "
+                    f"{one_line(str(anchor_exc))}",
+                    file=sys.stderr,
+                )
     if todo_error is not None:
         try:
             save_unsigned(case_dir, examiner, [], "TODO not written", todos)
@@ -729,13 +765,23 @@ def _save_twice(case_dir: Path, lists, touched) -> Exception | None:
 
 
 def _spliced(current: dict, d: Decision) -> dict:
-    """The reloaded record with only this decision on it: the signed view's
-    fields as the examiner left them (an edit included; they equal the
-    reloaded ones otherwise), the edit and note bookkeeping, and every other
-    field as it is now (provenance, an IOC's sightings, notes added since).
-    The status and approval fields are set from the signed body after."""
+    """The reloaded record with only this decision on it."""
+    if d.decision == "attest":
+        return copy.deepcopy(current)
     out = copy.deepcopy(current)
     body = json.loads(signed_text(d.item, d.type))
+    if d.loaded:
+        unsigned_changed = sorted(
+            k
+            for k in (set(current) | set(d.loaded)) - set(body)
+            if k != "modified_at" and current.get(k) != d.loaded.get(k)
+        )
+        if unsigned_changed:
+            print(
+                f"  Note: {one_line(d.id)} had concurrent unsigned metadata update "
+                f"({', '.join(one_line(k) for k in unsigned_changed)}) while signing.",
+                file=sys.stderr,
+            )
     for k in body:
         if k in d.item:
             out[k] = copy.deepcopy(d.item[k])
@@ -752,13 +798,14 @@ def _spliced(current: dict, d: Decision) -> dict:
 
 def _checks_as_shown(case_dir, d: Decision, item: dict, trail=None) -> bool:
     """A direct decision's approval checks, run again on `item`, give the
-    result and failed checks it was shown with (none were run: True). An audit
-    log they can't read raises approval_checks.AuditUnreadable."""
+    result and failed checks it was shown with (none were run: True)."""
     if d.checks is None or case_dir is None:
         return True
     from vhir_cli import approval_checks
 
-    now = approval_checks.check_item(case_dir, item, d.type, trail=trail)
+    now = approval_checks.check_item(
+        case_dir, item, d.type, trail=trail, full_hash=d.full_hash
+    )
     return (now["result"], approval_checks.failed_items(now)) == (
         d.checks["result"],
         approval_checks.failed_items(d.checks),
@@ -766,11 +813,7 @@ def _checks_as_shown(case_dir, d: Decision, item: dict, trail=None) -> bool:
 
 
 def _still_as_shown(lists, direct, planned, skipped, case_dir=None):
-    """Per item, under the lock: the decisions to sign (each direct one whose
-    item is unchanged since it was shown, and whose approval checks give what
-    was shown, with its edit spliced in; each cascade that was shown and
-    still holds), and a loud line for each one discarded. A cascade that only
-    now appears wasn't shown, so it isn't signed."""
+    """Per item, under the lock: the decisions to sign."""
     discarded, kept = [], []
     trail = None
     if case_dir is not None:  # the trail read once for every item's checks
@@ -822,13 +865,17 @@ def _still_as_shown(lists, direct, planned, skipped, case_dir=None):
 
 
 def _activity_log(case_dir, identity, every, items, mode) -> None:
-    """approvals.jsonl: an unsigned activity log, not verification. Written
-    after the signed commit; a failure on one entry never stops the rest."""
+    """approvals.jsonl: an unsigned activity log, not verification."""
     failed = []
     for d, item in zip(every, items, strict=True):
+        action_label = (
+            "REATTESTED"
+            if d.decision == "reattest"
+            else ("PEER_ATTESTED" if d.decision == "attest" else d.status_after)
+        )
         try:
             ok = write_approval_log(
-                case_dir, d.id, d.status_after if d.decision != "reattest" else "REATTESTED",
+                case_dir, d.id, action_label,
                 identity, mode=mode, reason=d.reason, coupled_from=d.coupled_from or "",
                 content_hash=item.get("content_hash", ""),
             )  # fmt: skip
@@ -845,7 +892,7 @@ def _activity_log(case_dir, identity, every, items, mode) -> None:
 
 
 def _report(case_id, every, head, examiner, public) -> None:
-    by = {}
+    by: dict[str, list[str]] = {}
     for d in every:
         if not d.coupled_from:
             by.setdefault(d.decision, []).append(d.id)

@@ -179,6 +179,7 @@ def link_line(link: dict) -> str:
         return f"{head}: {start} -> {_file(link.get('to'))}"
     if _is_record(link):
         doc = link.get("document")
+        assert isinstance(doc, dict)
         # a returned record: the query's link names it, not a file; a record
         # with no content hash (recorded before 0.6.4) reads "(no hash)"
         return (

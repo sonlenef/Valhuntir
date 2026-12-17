@@ -19,13 +19,13 @@ import re
 import sys
 from pathlib import Path
 
+from vhir_cli.audit_log import _backend_audit_file, load_audit_entries
 from vhir_cli.case_io import (
-    CORRUPT_LINE,
+    CaseError,
     _at_or_after,
     _at_or_before,
     display_instant,
     get_case_dir,
-    iter_jsonl_entries,
     load_audit_index,
     load_case_meta,
     load_findings,
@@ -34,11 +34,14 @@ from vhir_cli.case_io import (
     load_todos,
     load_withdrawals,
     no_terminal_line,
+    open_regular,
+    read_regular,
     text_of,
 )
 from vhir_cli.display import cited as _cited
 from vhir_cli.display import display_safe, ioc_text, list_text, one_line
 from vhir_cli.display import lines as indent_lines
+from vhir_cli.evidence_registry import _listed
 from vhir_cli.ioc_groups import (
     TEXT_ONLY,
     not_recorded,
@@ -178,19 +181,8 @@ def _show_findings_table(case_dir: Path) -> None:
         print(f"{title:<40} {confidence:<12} {provenance:<12} {status:<10}")
 
 
-def _backend_audit_file():
-    """sift-common's is_backend_audit_file at call time, or None without it."""
-    try:
-        from sift_common import provenance
-    except ImportError:
-        return None
-    return getattr(provenance, "is_backend_audit_file", None)
-
-
 def _print_evidence_chain(audit_ids: list, audit_index: dict) -> None:
-    """One line per audit id: where it came from, and the tool or command. An
-    id that isn't text has no audit record. [MCP] only for a backend's audit
-    file, as sift-common names them; [LOG] when that can't be checked."""
+    """One line per audit id: where it came from, and the tool or command."""
     check = _backend_audit_file()
     for raw_eid in audit_ids:
         entry = audit_index.get(raw_eid) if isinstance(raw_eid, str) else None
@@ -203,12 +195,12 @@ def _print_evidence_chain(audit_ids: list, audit_index: dict) -> None:
             ts = entry.get("ts", "")[:19]
             if source_file == "claude-code.jsonl":
                 cmd = entry.get("command", "?") if "command" in entry else None
-                if cmd is None:  # another tool's call: its tool and what it acted on
+                if cmd is None:
                     keys = ("path", "pattern", "url", "query", "skill", "description")
                     on = next((entry[k] for k in keys if entry.get(k)), "")
                     cmd = f"{entry.get('tool', '?')} {on}".strip()
                 print(f'    [HOOK]  {eid} {_EM_DASH} "{cmd}" @ {ts}')
-            elif raw_eid.startswith("hook-"):  # only the hooks mint these
+            elif raw_eid.startswith("hook-"):
                 where = f"recorded in audit/{source_file}, not the hook's file"
                 print(f"    [SHELL] {eid} {_EM_DASH} {where}")
             elif raw_eid.startswith("shell-"):
@@ -235,10 +227,10 @@ def _show_withdrawn(case_dir: Path) -> None:
     unread: list[str] = []
     try:
         withdrawals = load_withdrawals(case_dir, unread)
-    except Exception as e:  # a damaged audit line: say so, never "none"
+    except Exception as e:
         print(f"Withdrawn candidates couldn't be read: {e}")
         sys.exit(1)
-    if unread:  # never "none" while a log holding withdrawals went unread
+    if unread:
         _print_withdrawn(case_dir, withdrawals)
         for log in unread:
             print(f"Couldn't read {log}: a candidate withdrawn there isn't shown.")
@@ -252,7 +244,6 @@ def _show_withdrawn(case_dir: Path) -> None:
 def _print_withdrawn(case_dir: Path, withdrawals: list[dict]) -> None:
     if not withdrawals:
         return
-    # Only the skeptic's calls are resolved below: index just those.
     wanted = {
         eid
         for raw in withdrawals
@@ -287,8 +278,6 @@ def _show_findings_detail(case_dir: Path) -> None:
         print("No findings recorded.")
         return
 
-    # Only the audit_ids these findings cite are ever resolved below, so keep
-    # the index bounded by that instead of by the whole audit trail.
     wanted = {
         eid
         for f in findings
@@ -316,7 +305,6 @@ def _show_findings_detail(case_dir: Path) -> None:
         )
         if f.get("iocs"):
             print(f"  IOCs:         {one_line(ioc_text(raw['iocs']))}")
-        # a finding's ids are mitre_ids (mitre_techniques is an IOC's field)
         if mitre := raw.get("mitre_ids") or raw.get("mitre_techniques"):
             print(f"  MITRE:        {one_line(list_text(mitre))}")
         if f.get("approved_at"):
@@ -325,12 +313,10 @@ def _show_findings_detail(case_dir: Path) -> None:
             print(f"  Rejected:     {f['rejected_at']}")
             print(f"  Reason:       {f.get('rejection_reason', '?')}")
 
-        # Evidence chain
         if audit_ids:
             print("\n  Evidence Chain:")
             _print_evidence_chain(audit_ids, audit_index)
 
-        # Artifacts (raw evidence)
         artifacts = f.get("artifacts", [])
         if artifacts:
             print("\n  Artifacts:")
@@ -350,12 +336,10 @@ def _show_findings_detail(case_dir: Path) -> None:
                     display = body[:200]
                     if len(body) > 200:
                         display += "..."
-                    # A block: each line indented under the artifact
                     print(f"        {indent_lines(display, ' ' * 8)}")
-                    if cut:  # the preview never hides that the text was cut
+                    if cut:
                         print(f"        {one_line(cut)}")
 
-        # Supporting commands
         supporting = f.get("supporting_commands", [])
         if supporting:
             print("\n  Supporting Commands:")
@@ -376,9 +360,7 @@ def _show_findings_verify(
     mine_only: bool = False,
     args=None,
 ) -> None:
-    """Verify every signed decision of the case (ledger.verify_case). No
-    password, terminal or credential file is needed. Exit 0 or 2; a malformed
-    pin or head exits 5. `--mine` only filters what's shown."""
+    """Verify every signed decision of the case (ledger_verify.verify_case)."""
     from vhir_cli.ledger_verify import (
         UsageError,
         parse_head,
@@ -394,7 +376,8 @@ def _show_findings_verify(
         print(f"vhir review: error: {e}", file=sys.stderr)
         sys.exit(5)
     ledgers = [Path(p) for p in getattr(args, "ledger", None) or []] or None
-    result = verify_case(case_dir, ledgers, heads, pins)
+    full_hash = bool(getattr(args, "full_hash", False))
+    result = verify_case(case_dir, ledgers, heads, pins, full_hash=full_hash)
     if mine_only and identity:
         me = identity.get("examiner")
         mine = {
@@ -419,9 +402,7 @@ def _show_findings_verify(
 
 
 def _show_iocs(case_dir: Path) -> None:
-    """The case's IOC records, grouped by each record's own status as the
-    Portal shows them, then the values the findings name that no record
-    holds."""
+    """The case's IOC records, grouped by each record's own status."""
     records = [r for r in load_iocs(case_dir) if isinstance(r, dict)]
     by_status: dict[str, list] = {}
     for r in records:
@@ -453,15 +434,15 @@ def _show_iocs(case_dir: Path) -> None:
     if rest := not_recorded(load_findings(case_dir), records):
         scoped = scope_iocs({TEXT_ONLY: rest})
         print(f"\n=== {TEXT_ONLY} ===")
-        if values := scoped.routable.get(TEXT_ONLY):
-            print(f"  {', '.join(one_line(v) for v in values)}")
-        if entries := scoped.non_routable.get(TEXT_ONLY):
-            listed = ", ".join(f"{one_line(v)} ({SCOPE_NOTES[s]})" for v, s in entries)
+        if text_values := scoped.routable.get(TEXT_ONLY):
+            print(f"  {', '.join(one_line(v) for v in text_values)}")
+        if text_entries := scoped.non_routable.get(TEXT_ONLY):
+            listed = ", ".join(
+                f"{one_line(v)} ({SCOPE_NOTES[s]})" for v, s in text_entries
+            )
             print(f"  {'(non-routable):':<10} {listed}")
 
 
-# The line forensic-mcp ends an artifact's content with when it stored only
-# the first part of it
 _CUT_LINE = re.compile(r"\n(\[cut: [0-9]+ of [0-9]+ chars stored\])\Z")
 
 
@@ -526,10 +507,7 @@ def _show_timeline(
 
 
 def _hash_shown(case_dir: Path, raw) -> str:
-    """An entry's hash as shown; for one registered pending (a job id, no hash
-    yet), "hashing (job <id>)", or why its job ended without a result."""
-    from vhir_cli.commands.evidence import _listed
-
+    """An entry's hash as shown."""
     if not isinstance(raw, dict):
         return "?"
     e = display_safe(_listed(case_dir, raw))
@@ -560,14 +538,13 @@ def _show_evidence(case_dir: Path) -> None:
             f"    Registered: {e.get('registered_at', '?')} by {registered_by_text(e)}"
         )
 
-    # Show access log if exists
     access_log = case_dir / "evidence_access.jsonl"
     if access_log.exists():
         print(f"\n{'=' * 60}")
         print("  Evidence Access Log")
         print(f"{'=' * 60}")
         try:
-            with open(access_log, encoding="utf-8") as f:
+            with open_regular(access_log) as f:
                 for line in f:
                     line = line.strip()
                     if not line:
@@ -581,54 +558,17 @@ def _show_evidence(case_dir: Path) -> None:
                     print(
                         f"  {entry.get('ts', '?')} | {entry.get('action', '?')} | {entry.get('path', '?')} | {entry.get('examiner', '?')}"
                     )
-        except OSError as e:
+        except (CaseError, OSError) as e:
             print(
                 f"  Warning: could not read evidence access log: {e}", file=sys.stderr
             )
 
 
 def _show_audit(case_dir: Path, limit: int) -> None:
-    """Show audit trail entries from audit/."""
-    entries = []
-    # A page of `limit` rows only needs each file's tail; a limit below 1 keeps
-    # its old meaning of "everything" (entries[-0:] is the whole list).
+    """Show audit trail entries from audit/ using unified Tier-1 audit_log reader."""
     want = limit if limit >= 1 else None
-
-    # Read from audit/
-    audit_dir = case_dir / "audit"
-    if audit_dir.is_dir():
-        for jsonl_file in audit_dir.glob("*.jsonl"):
-            try:  # each entry as it is read, so those before a refusal are kept
-                for entry in iter_jsonl_entries(jsonl_file, want):
-                    if entry is CORRUPT_LINE:
-                        print(
-                            f"  Warning: skipping corrupt audit line in {one_line(jsonl_file.name)}",
-                            file=sys.stderr,
-                        )
-                    else:
-                        entries.append(entry)
-            except OSError as e:
-                print(
-                    f"  Warning: could not read {one_line(f'{jsonl_file}: {e}')}",
-                    file=sys.stderr,
-                )
-
-    # Read approvals
-    approvals_file = case_dir / "approvals.jsonl"
-    if approvals_file.exists():
-        try:
-            for entry in iter_jsonl_entries(approvals_file, want):
-                if entry is CORRUPT_LINE:
-                    print("  Warning: skipping corrupt approval line", file=sys.stderr)
-                    continue
-                entry["tool"] = "approval"
-                entry["mcp"] = "vhir-cli"
-                entries.append(entry)
-        except OSError as e:
-            print(f"  Warning: could not read {approvals_file}: {e}", file=sys.stderr)
-
-    entries.sort(key=lambda e: e.get("ts", ""))
-    entries = entries[-limit:]
+    entries = load_audit_entries(case_dir, want, per_file_corrupt_warnings=True)
+    entries = entries[-limit:] if limit >= 1 else entries
 
     if not entries:
         print("No audit entries.")
@@ -653,11 +593,28 @@ def _load_evidence(case_dir: Path) -> list[dict]:
     if not reg_file.exists():
         return []
     try:
-        data = json.loads(reg_file.read_text())
-        return data.get("files", [])
+        data = json.loads(read_regular(reg_file).decode("utf-8"))
+        return data.get("files", []) if isinstance(data, dict) else []
     except json.JSONDecodeError as e:
         print(f"Warning: evidence registry is corrupt: {e}", file=sys.stderr)
         return []
-    except OSError as e:
+    except (CaseError, OSError, UnicodeDecodeError) as e:
         print(f"Warning: could not read evidence registry: {e}", file=sys.stderr)
         return []
+
+
+import types as _types  # noqa: E402
+
+from vhir_cli import audit_log as _audit_log  # noqa: E402
+
+
+class _ReviewModule(_types.ModuleType):
+    """Forward `review._backend_audit_file` monkeypatches to `vhir_cli.audit_log`."""
+
+    def __setattr__(self, name: str, value: object) -> None:
+        super().__setattr__(name, value)
+        if name in ("_backend_audit_file",):
+            setattr(_audit_log, name, value)
+
+
+sys.modules[__name__].__class__ = _ReviewModule

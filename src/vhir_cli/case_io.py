@@ -14,12 +14,21 @@ import re
 import stat
 import sys
 import tempfile
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import yaml
 
 from vhir_cli import ioc_types
+from vhir_cli._platform import (
+    IS_WINDOWS,
+    O_CLOEXEC,
+    O_NOFOLLOW,
+    O_NONBLOCK,
+    fsync_dir,
+    is_reparse_or_symlink,
+)
+from vhir_cli.atomic_io import append_jsonl_line
 
 _EXAMINER_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,19}$")
 
@@ -97,7 +106,9 @@ def _open_regular_fd(path, log: bool = False) -> int:
     so a FIFO (or a link to one) never blocks and a device is never read. A
     log (`log`) is also opened only under its own name (no symbolic link, no
     second name)."""
-    flags = os.O_RDONLY | os.O_NONBLOCK | (os.O_NOFOLLOW if log else 0)
+    if log and is_reparse_or_symlink(Path(path)):
+        raise _not_regular(path, "a symbolic link")
+    flags = os.O_RDONLY | O_NONBLOCK | (O_NOFOLLOW if log else 0) | O_CLOEXEC
     try:
         fd = os.open(os.fspath(path), flags)
     except OSError as e:
@@ -110,7 +121,7 @@ def _open_regular_fd(path, log: bool = False) -> int:
             raise _not_regular(path, "a folder")
         if not stat.S_ISREG(st.st_mode):
             raise _not_regular(path)
-        if log and st.st_nlink != 1:
+        if log and not IS_WINDOWS and st.st_nlink != 1:
             raise _not_regular(path, "another name links to it")
     except BaseException:
         os.close(fd)
@@ -309,10 +320,16 @@ class open_regular:  # noqa: N801 - used as open() is
 
 
 def _validate_case_id(case_id: str) -> None:
-    """Validate case_id to prevent path traversal."""
+    """Validate case_id to prevent path traversal and dot-segment collisions."""
     if not case_id:
         raise CaseError("Case ID cannot be empty")
-    if ".." in case_id or "/" in case_id or "\\" in case_id:
+    if (
+        case_id == "."
+        or ".." in case_id
+        or "/" in case_id
+        or "\\" in case_id
+        or any(ord(c) < 32 or ord(c) == 127 for c in case_id)
+    ):
         raise CaseError(f"Invalid case ID (path traversal characters): {case_id}")
 
 
@@ -324,13 +341,17 @@ def _validate_examiner(examiner: str) -> None:
 
 def _atomic_write(path: Path, content: str) -> None:
     """Write file atomically via temp file + rename to prevent data loss on crash."""
+    if is_reparse_or_symlink(path):
+        raise OSError(errno.ELOOP, "Refusing to write through symbolic link", str(path))
+    path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
     try:
-        with os.fdopen(fd, "w") as f:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(content)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_path, path)
+        fsync_dir(path.parent)
     except BaseException:
         try:
             os.unlink(tmp_path)
@@ -506,15 +527,30 @@ def save_timeline(case_dir: Path, timeline: list[dict]) -> None:
 
 
 def load_todos(case_dir: Path) -> list[dict]:
-    """Load TODO items from case root todos.json."""
+    """Load TODO items from case root todos.json (read-only views)."""
     todos_file = case_dir / "todos.json"
     if not todos_file.exists():
         return []
     try:
-        return json.loads(read_regular(todos_file).decode())
-    except json.JSONDecodeError as e:
+        data = json.loads(read_regular(todos_file).decode("utf-8"))
+        return data if isinstance(data, list) else []
+    except (json.JSONDecodeError, UnicodeDecodeError) as e:
         print(f"WARNING: Corrupt todos.json ({todos_file}): {e}", file=sys.stderr)
         return []
+
+
+def load_todos_for_mutation(case_dir: Path) -> list[dict]:
+    """Load `todos.json` for a write operation (`add`, `complete`, `update`),
+    refusing corrupt or malformed files instead of overwriting them with `[]`
+    (`M-HIGH-09` / `REL-01`)."""
+    rf = read_record_file(Path(case_dir) / "todos.json")
+    if rf.absent or rf.why == EMPTY_FILE:
+        return []
+    if rf.why:
+        raise CaseError(
+            f"todos.json {rf.why}; refusing to overwrite it. Repair or restore todos.json first."
+        )
+    return rf.records
 
 
 def save_todos(case_dir: Path, todos: list[dict]) -> None:
@@ -562,7 +598,7 @@ def write_approval_log(
     """Write approval/rejection record to approvals.jsonl. Returns True on success."""
     log_file = case_dir / "approvals.jsonl"
     entry = {
-        "ts": datetime.now(timezone.utc).isoformat(),
+        "ts": datetime.now(UTC).isoformat(),
         "item_id": item_id,
         "action": action,
         "os_user": identity["os_user"],
@@ -700,9 +736,10 @@ VIEW_EXCLUDES[2] = VIEW_EXCLUDES[1] - {
     "provenance_warnings",
     "examiner_modifications",
 }
+VIEW_EXCLUDES[3] = VIEW_EXCLUDES[2] - {"examiner_notes"}
 
 
-def signed_text(item: dict, item_type: str, view: int = 2) -> str:
+def signed_text(item: dict, item_type: str, view: int = 3) -> str:
     """The canonical text a ledger line signs for `item` (`item_type`:
     finding, timeline or ioc), in the given view."""
     excluded = VIEW_EXCLUDES[view] | (
@@ -713,6 +750,49 @@ def signed_text(item: dict, item_type: str, view: int = 2) -> str:
         sort_keys=True,
         default=str,
     )
+
+
+_CONFIDENCE_RANK = {"LOW": 1, "MEDIUM": 2, "HIGH": 3}
+
+
+def approved_ioc_context(ioc: dict, approved_findings: list[dict]) -> dict:
+    """Return a copy of `ioc` with `IOC_DERIVED_KEYS` (`source_findings`,
+    `sightings`, `confidence`, `mitre_techniques`) recomputed strictly from
+    verified `approved_findings` so unapproved `DRAFT` or `REJECTED` findings
+    never inflate external report/export context (`M-MED-49` / `CV-08`)."""
+    out = dict(ioc)
+    keys = ioc_types.keys(ioc.get("value", ""), ioc.get("type"))
+    citing = [
+        f
+        for f in approved_findings
+        if isinstance(f, dict) and (keys & ioc_values(f.get("iocs")))
+    ]
+    if not citing:
+        # Manually approved standalone IOC with no citing approved finding
+        out["source_findings"] = []
+        out["sightings"] = 0
+        out["mitre_techniques"] = []
+        return out
+    out["source_findings"] = [str(f["id"]) for f in citing if f.get("id")]
+    out["sightings"] = len(citing)
+    best_rank = 0
+    best_conf = "MEDIUM"
+    mitre: list[str] = []
+    for f in citing:
+        conf = str(f.get("confidence") or "").upper()
+        rank = _CONFIDENCE_RANK.get(conf, 0)
+        if rank > best_rank:
+            best_rank = rank
+            best_conf = conf
+        for tech in f.get("mitre_ids") or f.get("mitre_techniques") or []:
+            t_str = str(tech).strip()
+            if t_str and t_str not in mitre:
+                mitre.append(t_str)
+    out["confidence"] = (
+        best_conf if best_rank else str(ioc.get("confidence") or "MEDIUM")
+    )
+    out["mitre_techniques"] = mitre
+    return out
 
 
 # --- IOC values, as forensic-mcp's _process_iocs extracts them ---
@@ -934,9 +1014,9 @@ def verify_approval_integrity(case_dir: Path) -> list[dict]:
     approvals = load_approval_log(case_dir)
 
     # Build lookup: item_id -> last approval record
-    last_approval = {}
-    for record in approvals:
-        last_approval[record["item_id"]] = record
+    last_approval: dict[str, dict[str, object]] = {}
+    for rec in approvals:
+        last_approval[rec["item_id"]] = rec
 
     results = []
     for f in findings:
@@ -980,7 +1060,7 @@ def load_withdrawals(case_dir: Path, unread: list | None = None) -> list[dict]:
     repeated in the trail counts once, by audit id and time together, so two
     withdrawals never collapse into one.
     """
-    from vhir_cli.commands.audit_cmd import _load_audit_entries
+    from vhir_cli import audit_log
 
     def withdrawn(entry) -> bool:
         if not isinstance(entry, dict) or entry.get("tool") != "record_finding":
@@ -991,7 +1071,7 @@ def load_withdrawals(case_dir: Path, unread: list | None = None) -> list[dict]:
     seen: set[tuple] = set()
     withdrawals = []
     # only the withdrawals are kept while the trail is read, never the whole trail
-    for entry in _load_audit_entries(case_dir, keep=withdrawn, unread=unread):
+    for entry in audit_log._load_audit_entries(case_dir, keep=withdrawn, unread=unread):
         key = (entry.get("audit_id"), entry.get("ts"))
         if key not in seen:
             seen.add(key)
@@ -1013,7 +1093,7 @@ def record_no_terminal(
     written as `vhir exec` writes its lines (no audit id): the examiner sees
     it at the next approve and review, and in `vhir audit`."""
     entry = {
-        "ts": datetime.now(timezone.utc).isoformat(),
+        "ts": datetime.now(UTC).isoformat(),
         "mcp": "cli-approve",
         "tool": action,
         "examiner": examiner,
@@ -1024,11 +1104,12 @@ def record_no_terminal(
     }
     try:
         (case_dir / "audit").mkdir(parents=True, exist_ok=True)
-        with open(case_dir / "audit" / "cli-approve.jsonl", "a", encoding="utf-8") as f:
-            f.write(json.dumps(entry, default=str) + "\n")
-            f.flush()
-            os.fsync(f.fileno())
-    except OSError as e:
+        append_jsonl_line(
+            case_dir / "audit" / "cli-approve.jsonl",
+            json.dumps(entry, default=str),
+            mode=0o644,
+        )
+    except (OSError, ValueError) as e:
         print(
             f"WARNING: the refusal wasn't written to the audit trail: {e}",
             file=sys.stderr,
@@ -1055,7 +1136,7 @@ def load_no_terminal(case_dir: Path) -> list[dict]:
     first, each once (by its time and its ids). Only those are kept while the
     trail is read; a repeat shares its first one's time, so keeping the first
     read gives the first in time order."""
-    from vhir_cli.commands.audit_cmd import _load_audit_entries
+    from vhir_cli import audit_log
 
     seen: set[str] = set()
 
@@ -1076,7 +1157,7 @@ def load_no_terminal(case_dir: Path) -> list[dict]:
         seen.add(key)
         return True
 
-    return _load_audit_entries(case_dir, keep=refused)
+    return audit_log._load_audit_entries(case_dir, keep=refused)
 
 
 def no_terminal_line(case_dir: Path) -> str:
@@ -1091,8 +1172,10 @@ def no_terminal_line(case_dir: Path) -> str:
     if not refused:
         return ""
     latest = refused[-1]
-    params = latest.get("params") if isinstance(latest.get("params"), dict) else {}
-    ids = params.get("ids") if isinstance(params.get("ids"), list) else []
+    raw_params = latest.get("params")
+    params = raw_params if isinstance(raw_params, dict) else {}
+    raw_ids = params.get("ids")
+    ids = raw_ids if isinstance(raw_ids, list) else []
     return (
         f"  {len(refused)} approve/reject attempt(s) refused: no terminal (latest "
         f"{one_line(latest.get('ts', '?'))}, {one_line(', '.join(map(str, ids)))}) "
@@ -1167,11 +1250,16 @@ def _iter_lines_reversed(fh, block: int = _TAIL_BLOCK):
     joined once, when it ends."""
     fd = fh.fileno()
     pos = os.fstat(fd).st_size
+    has_pread = hasattr(os, "pread")
     pieces: list[bytes] = []  # the line being read, its last piece first
     while pos > 0:
         step = min(block, pos)
         pos -= step
-        chunk = os.pread(fd, step, pos)
+        if has_pread:
+            chunk = os.pread(fd, step, pos)
+        else:
+            fh.seek(pos)
+            chunk = fh.read(step)
         if len(chunk) != step:  # cut short while read
             raise _ReadWhole
         parts = chunk.split(b"\n")
@@ -1325,11 +1413,7 @@ def _utc(ts: object) -> datetime | None:
     s = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", s)
     try:
         dt = datetime.fromisoformat(s)
-        return (
-            dt.astimezone(timezone.utc)
-            if dt.tzinfo
-            else dt.replace(tzinfo=timezone.utc)
-        )
+        return dt.astimezone(UTC) if dt.tzinfo else dt.replace(tzinfo=UTC)
     except (ValueError, OverflowError):  # out of range at year 1 or 9999
         return None
 
@@ -1395,7 +1479,7 @@ def _changed_at(item: dict) -> object:
     )
 
 
-_NO_TIME = datetime.min.replace(tzinfo=timezone.utc)
+_NO_TIME = datetime.min.replace(tzinfo=UTC)
 
 
 def _rev_key(ts: object) -> datetime:
@@ -1452,7 +1536,11 @@ def export_bundle(case_dir: Path, since: str = "") -> dict:
             for k, v in records.items()
         }
 
-    from vhir_cli import case_copies
+    import importlib
+
+    from vhir_cli.environment_meta import collect_case_environment
+
+    case_copies = importlib.import_module("vhir_cli.case_copies")
 
     # the case's copies first (CopyFailed is an OSError), then carried along
     copied = case_copies.write_case_copies(case_id_of(case_dir), case_dir)
@@ -1460,7 +1548,8 @@ def export_bundle(case_dir: Path, since: str = "") -> dict:
         **({"untimed": untimed} if any(untimed.values()) else {}),
         "case_id": meta.get("case_id", ""),
         "examiner": get_examiner(case_dir),
-        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "exported_at": datetime.now(UTC).isoformat(),
+        "environment": collect_case_environment(case_dir),
         **records,
         "ledger": case_copies.bundle_block(case_id_of(case_dir), case_dir, copied),
     }
@@ -1475,13 +1564,17 @@ def _too_deep(item: object, limit: int = _MAX_ITEM_DEPTH) -> bool:
     """Whether `item` nests deeper than `limit` levels, counted with an
     explicit stack, never by recursion, so the check can't hit the limit it
     guards."""
-    stack = [(item, 1)]
+    stack: list[tuple[object, int]] = [(item, 1)]
     while stack:
         node, depth = stack.pop()
         if depth > limit:
             return True
-        children = node.values() if isinstance(node, dict) else node
-        stack.extend((c, depth + 1) for c in children if isinstance(c, (dict, list)))
+        if isinstance(node, dict):
+            stack.extend(
+                (c, depth + 1) for c in node.values() if isinstance(c, (dict, list))
+            )
+        elif isinstance(node, list):
+            stack.extend((c, depth + 1) for c in node if isinstance(c, (dict, list)))
     return False
 
 
@@ -1566,6 +1659,8 @@ def import_bundle(case_dir: Path, bundle: dict | list) -> dict:
             return {"status": "error", "message": (
                 f"The bundle's {key} {why}; nothing was merged. "
                 "Fix the bundle or ask for a new export, then merge again.")}  # fmt: skip
+    if _too_deep(bundle, _MAX_ITEM_DEPTH + 2):
+        return bundle_too_deep()
     # Where each item comes from (a bare array names no case or examiner)
     origin = {
         "case_id": str(bundle.get("case_id") or ""),
@@ -1583,7 +1678,9 @@ def import_bundle(case_dir: Path, bundle: dict | list) -> dict:
         },
     }
 
-    from vhir_cli import ledger
+    import importlib
+
+    ledger = importlib.import_module("vhir_cli.ledger")
 
     results = {
         key: {"added": 0, "updated": 0, "skipped": 0} for key, _, _ in _BUNDLE_RECORDS
@@ -1599,7 +1696,7 @@ def import_bundle(case_dir: Path, bundle: dict | list) -> dict:
     with ledger.case_lock(case_id_of(case_dir)):
         # stamped once the lock is held: an import that waited for it stores
         # its items after this time, never before it (export --since reads it)
-        origin["imported_at"] = datetime.now(timezone.utc).isoformat()
+        origin["imported_at"] = datetime.now(UTC).isoformat()
         # A local file that can't be read as JSON would merge as empty and be
         # written back holding only the bundle's items: refuse before writing either.
         # So is an id held twice, in a local file or the bundle: the merge would
@@ -1723,7 +1820,7 @@ def _parse_ts(ts: str) -> datetime:
     try:
         return datetime.fromisoformat(ts)
     except (ValueError, TypeError):
-        return datetime.min.replace(tzinfo=timezone.utc)
+        return datetime.min.replace(tzinfo=UTC)
 
 
 # What an imported item kept from the case it came from: its who, when, edits

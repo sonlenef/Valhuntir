@@ -38,15 +38,18 @@ UTC_EVENTS = [
 
 
 def _case(tmp_path, monkeypatch, events):
+    from .signing import sign_approved
+
     d = tmp_path / "C-1"
     d.mkdir()
     (d / "CASE.yaml").write_text(yaml.dump({"case_id": "C-1", "status": "open"}))
     timeline = [
-        {"id": tid, "timestamp": ts, "status": "DRAFT", "description": tid}
+        {"id": tid, "timestamp": ts, "status": "APPROVED", "description": tid}
         for tid, ts in events
     ]
     (d / "timeline.json").write_text(json.dumps(timeline))
     monkeypatch.setenv("VHIR_CASE_DIR", str(d))
+    sign_approved(d)
     return d
 
 

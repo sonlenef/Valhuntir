@@ -71,7 +71,7 @@ def test_the_first_line_names_the_case_and_freezes_the_legacy_ledger(steve):
         "legacy_sha256": hashlib.sha256(legacy).hexdigest(),
         "legacy_bytes": len(legacy),
     }
-    assert body["v"] == 4 and body["view"] == 2 and body["mode"] == "cli"
+    assert body["v"] == 5 and body["view"] == 3 and body["mode"] == "cli"
     assert body["content_sha256"] == hashlib.sha256(b'{"t":1}').hexdigest()
     assert head == (1, ledger.body_hash(body)) == ledger.current_head("C1")
 
@@ -218,7 +218,7 @@ def test_prior_chains_go_on_the_first_body_only(steve):
 
 def test_a_chain_id_is_the_first_body_s_hash_prefix(steve):
     _, (first,), _ = _commit(steve, [_decision()])
-    assert ledger.chain_id(first) == ledger.body_hash(first)[:16]
+    assert ledger.chain_id(first) == ledger.body_hash(first)[:32]
 
 
 @pytest.mark.parametrize("case_id", ["", "../x", "a/b", "a\\b"])

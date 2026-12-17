@@ -34,15 +34,23 @@ ALL = sorted(EVENTS)
 
 @pytest.fixture
 def case(tmp_path, monkeypatch):
+    from .signing import sign_approved
+
     d = tmp_path / "C-1"
     d.mkdir()
     (d / "CASE.yaml").write_text(yaml.dump({"case_id": "C-1", "status": "open"}))
     timeline = [
-        {"id": f"T-x-{name}", "timestamp": ts, "status": "DRAFT", "description": name}
+        {
+            "id": f"T-x-{name}",
+            "timestamp": ts,
+            "status": "APPROVED",
+            "description": name,
+        }
         for name, ts in EVENTS.items()
     ]
     (d / "timeline.json").write_text(json.dumps(timeline))
     monkeypatch.setenv("VHIR_CASE_DIR", str(d))
+    sign_approved(d)
     return d
 
 
@@ -96,10 +104,17 @@ def test_anchor_windows_that_were_already_right(
 
 @SITES
 def test_anchor_a_value_that_doesn_t_parse_compares_as_text(case, capsys, site):
+    from vhir_cli import ledger
+
+    from .signing import sign_approved
+
     timeline = json.loads((case / "timeline.json").read_text())
     timeline.append(
-        {"id": "T-x-E9", "timestamp": "2023-01-29 sometime", "status": "DRAFT"}
+        {"id": "T-x-E9", "timestamp": "2023-01-29 sometime", "status": "APPROVED"}
     )
+    (case / "timeline.json").chmod(0o644)
     (case / "timeline.json").write_text(json.dumps(timeline))
+    ledger.chain_path("C-1").unlink(missing_ok=True)
+    sign_approved(case)
     assert "E9" in site(case, capsys, "2023-01-29", None)
     assert "E9" not in site(case, capsys, None, "2023-01-28")

@@ -19,12 +19,14 @@ from __future__ import annotations
 import copy
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
 import unicodedata
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -66,6 +68,10 @@ def cmd_approve(args, identity: dict) -> None:
     refuse_without_terminal(case_dir, identity["examiner"], "approve", args.ids)
     config_path = Path.home() / ".vhir" / "config.yaml"
     show_signed = getattr(args, "show_signed", False)
+    full_hash = bool(getattr(args, "full_hash", False))
+    tsa_url = getattr(args, "tsa_url", None)
+    tsa_ca_cert = getattr(args, "tsa_ca_cert", None)
+    anchor_out = getattr(args, "anchor_out", None)
 
     refused = no_terminal_line(case_dir)
     if refused:  # attempts with no examiner at a terminal (an AI's run)
@@ -84,6 +90,10 @@ def cmd_approve(args, identity: dict) -> None:
             config_path,
             every=getattr(args, "all", False),
             show_signed=show_signed,
+            full_hash=full_hash,
+            tsa_url=tsa_url,
+            tsa_ca_cert=tsa_ca_cert,
+            anchor_out=anchor_out,
         )
         return
 
@@ -113,6 +123,10 @@ def cmd_approve(args, identity: dict) -> None:
             config_path,
             withdrawn_line=withdrawn_line,
             show_signed=show_signed,
+            full_hash=full_hash,
+            tsa_url=tsa_url,
+            tsa_ca_cert=tsa_ca_cert,
+            anchor_out=anchor_out,
         )
         return
 
@@ -153,6 +167,10 @@ def cmd_approve(args, identity: dict) -> None:
             edit=getattr(args, "edit", False),
             interpretation=getattr(args, "interpretation", None),
             show_signed=show_signed,
+            full_hash=full_hash,
+            tsa_url=tsa_url,
+            tsa_ca_cert=tsa_ca_cert,
+            anchor_out=anchor_out,
         )
     else:
         _interactive_review(
@@ -164,6 +182,10 @@ def cmd_approve(args, identity: dict) -> None:
             timeline_only=getattr(args, "timeline_only", False),
             withdrawn_line=withdrawn_line,
             show_signed=show_signed,
+            full_hash=full_hash,
+            tsa_url=tsa_url,
+            tsa_ca_cert=tsa_ca_cert,
+            anchor_out=anchor_out,
         )
 
 
@@ -239,6 +261,10 @@ def _approve_specific(
     decision: str = "approve",
     reason: str = "",
     show_signed: bool = False,
+    full_hash: bool = False,
+    tsa_url: str | None = None,
+    tsa_ca_cert: str | Path | None = None,
+    anchor_out: str | Path | None = None,
 ) -> None:
     """Approve (DRAFT findings and timeline events, and IOCs not already
     approved) or reject (findings, timeline events and IOCs not already
@@ -254,6 +280,7 @@ def _approve_specific(
         sys.exit(1)
     check_case_file_integrity(case_dir, "findings.json")
     check_case_file_integrity(case_dir, "timeline.json")
+    check_case_file_integrity(case_dir, "iocs.json")
     findings = load_findings(case_dir)
     timeline = load_timeline(case_dir)
     iocs = load_iocs(case_dir)
@@ -320,6 +347,7 @@ def _approve_specific(
         chosen = decide.Decision(
             item, kind, decision, _STATUS_AFTER[decision], loaded=loaded,
             reason=reason, note=note or "", modifications=_modifications(loaded, item),
+            full_hash=full_hash,
         )  # fmt: skip
         if not _approval_checked(case_dir, chosen, trail):
             continue
@@ -331,7 +359,14 @@ def _approve_specific(
     print(f"\n{len(direct)} item(s) to {decision}.")
     decide.confirm_plan(direct, planned, _display_item, held=held)
     decide.sign_and_commit(
-        case_dir, identity, direct, planned, new_passphrase=new_passphrase
+        case_dir,
+        identity,
+        direct,
+        planned,
+        new_passphrase=new_passphrase,
+        tsa_url=tsa_url,
+        tsa_ca_cert=tsa_ca_cert,
+        anchor_out=anchor_out,
     )
 
 
@@ -349,11 +384,16 @@ def _interactive_review(
     withdrawn_line: str = "",
     choices: tuple[str, ...] = _APPROVE_CHOICES,
     show_signed: bool = False,
+    full_hash: bool = False,
+    tsa_url: str | None = None,
+    tsa_ca_cert: str | Path | None = None,
+    anchor_out: str | Path | None = None,
 ) -> None:
     """Review each DRAFT item. The evidence of every item is shown first, then
     each decision; the password comes last, after the cascades are listed."""
     check_case_file_integrity(case_dir, "findings.json")
     check_case_file_integrity(case_dir, "timeline.json")
+    check_case_file_integrity(case_dir, "iocs.json")
     findings = load_findings(case_dir)
     timeline = load_timeline(case_dir)
     iocs = load_iocs(case_dir)
@@ -404,7 +444,8 @@ def _interactive_review(
                     _apply_note(item, note_text, identity)
             _show_as_signed(item, loaded, "approve", False)
             chosen = decide.Decision(item, kind, "approve", "APPROVED", loaded=loaded,
-                                     note=note_text, modifications=_modifications(loaded, item))  # fmt: skip
+                                     note=note_text, modifications=_modifications(loaded, item),
+                                     full_hash=full_hash)  # fmt: skip
             if not _approval_checked(case_dir, chosen, trail):
                 skipped.add(item["id"])
                 continue
@@ -469,12 +510,15 @@ def _interactive_review(
         skipped=skipped,
         todos=todos_to_create,
         make_todos=lambda todos: _create_todos(case_dir, todos, identity),
+        tsa_url=tsa_url,
+        tsa_ca_cert=tsa_ca_cert,
+        anchor_out=anchor_out,
     )
 
 
-# An approval with no signed line of its own: before 0.6.4, or none that counts
-# (a 0.6 line outside the history signing froze, or no line at all).
-_REATTESTABLE = {"APPROVED_UNDER_0_6", "APPROVED_NO_LINE"}
+# Only legacy pre-signing 0.6 HMAC records may be re-attested (`M-HIGH-17` /
+# `LEDG-02`); unsigned `APPROVED_NO_LINE` edits are never laundered via --reattest.
+_REATTESTABLE = {"APPROVED_UNDER_0_6"}
 
 
 def _reattest(
@@ -484,6 +528,10 @@ def _reattest(
     config_path: Path,
     every: bool = False,
     show_signed: bool = False,
+    full_hash: bool = False,
+    tsa_url: str | None = None,
+    tsa_ca_cert: str | Path | None = None,
+    anchor_out: str | Path | None = None,
 ) -> None:
     """Sign a fresh approval of an item's current content, dated now and marked
     as a re-attestation. The 0.6 record is left as it is. An item with no
@@ -546,28 +594,48 @@ def _reattest(
         except EOFError:
             answer = ""
         if answer == "y":
-            direct.append(
-                decide.Decision(item, v.item_type, "reattest", "APPROVED", loaded=copy.deepcopy(item),
-                                fresh_approver=v.status == "APPROVED_NO_LINE")
-            )  # fmt: skip
+            chosen = decide.Decision(
+                item,
+                v.item_type,
+                "reattest",
+                "APPROVED",
+                loaded=copy.deepcopy(item),
+                fresh_approver=v.status == "APPROVED_NO_LINE",
+                full_hash=full_hash,
+            )
+            if not _approval_checked(case_dir, chosen):
+                continue
+            direct.append(chosen)
     if not direct:
         print("Nothing to sign.")
         return
     decide.confirm_plan(direct, [], _display_item)
     decide.sign_and_commit(
-        case_dir, identity, direct, [], new_passphrase=new_passphrase
+        case_dir,
+        identity,
+        direct,
+        [],
+        new_passphrase=new_passphrase,
+        tsa_url=tsa_url,
+        tsa_ca_cert=tsa_ca_cert,
+        anchor_out=anchor_out,
     )
 
 
 def _approval_checked(case_dir: Path, d: decide.Decision, trail=None) -> bool:
-    """Run the approval checks on a direct approval and show, before the
-    passphrase, its roots, its grade and any failed check. A failed check
-    needs a reason typed at the terminal; with none, the item stays DRAFT
-    (False). Other decisions pass through."""
-    if d.decision != "approve" or d.type not in ("finding", "timeline"):
+    """Run the approval checks on any direct decision resulting in `APPROVED`
+    (`approve`, `reattest`, `edit` on an `APPROVED` item, `attest`, `M-HIGH-17`
+    / `LEDG-02`) and show its roots, grade, and any failed check before the
+    passphrase."""
+    if d.status_after != "APPROVED" or d.type not in ("finding", "timeline"):
         return True
     d.checks = approval_checks.check_item(
-        case_dir, d.item, d.type, note=_hashing_note, trail=trail
+        case_dir,
+        d.item,
+        d.type,
+        note=_hashing_note,
+        trail=trail,
+        full_hash=d.full_hash,
     )
     for line in _approval_lines(d.item, d.checks):
         print(line)
@@ -577,8 +645,9 @@ def _approval_checked(case_dir: Path, d: decide.Decision, trail=None) -> bool:
         "  A check failed. Type why you approve it anyway (empty: leave it DRAFT): "
     )
     if not reason:
+        kept_word = "DRAFT" if d.decision == "approve" else "unchanged"
         print(
-            f"  -> {_one_line(d.id)} left DRAFT: a check failed and no reason was typed"
+            f"  -> {_one_line(d.id)} left {kept_word}: a check failed and no reason was typed"
         )
         return False
     d.approval_override_reason = reason
@@ -592,6 +661,13 @@ def _hashing_note(path: str, size: int) -> None:
     )
 
 
+def _is_finding_item(item: dict) -> bool:
+    """Authoritative finding-vs-timeline discriminator by item ID prefix (`LEDG-03`),
+    falling back to `'title' in item` only for synthetic records without an `id`."""
+    item_id = str(item.get("id") or "")
+    return decide.item_type(item_id) == "finding" if item_id else ("title" in item)
+
+
 def _approval_lines(item: dict, checks: dict) -> list[str]:
     """What an approval shows before the passphrase: each root (path, SHA-256,
     label), the grade with its reason when it isn't FULL, and each failed
@@ -599,7 +675,7 @@ def _approval_lines(item: dict, checks: dict) -> list[str]:
     lines = []
     if checks.get("detail"):
         lines.append(f"  Checks: not applicable: {_safe(checks['detail'])}")
-    if "title" in item and not item.get("imported_from"):
+    if _is_finding_item(item) and not item.get("imported_from"):
         arts = [a for a in item.get("artifacts") or [] if isinstance(a, dict)]
         roots = {}
         for a in arts if item.get("provenance_schema") == 2 else []:
@@ -655,9 +731,9 @@ _EditLoader.yaml_implicit_resolvers = {
 
 # the alternative fields _alternative_lines reads as text; status and evidence
 # may also be unset (None), as it reads them
-_ALTERNATIVE_TEXT = {
+_ALTERNATIVE_TEXT: dict[str, tuple[type, ...]] = {
     "status": (str, type(None)),
-    "explanation": str,
+    "explanation": (str,),
     "evidence": (str, type(None)),
 }
 
@@ -684,13 +760,22 @@ def _edit_type_fault(key: str, value: object) -> str:
     return ""
 
 
+def _delta_value_fault(key: str, value: object) -> str:
+    """Validate `pending-reviews.json` `modifications[key]['modified']` types (`LEDG-03`)."""
+    if key in ("mitre_ids", "tags"):
+        if not isinstance(value, list) or not all(isinstance(x, str) for x in value):
+            return "isn't a list of text"
+        return ""
+    return _edit_type_fault(key, value)
+
+
 def _apply_edit(item: dict, identity: dict) -> None:
     """Open item in $EDITOR as YAML, track modifications."""
     editor = os.environ.get("EDITOR", "vi")
 
     # Serialize editable fields
     editable = {}
-    if "title" in item:
+    if _is_finding_item(item):
         # Finding
         for key in (
             "title",
@@ -710,15 +795,23 @@ def _apply_edit(item: dict, identity: dict) -> None:
             if key in item:
                 editable[key] = item[key]
 
-    f = tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False)
-    tmpfile = f.name
+    tmp_fh = tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False)
+    tmpfile = tmp_fh.name
     try:
         # written in the try, so a failed dump removes it too; closed for the
         # editor, which reopens it by name
-        with f:
-            yaml.dump(editable, f, default_flow_style=False, allow_unicode=True)
+        with tmp_fh:
+            yaml.dump(editable, tmp_fh, default_flow_style=False, allow_unicode=True)
+        if os.path.isfile(editor):
+            editor_argv = [editor, tmpfile]
+        else:
+            try:
+                parts = shlex.split(editor)
+            except ValueError:
+                parts = []
+            editor_argv = (parts or [editor]) + [tmpfile]
         try:
-            subprocess.run([editor, tmpfile], check=True, timeout=3600)
+            subprocess.run(editor_argv, check=True, timeout=3600)
         except subprocess.TimeoutExpired:
             print("  Editor timed out after 1 hour.", file=sys.stderr)
             return
@@ -730,8 +823,8 @@ def _apply_edit(item: dict, identity: dict) -> None:
             return
 
         try:
-            with open(tmpfile) as f:
-                edited = yaml.load(f, Loader=_EditLoader) or {}
+            with open(tmpfile) as rf:
+                edited = yaml.load(rf, Loader=_EditLoader) or {}
         except yaml.YAMLError as e:
             print(f"  Edited file contains invalid YAML: {e}", file=sys.stderr)
             return
@@ -765,7 +858,7 @@ def _apply_edit(item: dict, identity: dict) -> None:
 
     # Diff and record modifications
     modifications = {}
-    now = datetime.now(timezone.utc).isoformat()
+    now = datetime.now(UTC).isoformat()
     for key, new_val in edited.items():
         if key not in editable:
             continue
@@ -788,7 +881,7 @@ def _apply_field_override(item: dict, field: str, value: str, identity: dict) ->
     original = item.get(field)
     if original == value:
         return
-    now = datetime.now(timezone.utc).isoformat()
+    now = datetime.now(UTC).isoformat()
     item[field] = value
     item.setdefault("examiner_modifications", {})[field] = {
         "original": original,
@@ -800,7 +893,7 @@ def _apply_field_override(item: dict, field: str, value: str, identity: dict) ->
 
 def _apply_note(item: dict, note: str, identity: dict) -> None:
     """Add an examiner note to the item."""
-    now = datetime.now(timezone.utc).isoformat()
+    now = datetime.now(UTC).isoformat()
     item.setdefault("examiner_notes", []).append(
         {
             "note": note,
@@ -834,7 +927,7 @@ def _create_todos(case_dir: Path, todos_to_create: list[dict], identity: dict) -
             "assignee": td.get("assignee", ""),
             "related_findings": td.get("related_findings", []),
             "created_by": identity["examiner"],
-            "created_at": datetime.now(timezone.utc).isoformat(),
+            "created_at": datetime.now(UTC).isoformat(),
             "notes": [],
             "completed_at": None,
         }
@@ -903,8 +996,10 @@ def _challenge_reasons(challenged, item=None) -> list[str]:
     for c in checks if isinstance(checks, list) else []:
         if not isinstance(c, dict):
             continue
-        ran = c.get("ran") if isinstance(c.get("ran"), dict) else {}
-        ids = c.get("audit_ids") if isinstance(c.get("audit_ids"), list) else []
+        raw_ran = c.get("ran")
+        ran = raw_ran if isinstance(raw_ran, dict) else {}
+        raw_ids = c.get("audit_ids")
+        ids = raw_ids if isinstance(raw_ids, list) else []
         cited = ", ".join(
             f"{a} (ran: {ran[a]})" if isinstance(a, str) and a in ran else str(a)
             for a in ids
@@ -960,14 +1055,20 @@ def _alternative_lines(alternatives) -> list[str]:
 
 _GUTTER = "      │ "
 _UNSAFE_CATEGORIES = {"Cc", "Cf", "Cs", "Zl", "Zp"}
+_COMBINING_CATEGORIES = {"Mn", "Me"}
 
 
 def _safe(text) -> str:
-    """Text shown as written, with control, format, surrogate and line or
-    paragraph separator characters (newlines included) as visible escapes."""
+    """Text shown as written, with control, format, surrogate, line/paragraph
+    separator, and excessive (>3 consecutive) combining characters (`M-MED-18` /
+    `DISP-01`) rendered as visible escapes."""
     out = []
+    comb_run = 0
     for ch in str(text).expandtabs():  # a TAB keeps its column
-        if unicodedata.category(ch) in _UNSAFE_CATEGORIES:
+        cat = unicodedata.category(ch)
+        is_comb = cat in _COMBINING_CATEGORIES
+        comb_run = (comb_run + 1) if is_comb else 0
+        if cat in _UNSAFE_CATEGORIES or (is_comb and comb_run > 3):
             cp = ord(ch)
             if cp <= 0xFF:
                 out.append(f"\\x{cp:02x}")
@@ -1067,7 +1168,7 @@ def _linked_lines(item: dict, timeline: list[dict]) -> list[str]:
 def _print_pending_item(item: dict, timeline: list[dict]) -> None:
     """Everything the examiner decides on, before the password prompt."""
     print(f"{'─' * 60}")
-    if "title" in item:
+    if _is_finding_item(item):
         print(f"  {_safe(_challenge_line(item.get('challenged'), item))}")
         for line in _challenge_reasons(item.get("challenged"), item):
             print(f"    {line}")
@@ -1104,7 +1205,7 @@ def _print_pending_item(item: dict, timeline: list[dict]) -> None:
 
 def _print_decision_header(item: dict) -> None:
     """One line per decision: the evidence was shown before the prompt."""
-    if "title" in item:
+    if _is_finding_item(item):
         artifacts = item.get("artifacts")
         count = len(artifacts) if isinstance(artifacts, list) else 0
         label = f"{_safe(item.get('title', 'Untitled'))} — {count} artifact(s)"
@@ -1137,12 +1238,17 @@ def _display_item(item: dict) -> None:
     if str(item.get("id", "")).startswith("IOC-"):
         _display_ioc(item)
         return
+    is_finding = _is_finding_item(item)
     created_by = item.get("created_by", "")
     examiner = item.get("examiner", "")
     print(f"\n{'─' * 60}")
-    title = item.get("title", item.get("description", "Untitled"))
+    title = (
+        item.get("title", "Untitled")
+        if is_finding
+        else item.get("description", "Untitled")
+    )
     print(f"  [{_one_line(item['id'])}]  {_one_line(title)}")
-    if "title" in item:  # under the title, which can't hide it
+    if is_finding:  # under the title, which can't hide it
         print(f"  {_one_line(_challenge_line(item.get('challenged'), item))}")
         for line in _challenge_reasons(item.get("challenged"), item):
             print(f"    {line}")
@@ -1157,7 +1263,7 @@ def _display_item(item: dict) -> None:
     print()
     print(f"{'─' * 60}")
 
-    if "title" in item:
+    if is_finding:
         # It's a finding
         print(f"  Observation: {_lines(item.get('observation', ''), ' ' * 15)}")
         print(f"  Interpretation: {_lines(item.get('interpretation', ''), ' ' * 18)}")
@@ -1209,25 +1315,32 @@ _RESET = "\033[0m"
 
 
 def _staged_body(item: dict, delta_entry: dict) -> dict:
-    """The item as the entry would have it signed: its edits applied."""
+    """The item as the entry would have it signed: only edits allowed for its
+    own kind are applied (`M-HIGH-08` / `LEDG-03`)."""
     post = copy.deepcopy(item)
-    mods = delta_entry.get("modifications") or {}
+    kind = decide.item_type(str(post.get("id") or delta_entry.get("id") or ""))
+    allowed = decide.delta_editable_for(kind)
+    mods = delta_entry.get("modifications")
     for f, m in mods.items() if isinstance(mods, dict) else ():
-        if f in _DELTA_EDITABLE_FIELDS and isinstance(m, dict):
+        if f in allowed and isinstance(m, dict):
             post[f] = m.get("modified")
     return post
 
 
-def _render_terminal_diff(item: dict, delta_entry: dict) -> None:
+def _render_terminal_diff(item: dict | None, delta_entry: dict) -> None:
     """Print a staged entry as it would be signed: the item with the entry's
     edits applied, each edited field shown as - before / + after, then every
     other field of the signed body, so nothing signed goes unshown."""
-    item_id = _one_line(delta_entry.get("id", "?"))
+    item_id_raw = str(delta_entry.get("id", "?"))
+    item_id = _one_line(item_id_raw)
     action = _one_line(delta_entry.get("action", "?")).upper()
+    kind = decide.item_type(str((item or {}).get("id") or item_id_raw))
+    allowed = decide.delta_editable_for(kind)
+    raw_mods = delta_entry.get("modifications")
     modifications = {
         f: m
-        for f, m in (delta_entry.get("modifications") or {}).items()
-        if f in _DELTA_EDITABLE_FIELDS and isinstance(m, dict)
+        for f, m in (raw_mods.items() if isinstance(raw_mods, dict) else ())
+        if f in allowed and isinstance(m, dict)
     }
 
     # Color for action
@@ -1250,8 +1363,8 @@ def _render_terminal_diff(item: dict, delta_entry: dict) -> None:
     item = _staged_body(item, delta_entry)
     shown = {"id", "status", "challenged", "alternatives"}
 
-    # Finding fields
-    if "title" in item:
+    # Branch strictly by item_type (`kind`), NEVER `"title" in item` (`M-HIGH-08`)
+    if kind == "finding":
         if "title" in modifications:
             _render_field("Title", item, modifications, "title")
         else:
@@ -1280,13 +1393,19 @@ def _render_terminal_diff(item: dict, delta_entry: dict) -> None:
         else:
             for line in _alternative_lines(item.get("alternatives")):
                 print(f"  Alternative:    {_one_line(line)}")
-    else:
+    elif kind == "timeline":
         # Timeline event
         _render_field("Timestamp", item, modifications, "timestamp")
         _render_field("Description", item, modifications, "description")
         if item.get("source") or "source" in modifications:
             _render_field("Source", item, modifications, "source")
         shown |= {"timestamp", "description", "source"}
+    else:
+        _render_field("Value", item, modifications, "value")
+        _render_field("Type", item, modifications, "type")
+        if item.get("description") or "description" in modifications:
+            _render_field("Description", item, modifications, "description")
+        shown |= {"value", "type", "description"}
     if item.get("tags") or "tags" in modifications:
         _render_field("Tags", item, modifications, "tags")
     shown.add("tags")
@@ -1295,7 +1414,7 @@ def _render_terminal_diff(item: dict, delta_entry: dict) -> None:
             print(line)
         shown.add("artifacts")
     # every other field of the signed body
-    body = json.loads(signed_text(item, decide.item_type(str(item.get("id", "")))))
+    body = json.loads(signed_text(item, kind))
     for field in sorted(set(body) - shown):
         value = body[field]
         text = value if isinstance(value, str) else json.dumps(value, default=str)
@@ -1401,7 +1520,7 @@ def _merge_processing(case_dir: Path) -> None:
                 }
                 delta.setdefault("items", []).append(e)
         decide._write_delta(delta_path, delta)
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
         processing.rename(
             processing.with_name(f"pending-reviews.processing.merged-{stamp}")
         )
@@ -1416,6 +1535,10 @@ def _review_mode(
     config_path: Path,
     withdrawn_line: str = "",
     show_signed: bool = False,
+    full_hash: bool = False,
+    tsa_url: str | None = None,
+    tsa_ca_cert: str | Path | None = None,
+    anchor_out: str | Path | None = None,
 ) -> None:
     """Sign the decisions staged in pending-reviews.json (the portal's, or
     saved unsigned by the CLI). Your own entries are selected; entries
@@ -1454,6 +1577,7 @@ def _review_mode(
     new_passphrase = _preflight(identity, config_path, case_dir)
     check_case_file_integrity(case_dir, "findings.json")
     check_case_file_integrity(case_dir, "timeline.json")
+    check_case_file_integrity(case_dir, "iocs.json")
     findings = load_findings(case_dir)
     timeline = load_timeline(case_dir)
     iocs = load_iocs(case_dir)
@@ -1469,17 +1593,16 @@ def _review_mode(
         if e.get("staged_by") == examiner:
             continue
         who = e.get("staged_by") or "unknown"
+        e_id = str(e.get("id") or "")
         print(f"\n  Staged by {_one_line(who)}; not included unless you say so:")
-        _render_terminal_diff(item_by_id.get(e.get("id")), e)
+        _render_terminal_diff(item_by_id.get(e_id), e)
         if e.get("id") in own_ids:
-            print(
-                f"  You have your own entry for {_one_line(e.get('id'))}; not offered."
-            )
+            print(f"  You have your own entry for {_one_line(e_id)}; not offered.")
             continue
         try:
             answer = (
                 input(
-                    f"  Include {_one_line(e.get('id'))} and sign as {_one_line(examiner)}? [y/N] "
+                    f"  Include {_one_line(e_id)} and sign as {_one_line(examiner)}? [y/N] "
                 )
                 .strip()
                 .lower()
@@ -1488,21 +1611,22 @@ def _review_mode(
             answer = ""
         if answer == "y":
             selected.append(e)
-    ids = [e.get("id") for e in selected if e.get("action") != "todo"]
-    duplicate = sorted({i for i in ids if ids.count(i) > 1})
+    sel_ids = [str(e.get("id") or "") for e in selected if e.get("action") != "todo"]
+    duplicate = sorted({i for i in sel_ids if sel_ids.count(i) > 1})
     if duplicate:
         print(f"DUPLICATE_ITEM: {', '.join(map(_one_line, duplicate))} selected twice; nothing was signed.",
               file=sys.stderr)  # fmt: skip
         sys.exit(1)
 
-    now = datetime.now(timezone.utc).isoformat()
+    now = datetime.now(UTC).isoformat()
     direct: list[decide.Decision] = []
     todo_entries: list[dict] = []
     skipped: list[tuple[str, str]] = []
     trail = approval_checks.PlanTrail(case_dir, [
-        (x, decide.item_type(x["id"])) for e in selected if (x := item_by_id.get(e.get("id", "")))])  # fmt: skip
+        (x, decide.item_type(x["id"])) for e in selected if (x := item_by_id.get(str(e.get("id") or "")))])  # fmt: skip
     for entry in selected:
-        item_id, action = entry.get("id", ""), str(entry.get("action", "")).lower()
+        item_id = str(entry.get("id") or "")
+        action = str(entry.get("action", "")).lower()
         if action == "todo":
             todo_entries.append(entry)
             _render_terminal_diff(item_by_id.get(item_id), entry)
@@ -1511,56 +1635,110 @@ def _review_mode(
         if item is None:
             skipped.append((item_id, "not found"))
             continue
+        kind = decide.item_type(item_id)
         given = next((f for f in ("rejection_reason", "reason") if entry.get(f)), None)
         if action == "edit" and given:  # only a reject line signs a reason
             skipped.append((item_id, f"an edit can't carry {given}"))
             continue
         if entry.get("saved_unsigned"):
+            saved_meta = entry["saved_unsigned"]
+            saved_at = saved_meta.get("at", "") if isinstance(saved_meta, dict) else ""
             print(
-                f"  {_one_line(item_id)}: saved unsigned from the CLI {_one_line(entry['saved_unsigned'].get('at', ''))}"
+                f"  {_one_line(item_id)}: saved unsigned from the CLI {_one_line(saved_at)}"
             )
         at_review = entry.get("content_hash_at_review", "")
         if at_review and at_review != compute_content_hash(item):
             skipped.append((item_id, "changed after you reviewed it"))
             continue
-        mods = entry.get("modifications") or {}
-        fixed = sorted(f for f in mods if f not in _IOC_EDITABLE)
-        if decide.item_type(item_id) == "ioc" and fixed:  # value and type are decided
-            skipped.append((item_id, f"an IOC's {', '.join(fixed)} can't be edited"))
+        raw_mods = entry.get("modifications")
+        if raw_mods is not None and not isinstance(raw_mods, dict):
+            skipped.append((item_id, "malformed modifications (expected mapping)"))
+            continue
+        mods: dict[str, Any] = raw_mods or {}
+        if any(not isinstance(m, dict) for m in mods.values()):
+            skipped.append((item_id, "malformed field modification entry"))
+            continue
+        allowed_fields = decide.delta_editable_for(kind)
+        if kind == "ioc":
+            fixed = sorted(f for f in mods if f not in _IOC_EDITABLE)
+            if fixed:  # value and type are decided
+                skipped.append(
+                    (item_id, f"an IOC's {', '.join(fixed)} can't be edited")
+                )
+                continue
+        elif kind == "timeline":
+            smuggled = sorted(f for f in mods if f not in allowed_fields)
+            if smuggled:
+                skipped.append(
+                    (
+                        item_id,
+                        f"a timeline event's {', '.join(smuggled)} can't be edited",
+                    )
+                )
+                continue
+        else:
+            cross_smuggled = sorted(
+                f for f in mods if f in (decide.DELTA_EDITABLE_FIELDS - allowed_fields)
+            )
+            if cross_smuggled:
+                skipped.append(
+                    (
+                        item_id,
+                        f"a finding's {', '.join(cross_smuggled)} can't be edited",
+                    )
+                )
+                continue
+        type_fault = next(
+            (
+                (f, why)
+                for f, m in mods.items()
+                if f in allowed_fields
+                and (why := _delta_value_fault(f, m.get("modified")))
+            ),
+            None,
+        )
+        if type_fault is not None:
+            skipped.append((item_id, f"field '{type_fault[0]}' {type_fault[1]}"))
             continue
         conflict = next(
-            (f for f, m in mods.items() if item.get(f) != m.get("original")), None
+            (
+                f
+                for f, m in mods.items()
+                if f in allowed_fields and item.get(f) != m.get("original")
+            ),
+            None,
         )
         if conflict:
             skipped.append((item_id, f"field '{conflict}' changed since review"))
             continue
         loaded = copy.deepcopy(item)
         for f, m in mods.items():
-            if f in _DELTA_EDITABLE_FIELDS:
+            if f in allowed_fields:
                 item[f] = m.get("modified")
                 item.setdefault("examiner_modifications", {})[f] = {
                     "original": m.get("original"), "modified": m.get("modified"),
                     "modified_by": examiner, "modified_at": now,
                 }  # fmt: skip
-        dropped = sorted(f for f in mods if f not in _DELTA_EDITABLE_FIELDS)
-        if dropped:  # e.g. a stale modifications.iocs: applied to nothing, say so
+        dropped = sorted(f for f in mods if f not in allowed_fields)
+        if (
+            dropped
+        ):  # e.g. a stale modifications.iocs on a finding: applied to nothing, say so
             print(
                 f"  {_one_line(item_id)}: {_one_line(', '.join(dropped))} not applied (not editable here)"
             )
         if entry.get("note"):
             _apply_note(item, entry["note"], identity)
-        kind = decide.item_type(item_id)
         if kind == "ioc" and action in ("approve", "reject"):
             item["manually_reviewed"] = True
         # shown as it will be signed: after its edits
         _render_terminal_diff(item, entry)
-        if action == "approve" and "title" in item:
+        if action == "approve" and kind == "finding":
             for line in _linked_lines(item, timeline):
                 print(line)
         if show_signed:
             _print_signed(item)
         if action == "edit":
-            after = loaded.get("status", "DRAFT")
+            after: str | None = str(loaded.get("status", "DRAFT"))
         else:
             after = _STATUS_AFTER.get(action)
         if after is None:
@@ -1568,10 +1746,11 @@ def _review_mode(
             continue
         chosen = decide.Decision(item, kind, action, after, loaded=loaded,
                                  reason=entry.get("rejection_reason", "") or entry.get("reason", ""),
-                                 note=entry.get("note", ""), modifications=mods, delta_entry=entry)  # fmt: skip
+                                 note=entry.get("note", ""), modifications=mods, delta_entry=entry,
+                                 full_hash=full_hash)  # fmt: skip
         if not _approval_checked(case_dir, chosen, trail):
             skipped.append(
-                (item_id, "a check failed and no reason was typed; left DRAFT")
+                (item_id, "a check failed and no reason was typed; left unchanged")
             )
             continue
         direct.append(chosen)
@@ -1595,11 +1774,18 @@ def _review_mode(
                 for e in todo_entries
             ], identity)  # fmt: skip
         signed_ids = {id(d) for d in signed}
-        done = [d.delta_entry for d in direct if id(d) in signed_ids] + todo_entries
+        done = [
+            d.delta_entry
+            for d in direct
+            if id(d) in signed_ids and d.delta_entry is not None
+        ] + todo_entries
         again = [
-            d.delta_entry for d in direct
-            if id(d) not in signed_ids and d.delta_entry.get("staged_by") == examiner
-        ]  # fmt: skip
+            d.delta_entry
+            for d in direct
+            if id(d) not in signed_ids
+            and d.delta_entry is not None
+            and d.delta_entry.get("staged_by") == examiner
+        ]
         current = decide.read_delta(delta_path)
         if current is None:
             return
@@ -1609,7 +1795,7 @@ def _review_mode(
                 continue
             if isinstance(e, dict) and any(_same_entry(e, x) for x in again):
                 e["review_again"] = {
-                    "at": datetime.now(timezone.utc).isoformat(),
+                    "at": datetime.now(UTC).isoformat(),
                     "reason": "the item changed after you saw it; nothing was signed",
                 }
             keep.append(e)
@@ -1630,6 +1816,146 @@ def _review_mode(
     print(f"{'=' * 60}")
     decide.confirm_plan(direct, planned, _display_item, lead=withdrawn_line, held=held)
     decide.sign_and_commit(
-        case_dir, identity, direct, planned, new_passphrase=new_passphrase,
+        case_dir,
+        identity,
+        direct,
+        planned,
+        new_passphrase=new_passphrase,
         inside_lock=finish,
-    )  # fmt: skip
+        tsa_url=tsa_url,
+        tsa_ca_cert=tsa_ca_cert,
+        anchor_out=anchor_out,
+    )
+
+
+def cmd_attest_peer(args, identity: dict) -> None:
+    """Co-sign one or more already-`APPROVED` items as a second reviewing
+    examiner (`SWGDE` / `ISO 17025` dual-examiner peer review, `PROJECT.md:56`)."""
+    from vhir_cli.ledger_verify import verify_case
+
+    case_dir = get_case_dir(getattr(args, "case", None))
+    raw_ids: list[str] = list(getattr(args, "ids", None) or [])
+    single_item = getattr(args, "item", None)
+    if isinstance(single_item, str) and single_item:
+        raw_ids.append(single_item)
+    elif isinstance(single_item, list):
+        raw_ids.extend(str(x) for x in single_item if x)
+    every = bool(getattr(args, "all", False))
+
+    refuse_without_terminal(case_dir, identity["examiner"], "approve", raw_ids)
+    config_path = Path.home() / ".vhir" / "config.yaml"
+    peer_reason = str(getattr(args, "reason", None) or "")
+    show_signed = bool(getattr(args, "show_signed", False))
+    full_hash = bool(getattr(args, "full_hash", False))
+    tsa_url = getattr(args, "tsa_url", None)
+    tsa_ca_cert = getattr(args, "tsa_ca_cert", None)
+    anchor_out = getattr(args, "anchor_out", None)
+    examiner = identity["examiner"]
+
+    if not raw_ids and not every:
+        print(
+            "Error: specify item ID(s) (or --item <ID> / --all) to peer-attest.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    v_res = verify_case(case_dir, full_hash=full_hash)
+    verdicts = {v.item_id: v for v in v_res.items}
+    lists = {
+        "finding": load_findings(case_dir),
+        "timeline": load_timeline(case_dir),
+        "ioc": load_iocs(case_dir),
+    }
+    item_by_id = {
+        x["id"]: (kind, x)
+        for kind, lst in lists.items()
+        for x in lst
+        if isinstance(x, dict) and "id" in x
+    }
+
+    target_ids = (
+        [
+            vid
+            for vid, v in sorted(verdicts.items())
+            if v.status == "VALID"
+            and item_by_id.get(vid, ("", {}))[1].get("status") == "APPROVED"
+            and v.examiner != examiner
+        ]
+        if every and not raw_ids
+        else list(dict.fromkeys(raw_ids))
+    )
+
+    picked: list[tuple[str, dict, str]] = []
+    for item_id in target_ids:
+        found = item_by_id.get(item_id)
+        v = verdicts.get(item_id)
+        if found is None or found[1].get("status") != "APPROVED":
+            print(
+                f"  {_one_line(item_id)}: not found or not APPROVED",
+                file=sys.stderr,
+            )
+            continue
+        kind, item = found
+        if v is None or v.status not in ("VALID", "UNANCHORED"):
+            v_state = v.status if v is not None else "unverified"
+            print(
+                f"  {_one_line(item_id)}: primary approval does not verify ({_one_line(v_state)})",
+                file=sys.stderr,
+            )
+            continue
+        primary_signer = v.examiner or str(item.get("approved_by") or "")
+        if primary_signer == examiner:
+            print(
+                f"  {_one_line(item_id)}: peer review requires a second examiner "
+                f"(already approved by {_one_line(examiner)})",
+                file=sys.stderr,
+            )
+            continue
+        picked.append((kind, item, primary_signer))
+
+    if not picked:
+        print("No eligible APPROVED items to peer-attest.", file=sys.stderr)
+        sys.exit(1)
+
+    new_passphrase = _preflight(identity, config_path, case_dir)
+    trail = approval_checks.PlanTrail(case_dir, [(it, k) for k, it, _ in picked])
+    direct: list[decide.Decision] = []
+    for kind, item, primary_signer in picked:
+        _display_item(item)
+        print(
+            f"  Primary approver: {_one_line(primary_signer)} "
+            f"(co-signing as {_one_line(examiner)})"
+        )
+        if peer_reason:
+            print(f"  Peer review note: {_one_line(peer_reason)}")
+        if show_signed:
+            _print_signed(item)
+        chosen = decide.Decision(
+            item,
+            kind,
+            "attest",
+            "APPROVED",
+            loaded=copy.deepcopy(item),
+            reason=peer_reason,
+            full_hash=full_hash,
+        )
+        if not _approval_checked(case_dir, chosen, trail):
+            continue
+        direct.append(chosen)
+
+    if not direct:
+        print("Nothing to sign.")
+        return
+
+    print(f"\n{len(direct)} item(s) to peer-attest.")
+    decide.confirm_plan(direct, [], _display_item)
+    decide.sign_and_commit(
+        case_dir,
+        identity,
+        direct,
+        [],
+        new_passphrase=new_passphrase,
+        tsa_url=tsa_url,
+        tsa_ca_cert=tsa_ca_cert,
+        anchor_out=anchor_out,
+    )

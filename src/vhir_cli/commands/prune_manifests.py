@@ -17,7 +17,7 @@ import sys
 from pathlib import Path
 
 from vhir_cli.case_io import DEFAULT_CASES_DIR, _atomic_write, get_case_dir
-from vhir_cli.commands.evidence import _log_evidence_action, _registry_lock
+from vhir_cli.evidence_registry import _log_evidence_action, _registry_lock
 
 
 def cmd_prune_ingest_manifests(args, identity: dict) -> None:

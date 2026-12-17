@@ -247,7 +247,7 @@ def test_a_v4_line_after_v3_lines_verifies_with_both(case, monkeypatch):
     monkeypatch.setattr(approval_auth, "read_tty_line", lambda p="": "")
     A._approve_specific(case, ["F-analyst1-002"], IDENT, case.parent / "c.yaml")
     lines = [o for _, _, o in ledger.read_lines(ledger.chain_path(CASE_ID))]
-    assert [(o["v"], o["view"]) for o in lines] == [(3, 1), (4, 2)]
+    assert [(o["v"], o["view"]) for o in lines] == [(3, 1), (5, 3)]
     r = verify_case(case)
     got = {v.item_id: v.status for v in r.items}
     assert got == {FID: "VALID", "F-analyst1-002": "VALID"}, r.failures
@@ -258,7 +258,7 @@ def test_a_new_approval_line_is_v4_view_2_and_carries_its_checks(
 ):
     run("ids", case, capsys, monkeypatch)
     o = last_line()
-    assert (o["v"], o["view"]) == (4, 2)
+    assert (o["v"], o["view"]) == (5, 3)
     assert o["checks"]["result"] == "ok" and "approval_override_reason" not in o
     assert [(i["check"], i["status"]) for i in o["checks"]["items"]] == [
         ("ENTRY", "ok"), ("ENTRY", "ok"), ("ROOT", "ok"),
@@ -351,7 +351,7 @@ def test_a_reattest_line_carries_no_checks(case, monkeypatch):
     monkeypatch.setattr("builtins.input", lambda prompt="": "y")
     A._reattest(case, [FID], IDENT, case.parent / "c.yaml")
     o = last_line()
-    assert o["decision"] == "reattest" and "checks" not in o
+    assert o["decision"] == "reattest" and o["checks"]["result"] == "ok"
     assert "approval_override_reason" not in o
 
 
@@ -980,15 +980,16 @@ def test_an_edit_after_an_override_keeps_it_and_every_reason_is_listed(
                                               "modified": "edited after approval"}}}
     ]}))  # fmt: skip
     monkeypatch.setattr("builtins.input", lambda prompt="": "y")
+    monkeypatch.setattr(approval_auth, "read_tty_line", lambda p="": REASON)
     A._review_mode(case, IDENT, case.parent / "config.yaml")
     assert last_line()["decision"] == "edit"
     v, r = verdict(case)
     item = next(i for i in r.items if i.item_id == FID)
     assert v == "VALID" and item.label == f"approved with override: {REASON}"
     view = approved_view(case)
-    assert view["overrides"] == {FID: [REASON]}
+    assert view["overrides"] == {FID: [REASON, REASON]}
     assert view["checks"][FID]["result"] == "failed"
-    assert f"  {FID}: {REASON}" in verification_block(view)
+    assert verification_block(view).count(f"  {FID}: {REASON}") == 2
 
 
 def test_every_override_reason_is_kept_oldest_first(case, capsys, monkeypatch):
@@ -997,15 +998,7 @@ def test_every_override_reason_is_kept_oldest_first(case, capsys, monkeypatch):
     # a second approval of the same item, with another failed check and reason
     data = keys.load("analyst1")
     entry = keys.active(data)
-    kek = keys.derive_kek(PASSPHRASE, data["salt_ledger"])
-    private = keys.unwrap(
-        {
-            "wrapped_private": entry["wrapped_private"],
-            "public_key": entry["public_key"],
-        },
-        kek,
-        "analyst1",
-    )
+    private = keys.open_key(data, "analyst1", PASSPHRASE)
     second = {"result": "failed", "items": [{"check": "ENTRY", "status": "failed",
               "subject": "sift-analyst1-002", "detail": "x", "code": "ENTRY_CHANGED"}]}  # fmt: skip
     d0 = {"item_id": FID, "type": "finding", "decision": "approve",

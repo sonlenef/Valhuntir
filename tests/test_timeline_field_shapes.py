@@ -11,12 +11,13 @@ import pytest
 
 from vhir_cli.case_io import _at_or_after, _at_or_before, save_findings, save_timeline
 
+from .signing import sign_approved
 from .test_finding_iocs_and_tabs_shown import _cli, case  # noqa: F401
 
 STEPS = [f"step {i}" for i in range(36)]
 
 
-def _e(n, timestamp="2023-01-29T20:30:00Z", description="Logon", status="DRAFT"):
+def _e(n, timestamp="2023-01-29T20:30:00Z", description="Logon", status="APPROVED"):
     return {"id": f"T-tester-{n:03d}", "status": status, "timestamp": timestamp,
             "description": description}  # fmt: skip
 
@@ -32,6 +33,7 @@ def _review_row(e, ts, desc):
 def _with(case, events):
     save_findings(case, [])
     save_timeline(case, events)
+    sign_approved(case)
 
 
 PLAIN = _e(1, "2023-01-29T20:00:00Z", "Service installed")

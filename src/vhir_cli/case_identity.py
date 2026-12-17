@@ -88,14 +88,17 @@ def _paths_file() -> Path:
 
 @contextlib.contextmanager
 def _paths_lock():
-    import fcntl
+    from vhir_cli._platform import O_CLOEXEC, O_NOFOLLOW, lock_ex, unlock
 
     lock = _paths_file().with_name("case-paths.lock")
     lock.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
+        lock_ex(fd)
+        try:
+            yield
+        finally:
+            unlock(fd)
     finally:
         os.close(fd)
 
@@ -212,8 +215,10 @@ def record_case_path(case_dir: Path) -> None:
 
 def _put_back(path: Path, data: bytes, mode: int) -> None:
     """Replace ``path`` with ``data`` and ``mode``, as one rename."""
+    from vhir_cli._platform import O_NOFOLLOW, fsync_dir
+
     tmp = path.with_name(f".{path.name}.{os.getpid()}.undo.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600)
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
@@ -221,13 +226,14 @@ def _put_back(path: Path, data: bytes, mode: int) -> None:
             os.fsync(f.fileno())
         os.chmod(tmp, mode)
         os.replace(tmp, path)
+        fsync_dir(path.parent)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
         raise
 
 
-def _reason(e: Exception) -> str:
+def _reason(e: BaseException) -> str:
     """One line for a failed step: the file and what went wrong, no errno."""
     if isinstance(e, OSError) and e.strerror:
         return f"{e.filename}: {e.strerror}" if e.filename else e.strerror

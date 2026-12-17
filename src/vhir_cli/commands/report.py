@@ -19,7 +19,7 @@ import os
 import secrets
 import stat
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from vhir_cli import case_io, defang
@@ -211,8 +211,7 @@ def _report_iocs(
             v = s
         if v is not None:
             kept.add(v)
-    kept |= {h for v in kept if (h := defang.url_host(v)) is not None}
-    return sorted(kept, key=lambda v: (-len(v), v))
+    return defang.expand_report_iocs(kept)
 
 
 def _save_output(
@@ -222,12 +221,8 @@ def _save_output(
     view: dict | None,
     read: dict | None = None,
 ) -> None:
-    """Write report content to file if --save is specified. A text report
-    (`view` given) has every IOC of the case defanged, its block too: nothing
-    reads its text back. JSON (`view` None) keeps them live: it is input for
-    tools. A text report whose IOC files can't be read again just before the
-    write isn't written. A text report keeps a byte that isn't UTF-8 as its
-    escape (\\udcff), as report-mcp's save_report does."""
+    """Write report content to file if --save is specified. Restricted strictly
+    to `<case_dir>/reports/` without symlink components (`M-HIGH-03` / `SEC-04`)."""
     if not save_path:
         return
     if view is not None:
@@ -238,49 +233,82 @@ def _save_output(
         content = defang.defang_iocs(content, _report_iocs(case_dir, view, read, again))
         # the shown form save_report writes: a byte that isn't UTF-8 as its escape
         content = content.encode("utf-8", "backslashreplace").decode("utf-8")
-    out = Path(save_path)
-    if not out.is_absolute():
-        reports_dir = case_dir / "reports"
-        out = reports_dir / save_path
-    # Validate resolved path stays within case_dir
+
+    from vhir_cli._platform import (
+        O_CLOEXEC,
+        O_NOFOLLOW,
+        fchmod_safe,
+        fsync_dir,
+        is_reparse_or_symlink,
+    )
+
+    reports_dir = case_dir / "reports"
+    if is_reparse_or_symlink(reports_dir):
+        print(
+            f"Error: refusing to save through symbolic-link reports directory: {reports_dir}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    raw_out = Path(save_path)
+    out = raw_out if raw_out.is_absolute() else (reports_dir / raw_out)
+    # Validate resolved path stays strictly inside `<case_dir>/reports/` with no symlinks
     try:
+        reports_resolved = reports_dir.resolve()
         resolved = out.resolve()
-        case_resolved = case_dir.resolve()
-        if (
-            not str(resolved).startswith(str(case_resolved) + os.sep)
-            and resolved != case_resolved
+        if resolved == reports_resolved or not resolved.is_relative_to(
+            reports_resolved
         ):
             print(
-                f"Error: save path must be within the case directory: {case_dir}",
+                f"Error: save path must be within the case reports directory: {reports_dir}",
                 file=sys.stderr,
             )
             sys.exit(1)
-    except OSError as e:
-        print(f"Failed to resolve save path: {e}", file=sys.stderr)
+        if not raw_out.is_absolute() and ".." in raw_out.parts:
+            print(
+                f"Error: save path must not traverse outside {reports_dir}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        cur = reports_dir
+        rel_parts = (
+            out.relative_to(reports_dir).parts
+            if out.is_relative_to(reports_dir)
+            else resolved.relative_to(reports_resolved).parts
+        )
+        for part in rel_parts:
+            cur = cur / part
+            if is_reparse_or_symlink(cur):
+                print(
+                    f"Error: refusing to save through symbolic link: {cur}",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+    except (OSError, ValueError) as e:
+        print(
+            f"Error: save path must be within the case reports directory ({e})",
+            file=sys.stderr,
+        )
         sys.exit(1)
     try:
         out.parent.mkdir(parents=True, exist_ok=True)
-        # a new file renamed over the old one: a write that raises leaves it whole
         tmp = resolved.parent / f".{resolved.name}.{secrets.token_hex(4)}.tmp"
-        # a report saved over another keeps that one's mode: its new file is
-        # made 0600 and given the old mode before it takes the old one's place
         try:
             kept = stat.S_IMODE(os.stat(resolved).st_mode)
         except FileNotFoundError:
-            kept = None
+            cur_umask = os.umask(0)
+            os.umask(cur_umask)
+            kept = 0o666 & ~cur_umask
         try:
-            if kept is None:
-                f = open(tmp, "x")
-            else:
-                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC
-                f = os.fdopen(os.open(tmp, flags, 0o600), "w")
-            with f:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW | O_CLOEXEC
+            fd = os.open(tmp, flags, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(content)
                 f.flush()
-                if kept is not None:
-                    os.fchmod(f.fileno(), kept)
+                fchmod_safe(f.fileno(), kept, tmp)
                 os.fsync(f.fileno())
             os.replace(tmp, resolved)
+            fsync_dir(resolved.parent)
         except BaseException:
             with contextlib.suppress(OSError):
                 tmp.unlink()
@@ -293,11 +321,7 @@ def _save_output(
 
 
 def save_record(case_dir: Path, path: Path) -> dict:
-    """The result_summary both writers of a report record (save_report and
-    `vhir report --save`): the saved file's path relative to the case's
-    reports/ folder ("../<name>" for a file outside it, so a record never
-    names a file other than the one written), and the SHA-256 and size in
-    bytes of the file as written (list_reports compares sizes first)."""
+    """The result_summary both writers of a report record."""
     resolved = path.resolve()
     name = Path(os.path.relpath(resolved, (case_dir / "reports").resolve()))
     data = resolved.read_bytes()
@@ -310,12 +334,13 @@ def save_record(case_dir: Path, path: Path) -> dict:
 
 
 def _record_save(case_dir: Path, out: Path) -> None:
-    """One entry in audit/vhir-cli.jsonl for a saved report: its save_record,
-    the entry report-mcp's list_reports reads."""
+    """One entry in audit/vhir-cli.jsonl for a saved report."""
+    from vhir_cli.atomic_io import append_jsonl_line
+
     try:
         summary = save_record(case_dir, out)
         entry = {
-            "ts": datetime.now(timezone.utc).isoformat(),
+            "ts": datetime.now(UTC).isoformat(),
             "mcp": "vhir-cli",
             "tool": "vhir report --save",
             "case_id": case_io.case_id_of(case_dir),
@@ -324,11 +349,12 @@ def _record_save(case_dir: Path, out: Path) -> None:
             "result_summary": summary,
         }
         (case_dir / "audit").mkdir(parents=True, exist_ok=True)
-        with open(case_dir / "audit" / "vhir-cli.jsonl", "a", encoding="utf-8") as f:
-            f.write(json.dumps(entry, default=str) + "\n")
-            f.flush()
-            os.fsync(f.fileno())
-    except OSError as e:
+        append_jsonl_line(
+            case_dir / "audit" / "vhir-cli.jsonl",
+            json.dumps(entry, default=str),
+            mode=0o644,
+        )
+    except (OSError, ValueError) as e:
         print(
             f"WARNING: the report was saved, but its audit entry wasn't written: {e}",
             file=sys.stderr,
@@ -336,9 +362,7 @@ def _record_save(case_dir: Path, out: Path) -> None:
 
 
 def _shown(bad: set, files: set, label: str, lines: list[str], view=None) -> list[str]:
-    """A report line or block drawn from `files`: `label: unreadable (see above)`
-    when one of them can't be read, `label: withheld: ...` when `view` is
-    given and blanked, else `lines`."""
+    """A report line or block drawn from `files`."""
     if bad & files:
         return [f"{label}: {UNREADABLE}"]
     if view is not None and withheld(view):
@@ -359,9 +383,7 @@ def _extract_all_iocs(
     findings: list[dict], records: list, all_records: list | None = None
 ) -> dict[str, list[str]]:
     """The IOC records by label, then the values the findings name that no
-    record of the case holds (`ioc_groups`). `records` are the records
-    listed; `all_records` every IOC record of the case, whatever its status
-    (`records` when not given)."""
+    record of the case holds (`ioc_groups`)."""
     return ioc_groups(findings, records, all_records)
 
 
@@ -374,6 +396,9 @@ def _report_full(case_dir: Path, args) -> None:
     view = snap["view"]  # only verified approvals count as approved
     approved_findings = view["findings"]
     approved_timeline = view["timeline"]
+    approved_iocs = [
+        case_io.approved_ioc_context(i, approved_findings) for i in view["iocs"]
+    ]
     unreadable, bad = snap["unreadable"], snap["bad"]
     if unreadable:
         for line in case_io.unreadable_lines(unreadable, view["result"]):
@@ -385,7 +410,7 @@ def _report_full(case_dir: Path, args) -> None:
 
     report = {
         "report_type": "full",
-        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "generated_at": datetime.now(UTC).isoformat(),
         "case": {
             "case_id": meta.get("case_id", ""),
             "name": meta.get("name", ""),
@@ -406,10 +431,10 @@ def _report_full(case_dir: Path, args) -> None:
         },
         "approved_findings": approved_findings,
         "approved_timeline": approved_timeline,
-        "approved_iocs": view["iocs"],
+        "approved_iocs": approved_iocs,
         "iocs": unless(
             ["findings.json", "iocs.json"],
-            _extract_all_iocs(approved_findings, view["iocs"], snap["iocs"]),
+            _extract_all_iocs(approved_findings, approved_iocs, snap["iocs"]),
         ),
         "verification": verification_json(view),
     }
@@ -479,12 +504,15 @@ def _report_executive_summary(
 def _report_timeline(
     case_dir: Path, args, safe: bool = True, snap: dict | None = None
 ) -> str | None:
-    """Timeline report with optional date filtering."""
+    """Timeline report with optional date filtering (`APPROVED` verified events only)."""
     snap = snap or _snapshot(case_dir, todos=False)
     if "timeline.json" in snap.get("bad", set()):
         return f"Timeline: {UNREADABLE}"
+    view = snap["view"]
+    if withheld(view):
+        return f"Timeline: {WITHHELD}"
     timeline = sorted(
-        snap["timeline"],
+        view["timeline"],
         key=lambda t: (
             display_instant(t.get("timestamp")),
             text_of(t.get("timestamp")),
@@ -540,7 +568,10 @@ def _report_ioc(
     if snap.get("bad", set()) & {"findings.json", "iocs.json"}:
         lines.append(f"\nIOC records: {UNREADABLE}")
         return "\n".join(lines)
-    groups = _extract_all_iocs(view["findings"], view["iocs"], snap["iocs"])
+    approved_iocs = [
+        case_io.approved_ioc_context(i, view["findings"]) for i in view["iocs"]
+    ]
+    groups = _extract_all_iocs(view["findings"], approved_iocs, snap["iocs"])
     records = {k: v for k, v in groups.items() if k != TEXT_ONLY}
     scoped = scope_iocs(groups)
     blanked = withheld(view)
