@@ -251,10 +251,47 @@ def _save_output(
         sys.exit(1)
 
     raw_out = Path(save_path)
-    out = raw_out if raw_out.is_absolute() else (reports_dir / raw_out)
-    # Validate resolved path stays strictly inside `<case_dir>/reports/` with no symlinks
+    if ".." in raw_out.parts:
+        print(
+            f"Error: save path must not contain '..' traversal segments: {save_path}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
     try:
         reports_resolved = reports_dir.resolve()
+        if not raw_out.is_absolute():
+            rel_parts = tuple(p for p in raw_out.parts if p not in ("", "."))
+        elif raw_out.is_relative_to(reports_dir):
+            rel_parts = raw_out.relative_to(reports_dir).parts
+        elif raw_out.is_relative_to(reports_resolved):
+            rel_parts = raw_out.relative_to(reports_resolved).parts
+        else:
+            print(
+                f"Error: save path must be within the case reports directory: {reports_dir}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+        if not rel_parts:
+            print(
+                f"Error: save path must name a file within the case reports directory: {reports_dir}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+        for base in (reports_dir, reports_resolved):
+            cur = base
+            for part in rel_parts:
+                cur = cur / part
+                if is_reparse_or_symlink(cur):
+                    print(
+                        f"Error: refusing to save through symbolic link: {cur}",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+
+        out = reports_resolved.joinpath(*rel_parts)
         resolved = out.resolve()
         if resolved == reports_resolved or not resolved.is_relative_to(
             reports_resolved
@@ -264,26 +301,6 @@ def _save_output(
                 file=sys.stderr,
             )
             sys.exit(1)
-        if not raw_out.is_absolute() and ".." in raw_out.parts:
-            print(
-                f"Error: save path must not traverse outside {reports_dir}",
-                file=sys.stderr,
-            )
-            sys.exit(1)
-        cur = reports_dir
-        rel_parts = (
-            out.relative_to(reports_dir).parts
-            if out.is_relative_to(reports_dir)
-            else resolved.relative_to(reports_resolved).parts
-        )
-        for part in rel_parts:
-            cur = cur / part
-            if is_reparse_or_symlink(cur):
-                print(
-                    f"Error: refusing to save through symbolic link: {cur}",
-                    file=sys.stderr,
-                )
-                sys.exit(1)
     except (OSError, ValueError) as e:
         print(
             f"Error: save path must be within the case reports directory ({e})",
@@ -294,7 +311,20 @@ def _save_output(
         out.parent.mkdir(parents=True, exist_ok=True)
         tmp = resolved.parent / f".{resolved.name}.{secrets.token_hex(4)}.tmp"
         try:
-            kept = stat.S_IMODE(os.stat(resolved).st_mode)
+            st_existing = os.lstat(resolved)
+            if stat.S_ISLNK(st_existing.st_mode) or is_reparse_or_symlink(resolved):
+                print(
+                    f"Error: refusing to save through symbolic link: {resolved}",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            kept = stat.S_IMODE(st_existing.st_mode)
+            if (kept & stat.S_IWUSR) == 0:
+                print(
+                    f"Error: refusing to overwrite read-only report file: {resolved}",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
         except FileNotFoundError:
             cur_umask = os.umask(0)
             os.umask(cur_umask)

@@ -121,19 +121,20 @@ def cmd_join(args, identity: dict) -> None:
             sys.exit(1)
 
     raw_ca = getattr(args, "ca_cert", None)
-    ca_cert = (
-        str(raw_ca)
+    explicit_ca = (
+        str(Path(raw_ca).expanduser())
         if isinstance(raw_ca, (str, os.PathLike)) and str(raw_ca)
-        else _find_ca_cert()
+        else None
     )
+    ca_cert = explicit_ca or _find_ca_cert()
     cert_fp = _resolve_cert_fingerprint(args)
     insecure = bool(getattr(args, "insecure", False) is True)
 
     join_body = _join_body(code, wintools_url, wintools_token, args)
 
-    # Leaf-certificate SHA-256 pinning takes precedence over system CA trust
+    # Leaf-certificate SHA-256 pinning takes precedence over ambient CA trust
     if cert_fp and sift_url.startswith("https"):
-        _join_pinned(sift_url, join_body, cert_fp, ca_cert, args)
+        _join_pinned(sift_url, join_body, cert_fp, explicit_ca, args)
         return
 
     # Fail-closed TLS by default: verify against ca_cert when provided, else
@@ -252,6 +253,22 @@ def _joined(data: dict, args, sift_url: str) -> None:
             file=sys.stderr,
         )
         gateway_url = sift_url
+    elif gateway_url != sift_url:
+        from vhir_cli._net_pin import validate_endpoint_url
+
+        try:
+            validate_endpoint_url(
+                gateway_url,
+                require_https=sift_url.lower().startswith("https://"),
+            )
+        except ValueError as e:
+            print(
+                "WARNING: Refusing unsafe or downgraded gateway_url "
+                f"{_shown(gateway_url)} from join reply ({_shown(e)}). "
+                f"Using {_shown(sift_url)}, the address you joined through.",
+                file=sys.stderr,
+            )
+            gateway_url = sift_url
     if isinstance(raw_token, str) and raw_token:
         _write_config(gateway_url, raw_token)
 
@@ -320,6 +337,23 @@ def cmd_setup_join_code(args, identity: dict) -> None:
 
     # Check if gateway needs rebinding for remote access
     _ensure_remote_binding()
+
+    if (
+        sys.platform == "linux"
+        and (
+            Path.home() / ".config" / "systemd" / "user" / "vhir-gateway.service"
+        ).is_file()
+    ):
+        from vhir_cli.commands.update import systemd_linger_status
+
+        linger_ok, linger_user = systemd_linger_status()
+        if not linger_ok and linger_user:
+            print(
+                f"WARNING: Systemd user linger is not enabled for {linger_user} "
+                "(the gateway stops when you log out of SSH).\n"
+                f"  Run: sudo loginctl enable-linger {linger_user}",
+                file=sys.stderr,
+            )
 
     gateway_url = _get_local_gateway_url()
     data = _join_code_urllib(gateway_url, token, args)
@@ -615,11 +649,17 @@ def _write_config(gateway_url: str, gateway_token: str) -> None:
         )
         sys.exit(1)
 
-    # Validate URL to prevent malformed values (e.g. doubled scheme)
+    # Validate URL to prevent malformed or SSRF/unsafe values (e.g. doubled scheme)
+    from vhir_cli._net_pin import validate_endpoint_url
+
     parsed = urlparse(gateway_url)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+    try:
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError("missing scheme or hostname")
+        validate_endpoint_url(gateway_url)
+    except ValueError:
         print(
-            f"Warning: invalid gateway URL '{gateway_url}', not saving to config",
+            f"Warning: invalid gateway URL '{_shown(gateway_url)}', not saving to config",
             file=sys.stderr,
         )
         return

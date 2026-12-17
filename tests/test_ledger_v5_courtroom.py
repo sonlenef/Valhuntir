@@ -63,6 +63,7 @@ def isolated_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         (store / sub).mkdir(parents=True, mode=0o700)
     monkeypatch.setattr(keys, "KEYS_DIR", store / "keys")
     monkeypatch.setattr(ledger, "LEDGER_DIR", store / "ledger")
+    monkeypatch.setattr(rfc3161, "LEDGER_DIR", store / "ledger")
     from vhir_cli import verification
 
     monkeypatch.setattr(verification, "VERIFICATION_DIR", store / "verification")
@@ -1078,3 +1079,528 @@ def test_case_uco_and_stix21_exporters_schema_refanging_scope_and_withholding(
         exporters.export_case_uco(signed_case)
     with pytest.raises(exporters.ExportersWithheldError):
         exporters.export_stix21(signed_case)
+
+
+# ---------------------------------------------------------------------------
+# 7. Tier-5 Hardening Regressions (BUG-C3-01..05, BUG-C2-01..03, REV1-3, REV1-4)
+# ---------------------------------------------------------------------------
+
+
+def test_standalone_verifier_detects_cross_chain_retired_key_and_folder_full_hash(
+    tmp_path: Path, isolated_store: Path
+) -> None:
+    cdir = tmp_path / "cases" / "INC-T5-RET"
+    for sub in ("evidence/kape_col", "ledger/chains"):
+        (cdir / sub).mkdir(parents=True)
+    (cdir / "CASE.yaml").write_text(
+        yaml.safe_dump(
+            {"case_id": "INC-T5-RET", "status": "open", "examiner": "alice"}
+        ),
+        encoding="utf-8",
+    )
+    hive = cdir / "evidence" / "kape_col" / "ntuser.dat"
+    hive.write_bytes(b"ORIGINAL_REGISTRY_HIVE_DATA")
+    register_evidence_data(cdir, str(cdir / "evidence" / "kape_col"), "alice")
+
+    k1 = ed25519.Ed25519PrivateKey.generate()
+    k2 = ed25519.Ed25519PrivateKey.generate()
+    f1 = {
+        "id": "F-001",
+        "status": "APPROVED",
+        "title": "Valid pre-rotation finding",
+        "observation": "obs1",
+        "interpretation": "int1",
+        "confidence": "HIGH",
+        "approved_by": "alice",
+        "approved_at": AT,
+    }
+    f2 = {
+        "id": "F-002",
+        "status": "APPROVED",
+        "title": "Post-rotation finding",
+        "observation": "obs2",
+        "interpretation": "int2",
+        "confidence": "HIGH",
+        "approved_by": "alice",
+        "approved_at": AT2,
+    }
+    f_evil = {
+        "id": "F-EVIL",
+        "status": "APPROVED",
+        "title": "Forged with retired K1",
+        "observation": "obs3",
+        "interpretation": "int3",
+        "confidence": "HIGH",
+        "approved_by": "alice",
+        "approved_at": AT3,
+    }
+    case_io.save_findings(cdir, [f1, f2, f_evil])
+    (cdir / "timeline.json").write_text("[]", encoding="utf-8")
+
+    def _sign_line(
+        priv: ed25519.Ed25519PrivateKey,
+        seq: int,
+        prev_h: str,
+        item_doc: dict[str, Any],
+        at_ts: str,
+        *,
+        supersedes: list[str] | None = None,
+        prior_chains: list[dict[str, Any]] | None = None,
+    ) -> tuple[dict[str, Any], str]:
+        sha = hashlib.sha256(
+            case_io.signed_text(item_doc, "finding", 3).encode("utf-8")
+        ).hexdigest()
+        body: dict[str, Any] = {
+            "v": 5,
+            "view": 3,
+            "seq": seq,
+            "prev": prev_h,
+            "case_id": "INC-T5-RET",
+            "item_id": item_doc["id"],
+            "type": "finding",
+            "decision": "approve",
+            "status_after": "APPROVED",
+            "content_sha256": sha,
+            "examiner": "alice",
+            "at": at_ts,
+            "public_key": _pub_b64(priv),
+            "checks": {"result": "not-applicable", "items": []},
+        }
+        if seq == 1:
+            body["genesis"] = {"legacy_sha256": None, "legacy_bytes": 0}
+        if supersedes:
+            body["supersedes"] = supersedes
+        if prior_chains:
+            body["prior_chains"] = prior_chains
+        sig = keys.b64(priv.sign(ledger.canonical(body)))
+        return {**body, "sig": sig}, ledger.body_hash(body)
+
+    gen = ledger.genesis_prev("INC-T5-RET")
+    l1, h1 = _sign_line(k1, 1, gen, f1, AT)
+    cid1 = ledger.chain_id(ledger.body_of(l1))
+    l2, _h2 = _sign_line(
+        k2,
+        1,
+        gen,
+        f2,
+        AT2,
+        supersedes=[_fp(k1)],
+        prior_chains=[{"chain_id": cid1, "head_seq": 1, "head_hash": h1}],
+    )
+    cid2 = ledger.chain_id(ledger.body_of(l2))
+    # Attacker appends seq 2 with retired K1 onto Chain 1 after K2 superseded K1
+    l1_forged, _ = _sign_line(k1, 2, h1, f_evil, AT3)
+    (cdir / "ledger" / "chains" / f"{cid1}.jsonl").write_bytes(
+        ledger.canonical(l1) + b"\n" + ledger.canonical(l1_forged) + b"\n"
+    )
+    (cdir / "ledger" / "chains" / f"{cid2}.jsonl").write_bytes(
+        ledger.canonical(l2) + b"\n"
+    )
+    vpath = standalone_verifier.write_standalone_verifier(cdir / "vhir-verify.py")
+
+    proc_ret = subprocess.run(
+        [sys.executable, "-I", "-B", str(vpath), str(cdir), "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_ret.returncode == 2
+    codes = {f["code"] for f in json.loads(proc_ret.stdout)["failures"]}
+    assert "RETIRED_KEY_USE" in codes
+
+    # Valid case without retired reuse passes --full-hash, then fails when folder member tampered
+    case_io.save_findings(cdir, [f1, f2])
+    (cdir / "ledger" / "chains" / f"{cid1}.jsonl").write_bytes(
+        ledger.canonical(l1) + b"\n"
+    )
+    proc_ok = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            str(vpath),
+            str(cdir),
+            "--full-hash",
+            "--expect-key",
+            f"alice={_fp(k1)}",
+            "--expect-key",
+            f"alice={_fp(k2)}",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_ok.returncode == 0, proc_ok.stdout + proc_ok.stderr
+
+    hive.chmod(0o644)
+    hive.write_bytes(b"TAMPERED_REGISTRY_HIVE_DATA")
+    proc_tamper = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            str(vpath),
+            str(cdir),
+            "--full-hash",
+            "--expect-key",
+            f"alice={_fp(k1)}",
+            "--expect-key",
+            f"alice={_fp(k2)}",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_tamper.returncode == 2
+    tamper_codes = {f["code"] for f in json.loads(proc_tamper.stdout)["failures"]}
+    assert "EVIDENCE_HASH_MISMATCH" in tamper_codes
+
+
+def test_rfc3161_anchor_binding_rollback_tampered_heads_and_malformed_types(
+    signed_case: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ca_holder: dict[str, Path] = {}
+
+    def _fake_request_ts(
+        imprint: bytes,
+        tsa_url: str,
+        *,
+        ca_cert: Path | str | None = None,
+        timeout: float = 10.0,
+    ) -> tuple[bytes, dict[str, Any]]:
+        der_req, nonce = rfc3161.build_timestamp_req(imprint)
+        der_resp, ca_pem, _ = _build_local_tsa_response(der_req)
+        ca_file = tmp_path / "local_tsa_ca.pem"
+        ca_file.write_bytes(ca_pem)
+        ca_holder["ca"] = ca_file
+        info = rfc3161.verify_timestamp_resp(der_resp, imprint, nonce, ca_cert=ca_file)
+        return der_resp, info
+
+    monkeypatch.setattr(rfc3161, "request_timestamp_token", _fake_request_ts)
+    rec = rfc3161.create_head_anchor_receipt(
+        signed_case, tsa_url="https://tsa.example.test/tsr", persist_in_case=True
+    )
+    ca_file = ca_holder["ca"]
+    assert rfc3161.verify_head_anchor_receipt(rec, ca_cert=ca_file)
+
+    # BUG-C3-03: mutated receipt["heads"] or empty rfc3161_timestamps on mode=="rfc3161"
+    bad_heads = {
+        **rec,
+        "heads": [{**rec["heads"][0], "hash": "0" * 64}],
+    }
+    with pytest.raises(rfc3161.TimestampError, match="heads do not match"):
+        rfc3161.verify_head_anchor_receipt(bad_heads, ca_cert=ca_file)
+
+    with pytest.raises(rfc3161.TimestampError, match="empty"):
+        rfc3161.verify_head_anchor_receipt(
+            {**rec, "rfc3161_timestamps": []}, ca_cert=ca_file
+        )
+
+    # BUG-C3-05: malformed non-iterable / bad-type fields raise TimestampError -> TSA_INVALID
+    anchors_log = signed_case / "ledger" / "anchors.jsonl"
+    orig_anchors = anchors_log.read_text(encoding="utf-8")
+    anchors_log.write_text(
+        '{"domain": "vhir-ledger-anchor-v1", "rfc3161_timestamps": 12345}\n',
+        encoding="utf-8",
+    )
+    vres_bad_type = verify_case(signed_case)
+    assert vres_bad_type.exit_code == 2
+    assert any(code == "TSA_INVALID" for code, _ in vres_bad_type.failures)
+
+    # BUG-C3-04: rolling back ledger chain below anchored head_seq must fail TSA_INVALID
+    monkeypatch.setattr(
+        rfc3161,
+        "verify_timestamp_resp",
+        lambda der, imp, nonce, ca_cert=None, _orig=rfc3161.verify_timestamp_resp: (
+            _orig(der, imp, nonce, ca_cert=ca_file)
+        ),
+    )
+    anchors_log.write_text(orig_anchors, encoding="utf-8")
+    assert verify_case(signed_case).exit_code == 0
+
+    box_chain = ledger.LEDGER_DIR / "INC-2026-V5.jsonl"
+    chain_lines = box_chain.read_bytes().splitlines()
+    assert len(chain_lines) >= 2
+    box_chain.write_bytes(chain_lines[0] + b"\n")
+    vres_rollback = verify_case(signed_case)
+    assert vres_rollback.exit_code == 2
+    assert any(code == "TSA_INVALID" for code, _ in vres_rollback.failures)
+
+
+def test_peer_attestation_lifecycle_reapproval_unanchored_and_orphan_attest(
+    signed_case: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    enrol("bob")
+    ident_alice = {"examiner": "alice", "analyst": "alice", "os_user": "alice"}
+    ident_bob = {"examiner": "bob", "analyst": "bob", "os_user": "bob"}
+    from vhir_cli.commands import reject as reject_cmd
+
+    monkeypatch.setenv("VHIR_EXAMINER", "bob")
+    approve_cmd.cmd_attest_peer(
+        Namespace(
+            case=None,
+            ids=["F-alice-001"],
+            item=None,
+            all=False,
+            reason="Initial peer review",
+            show_signed=False,
+            full_hash=False,
+            tsa_url=None,
+            tsa_ca_cert=None,
+            anchor_out=None,
+        ),
+        ident_bob,
+    )
+    assert verify_case(signed_case).exit_code == 0
+
+    # BUG-C2-02: legitimate reject -> edit -> re-approve supersedes older peer co-signature
+    monkeypatch.setenv("VHIR_EXAMINER", "alice")
+    reject_cmd.cmd_reject(
+        Namespace(
+            case=None,
+            ids=["F-alice-001"],
+            item=None,
+            reason="Refine interpretation with new telemetry",
+            full_hash=False,
+            tsa_url=None,
+            tsa_ca_cert=None,
+            anchor_out=None,
+        ),
+        ident_alice,
+    )
+    findings = case_io.load_findings(signed_case)
+    for f in findings:
+        if f["id"] == "F-alice-001":
+            f["status"] = "DRAFT"
+            f["interpretation"] = "Updated interpretation after new telemetry"
+    case_io.save_findings(signed_case, findings)
+    approve_cmd.cmd_approve(
+        Namespace(
+            case=None,
+            ids=["F-alice-001"],
+            item=None,
+            all=False,
+            note=None,
+            override=False,
+            reason=None,
+            reattest=False,
+            review=False,
+            show_signed=False,
+            full_hash=False,
+            tsa_url=None,
+            tsa_ca_cert=None,
+            anchor_out=None,
+        ),
+        ident_alice,
+    )
+    vres_reapp = verify_case(signed_case)
+    assert vres_reapp.exit_code == 0
+    v_f1 = next(v for v in vres_reapp.items if v.item_id == "F-alice-001")
+    assert v_f1.status == "VALID"
+    assert "peer-attested by bob" not in (v_f1.label or "")
+
+    copied = case_copies.write_case_copies("INC-2026-V5", signed_case)
+    vpath = signed_case / "ledger" / "vhir-verify.py"
+    pin_args = [
+        arg
+        for k in copied["keys"]
+        for arg in ("--expect-key", f"{k['examiner']}={k['fingerprint']}")
+    ]
+    proc_reapp = subprocess.run(
+        [sys.executable, "-I", "-B", str(vpath), str(signed_case), *pin_args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_reapp.returncode == 0, proc_reapp.stdout + proc_reapp.stderr
+
+    # BUG-C2-01: unanchored forged peer co-signature downgrades to UNANCHORED (exit 3)
+    mallory_key = ed25519.Ed25519PrivateKey.generate()
+    cur_f1 = next(
+        f for f in case_io.load_findings(signed_case) if f["id"] == "F-alice-001"
+    )
+    cur_snap = case_io.signed_text(cur_f1, "finding", 3)
+    mal_body: dict[str, Any] = {
+        "v": 5,
+        "view": 3,
+        "vhir_version": __version__,
+        "seq": 1,
+        "prev": ledger.genesis_prev("INC-2026-V5"),
+        "case_id": "INC-2026-V5",
+        "item_id": "F-alice-001",
+        "type": "finding",
+        "decision": "attest",
+        "status_after": "APPROVED",
+        "coupled_from": None,
+        "content_sha256": hashlib.sha256(cur_snap.encode("utf-8")).hexdigest(),
+        "content_snapshot": cur_snap,
+        "examiner": "mallory",
+        "at": AT3,
+        "mode": "cli",
+        "public_key": _pub_b64(mallory_key),
+        "checks": {"result": "not-applicable", "items": []},
+        "genesis": {
+            "legacy_sha256": hashlib.sha256(b"").hexdigest(),
+            "legacy_bytes": 0,
+        },
+    }
+    mal_cid = ledger.chain_id(mal_body)
+    mal_path = signed_case / "ledger" / "chains" / f"{mal_cid}.jsonl"
+    mal_path.write_bytes(
+        ledger.canonical(
+            {**mal_body, "sig": keys.b64(mallory_key.sign(ledger.canonical(mal_body)))}
+        )
+        + b"\n"
+    )
+    vres_mal = verify_case(
+        signed_case,
+        expect_keys=[
+            parse_pin(f"{k['examiner']}={k['fingerprint']}") for k in copied["keys"]
+        ],
+    )
+    assert vres_mal.exit_code == 3
+    v_mal = next(v for v in vres_mal.items if v.item_id == "F-alice-001")
+    assert v_mal.status == "UNANCHORED"
+    assert "mallory" not in (v_mal.label or "")
+
+    proc_mal = subprocess.run(
+        [sys.executable, "-I", "-B", str(vpath), str(signed_case), *pin_args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_mal.returncode == 3
+
+    # BUG-C2-03: orphan attest line with zero primary approval lines -> APPROVED_NO_LINE (exit 2)
+    mal_path.unlink()
+    f_orphan = {
+        "id": "F-ONLY-ATTEST",
+        "status": "APPROVED",
+        "title": "Orphan attest finding",
+        "observation": "obs",
+        "interpretation": "interp",
+        "confidence": "HIGH",
+        "approved_by": "mallory",
+        "approved_at": AT3,
+    }
+    case_io.save_findings(signed_case, [*case_io.load_findings(signed_case), f_orphan])
+    orphan_snap = case_io.signed_text(f_orphan, "finding", 3)
+    orphan_body = {
+        **mal_body,
+        "item_id": "F-ONLY-ATTEST",
+        "content_sha256": hashlib.sha256(orphan_snap.encode("utf-8")).hexdigest(),
+        "content_snapshot": orphan_snap,
+    }
+    orphan_cid = ledger.chain_id(orphan_body)
+    (signed_case / "ledger" / "chains" / f"{orphan_cid}.jsonl").write_bytes(
+        ledger.canonical(
+            {
+                **orphan_body,
+                "sig": keys.b64(mallory_key.sign(ledger.canonical(orphan_body))),
+            }
+        )
+        + b"\n"
+    )
+    vres_orphan = verify_case(signed_case)
+    assert vres_orphan.exit_code == 2
+    v_orp = next(v for v in vres_orphan.items if v.item_id == "F-ONLY-ATTEST")
+    assert v_orp.status == "APPROVED_NO_LINE"
+
+    proc_orp = subprocess.run(
+        [sys.executable, "-I", "-B", str(vpath), str(signed_case), "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_orp.returncode == 2
+    assert any(
+        f["code"] == "APPROVED_NO_LINE" for f in json.loads(proc_orp.stdout)["failures"]
+    )
+
+
+def test_case_copies_0444_legacy_0_6_case_id_approved_at_and_ledger_jcs_export(
+    signed_case: Path, tmp_path: Path
+) -> None:
+    # REV1-4: ledger.jcs_canonicalize re-export
+    assert ledger.jcs_canonicalize({"b": 1, "a": -0.0}) == b'{"a":0,"b":1}'
+
+    # REV1-3: portable ledger copies under case_dir/ledger/ are 0o444 read-only
+    case_copies.write_case_copies("INC-2026-V5", signed_case)
+    assert stat.S_IMODE((signed_case / "ledger" / "keys.json").stat().st_mode) == 0o444
+    for ch_copy in (signed_case / "ledger" / "chains").glob("*.jsonl"):
+        assert stat.S_IMODE(ch_copy.stat().st_mode) == 0o444
+
+    # REV1-3: unsigned 0.6 verification.jsonl rejects wrong case_id and wrong approved_at
+    leg_case = tmp_path / "cases" / "INC-LEGACY-06"
+    leg_case.mkdir(parents=True)
+    (leg_case / "CASE.yaml").write_text(
+        "case_id: INC-LEGACY-06\nstatus: open\n", encoding="utf-8"
+    )
+    f_leg = {
+        "id": "F-leg-001",
+        "status": "APPROVED",
+        "title": "Legacy 0.6 finding",
+        "observation": "obs",
+        "interpretation": "int",
+        "confidence": "HIGH",
+        "approved_by": "alice",
+        "approved_at": AT,
+    }
+    case_io.save_findings(leg_case, [f_leg])
+    (leg_case / "timeline.json").write_text("[]", encoding="utf-8")
+    snap_str = case_io.signed_text(f_leg, "finding", 0)
+
+    # Mismatched case_id on 0.6 record -> ignored -> APPROVED_NO_LINE
+    (leg_case / "verification.jsonl").write_text(
+        json.dumps(
+            {
+                "case_id": "OTHER-CASE",
+                "finding_id": "F-leg-001",
+                "approved_by": "alice",
+                "approved_at": AT,
+                "content_snapshot": snap_str,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    r_wrong_case = verify_case(leg_case)
+    assert r_wrong_case.exit_code == 2
+    assert r_wrong_case.items[0].status == "APPROVED_NO_LINE"
+
+    # Matching case_id but mismatched approved_at -> ALTERED_AFTER_APPROVAL
+    (leg_case / "verification.jsonl").write_text(
+        json.dumps(
+            {
+                "case_id": "INC-LEGACY-06",
+                "finding_id": "F-leg-001",
+                "approved_by": "alice",
+                "approved_at": AT2,
+                "content_snapshot": snap_str,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    r_wrong_at = verify_case(leg_case)
+    assert r_wrong_at.exit_code == 2
+    assert r_wrong_at.items[0].status == "ALTERED_AFTER_APPROVAL"
+
+    # Matching case_id and approved_at -> APPROVED_UNDER_0_6
+    (leg_case / "verification.jsonl").write_text(
+        json.dumps(
+            {
+                "case_id": "INC-LEGACY-06",
+                "finding_id": "F-leg-001",
+                "approved_by": "alice",
+                "approved_at": AT,
+                "content_snapshot": snap_str,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    r_ok = verify_case(leg_case)
+    assert r_ok.exit_code == 0
+    assert r_ok.items[0].status == "APPROVED_UNDER_0_6"

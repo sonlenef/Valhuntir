@@ -404,7 +404,18 @@ def get_case_dir(case_id: str | None = None) -> Path:
     # Check ~/.vhir/active_case pointer (absolute path or legacy bare ID)
     active_file = Path.home() / ".vhir" / "active_case"
     if active_file.exists():
-        content = active_file.read_text().strip()
+        try:
+            content = read_regular(active_file).decode("utf-8").strip()
+        except UnicodeDecodeError:
+            raise CaseError(
+                f"Active case file {active_file} is not UTF-8 text; run 'vhir case activate <case_id>'."
+            ) from None
+        except OSError as e:
+            raise CaseError(
+                f"Cannot read active case file {active_file}: {e}"
+            ) from None
+        if not content:
+            raise CaseError("No active case. Use --case <id> or set VHIR_CASE_DIR.")
         if os.path.isabs(content):
             case_dir = Path(content)
         else:
@@ -453,7 +464,8 @@ def load_case_meta(case_dir: Path) -> dict:
         return {}
     try:
         with open(meta_file, encoding="utf-8") as f:
-            return yaml.safe_load(f) or {}
+            loaded = yaml.safe_load(f)
+            return loaded if isinstance(loaded, dict) else {}
     except UnicodeDecodeError:
         raise not_text(meta_file) from None
     except (yaml.YAMLError, OSError):
@@ -469,8 +481,8 @@ def check_case_file_integrity(case_dir: Path, filename: str) -> None:
     if not path.exists():
         return
     try:
-        raw = path.read_text().strip()
-    except OSError as e:
+        raw = path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError) as e:
         print(f"ERROR: Cannot read {filename}: {e}", file=sys.stderr)
         sys.exit(1)
     if not raw or raw == "[]":
@@ -492,8 +504,11 @@ def load_findings(case_dir: Path) -> list[dict]:
     if not findings_file.exists():
         return []
     try:
-        return json.loads(read_regular(findings_file).decode())
-    except json.JSONDecodeError as e:
+        data = json.loads(read_regular(findings_file).decode("utf-8"))
+        return (
+            [i for i in data if isinstance(i, dict)] if isinstance(data, list) else []
+        )
+    except (json.JSONDecodeError, UnicodeDecodeError) as e:
         print(f"WARNING: Corrupt findings.json ({findings_file}): {e}", file=sys.stderr)
         return []
 
@@ -512,8 +527,11 @@ def load_timeline(case_dir: Path) -> list[dict]:
     if not timeline_file.exists():
         return []
     try:
-        return json.loads(read_regular(timeline_file).decode())
-    except json.JSONDecodeError as e:
+        data = json.loads(read_regular(timeline_file).decode("utf-8"))
+        return (
+            [i for i in data if isinstance(i, dict)] if isinstance(data, list) else []
+        )
+    except (json.JSONDecodeError, UnicodeDecodeError) as e:
         print(f"WARNING: Corrupt timeline.json ({timeline_file}): {e}", file=sys.stderr)
         return []
 
@@ -533,10 +551,36 @@ def load_todos(case_dir: Path) -> list[dict]:
         return []
     try:
         data = json.loads(read_regular(todos_file).decode("utf-8"))
-        return data if isinstance(data, list) else []
+        return (
+            [i for i in data if isinstance(i, dict)] if isinstance(data, list) else []
+        )
     except (json.JSONDecodeError, UnicodeDecodeError) as e:
         print(f"WARNING: Corrupt todos.json ({todos_file}): {e}", file=sys.stderr)
         return []
+
+
+def load_todos_strict(case_dir: Path) -> list[dict]:
+    """Load and validate `todos.json` for CLI display/status commands, raising
+    `CaseError` on corrupt JSON/UTF-8, non-dict entries, or missing `todo_id`."""
+    rf = read_record_file(Path(case_dir) / "todos.json")
+    if rf.absent:
+        return []
+    if rf.why:
+        raise CaseError(f"todos.json {rf.why}; repair or restore todos.json.")
+    for item in rf.records:
+        tid = item.get("todo_id")
+        if not isinstance(tid, str) or not tid.strip():
+            raise CaseError(
+                "todos.json holds an entry missing a valid 'todo_id'; repair or restore todos.json."
+            )
+        notes = item.get("notes")
+        if notes is not None and (
+            not isinstance(notes, list) or not all(isinstance(n, dict) for n in notes)
+        ):
+            raise CaseError(
+                f"todos.json entry {tid!r} holds malformed 'notes'; repair or restore todos.json."
+            )
+    return rf.records
 
 
 def load_todos_for_mutation(case_dir: Path) -> list[dict]:
@@ -567,8 +611,11 @@ def load_iocs(case_dir: Path) -> list[dict]:
     if not iocs_file.exists():
         return []
     try:
-        return json.loads(read_regular(iocs_file).decode())
-    except json.JSONDecodeError as e:
+        data = json.loads(read_regular(iocs_file).decode("utf-8"))
+        return (
+            [i for i in data if isinstance(i, dict)] if isinstance(data, list) else []
+        )
+    except (json.JSONDecodeError, UnicodeDecodeError) as e:
         print(f"WARNING: Corrupt iocs.json ({iocs_file}): {e}", file=sys.stderr)
         return []
 

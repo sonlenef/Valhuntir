@@ -113,6 +113,27 @@ def gateway_has_wintools() -> bool:
         return False
 
 
+def _read_case_yaml_strict(meta_file: Path) -> dict[str, Any]:
+    """Read and parse `CASE.yaml` strictly, raising `CaseError` on non-UTF-8,
+    invalid YAML syntax, or non-mapping content."""
+    try:
+        raw = case_io.read_regular(meta_file).decode("utf-8")
+    except UnicodeDecodeError:
+        raise case_io.not_text(meta_file) from None
+    except FileNotFoundError:
+        raise CaseError(f"Not a Valhuntir case directory: {meta_file.parent}") from None
+    try:
+        loaded = yaml.safe_load(raw)
+    except yaml.YAMLError as e:
+        problem = one_line(getattr(e, "problem", None) or "YAML syntax error")
+        raise CaseError(f"{meta_file} contains invalid YAML ({problem}).") from None
+    if loaded is None:
+        return {}
+    if not isinstance(loaded, dict):
+        raise CaseError(f"{meta_file} is not a YAML mapping.")
+    return loaded
+
+
 def case_status_data(case_dir: Path | str) -> dict[str, Any]:
     """Return case status as structured data.
 
@@ -124,13 +145,11 @@ def case_status_data(case_dir: Path | str) -> dict[str, Any]:
     if not meta_file.exists():
         raise ValueError(f"Not a Valhuntir case directory: {cdir}")
 
-    with open(meta_file, encoding="utf-8") as f:
-        loaded = yaml.safe_load(f)
-    meta: dict[str, Any] = loaded if isinstance(loaded, dict) else {}
+    meta = _read_case_yaml_strict(meta_file)
 
     findings = case_io.load_findings(cdir)
     timeline = case_io.load_timeline(cdir)
-    todos = case_io.load_todos(cdir)
+    todos = case_io.load_todos_strict(cdir)
 
     draft_f = sum(1 for item in findings if item.get("status") == "DRAFT")
     approved_f = sum(1 for item in findings if item.get("status") == "APPROVED")
@@ -161,16 +180,15 @@ def case_status_data(case_dir: Path | str) -> dict[str, Any]:
 
 def case_status(args: Any, identity: dict[str, Any]) -> None:
     """CLI wrapper — prints formatted case status."""
-    try:
-        case_dir = case_io.get_case_dir(getattr(args, "case", None))
-    except SystemExit:
-        return
+    case_dir = case_io.get_case_dir(getattr(args, "case", None))
 
     try:
         data = case_status_data(case_dir)
+    except CaseError:
+        raise
     except ValueError as e:
-        print(str(e), file=sys.stderr)
-        return
+        print(f"Error: {one_line(str(e))}", file=sys.stderr)
+        sys.exit(1)
 
     print(f"Case: {one_line(data['case_id'])}")
     print(f"  Name:     {one_line(data['name'])}")
@@ -750,6 +768,9 @@ def case_close(
         print(f"Case not found: {case_id}", file=sys.stderr)
         sys.exit(1)
 
+    meta_file = case_dir / "CASE.yaml"
+    _read_case_yaml_strict(meta_file)
+
     try:
         confirm = input(f"Close case {case_id}? [y/N] ")
     except EOFError:
@@ -763,10 +784,7 @@ def case_close(
         print("Cancelled.")
         return
 
-    meta_file = case_dir / "CASE.yaml"
-    with open(meta_file, encoding="utf-8") as f:
-        loaded = yaml.safe_load(f)
-    meta: dict[str, Any] = loaded if isinstance(loaded, dict) else {}
+    meta = _read_case_yaml_strict(meta_file)
 
     # The case's copies of its signed history first: a case is marked closed
     # only once it can be verified on another box.
@@ -861,9 +879,7 @@ def case_reopen(
         sys.exit(1)
 
     meta_file = case_dir / "CASE.yaml"
-    with open(meta_file, encoding="utf-8") as f:
-        loaded = yaml.safe_load(f)
-    meta: dict[str, Any] = loaded if isinstance(loaded, dict) else {}
+    meta = _read_case_yaml_strict(meta_file)
 
     if meta.get("status") != "closed":
         print(
@@ -877,9 +893,7 @@ def case_reopen(
     except ValueError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
-    with open(meta_file, encoding="utf-8") as f:
-        reloaded = yaml.safe_load(f)
-    meta = reloaded if isinstance(reloaded, dict) else {}
+    meta = _read_case_yaml_strict(meta_file)
 
     meta["status"] = "open"
     meta.pop("closed", None)

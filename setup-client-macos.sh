@@ -565,7 +565,7 @@ info "Joining gateway at $SIFT_URL..."
 
 verify_gateway_cert_sha256() {
     local url="$1" raw_pin="$2" pin hostport host port pem der got
-    pin=$(printf '%s' "$raw_pin" | tr -d ':' | tr '[:upper:]' '[:lower:]')
+    pin=$(printf '%s' "$raw_pin" | sed -E 's/^[[:space:]]*([Ss][Hh][Aa]256:)?[[:space:]]*//; s/[[:space:]]*$//' | tr -d ':' | tr '[:upper:]' '[:lower:]')
     if [[ ! "$pin" =~ ^[0-9a-f]{64}$ ]]; then
         err "Invalid --cert-sha256 fingerprint (expected 64 hex characters): $raw_pin"
         exit 1
@@ -1658,6 +1658,8 @@ SETTINGS_CONTENT=$(cat << SETTINGS
       "Edit(~/.claude/agents/**)",
       "Edit(/.claude/skills/**)",
       "Edit(/.claude/agents/**)",
+      "Edit(~/.agents/**)",
+      "Edit(~/.codex/**)",
       "Edit(**/host-observations.jsonl)",
       "Edit(**/host-decisions.jsonl)",
       "Edit(**/host-ops.json)",

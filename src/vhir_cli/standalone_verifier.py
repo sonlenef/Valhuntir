@@ -268,6 +268,24 @@ def _read_regular_bytes(path: Path) -> bytes:
         os.close(fd)
 
 
+def _sha256_evidence_file(path: Path) -> str:
+    flags = os.O_RDONLY | _O_NONBLOCK | _O_CLOEXEC
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{path} is not a regular file")
+        digest = hashlib.sha256()
+        while True:
+            buf = os.read(fd, 1 << 20)
+            if not buf:
+                break
+            digest.update(buf)
+        return digest.hexdigest()
+    finally:
+        os.close(fd)
+
+
 def _no_dup_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for k, v in pairs:
@@ -564,13 +582,19 @@ def verify_target(
             for i, ln in enumerate(clines):
                 known = dict(known)
                 known[cid] = max(known.get(cid, 0), ln["seq"])
-                for ref in ln["obj"].get("prior_chains") or []:
+                b_own = broken_at.get(cid)
+                ln_ok = ln["sig_ok"] and (b_own is None or ln["seq"] < b_own)
+                for ref in (ln["obj"].get("prior_chains") or []) if ln_ok else ():
                     if not isinstance(ref, dict):
                         continue
                     rc = str(ref.get("chain_id") or "")
                     rs = ref.get("head_seq")
                     rh = ref.get("head_hash")
-                    j = seq_idx.get(rc, {}).get(rs) if isinstance(rs, int) else None
+                    j = (
+                        seq_idx.get(rc, {}).get(rs)
+                        if isinstance(rs, int) and not isinstance(rs, bool)
+                        else None
+                    )
                     if j is None:
                         continue
                     target_ln = parsed_chains[rc][j]
@@ -605,12 +629,17 @@ def verify_target(
             if rc not in parsed_chains:
                 failures.append({"code": "CHAIN_MISSING", "message": f"missing referenced chain {rc}"})
             else:
-                j = seq_idx[rc].get(rs) if isinstance(rs, int) else None
+                j = (
+                    seq_idx[rc].get(rs)
+                    if isinstance(rs, int) and not isinstance(rs, bool)
+                    else None
+                )
                 if j is None or parsed_chains[rc][j]["body_hash"] != rh:
                     failures.append({"code": "HEAD_MISMATCH", "message": f"head mismatch on chain {rc} seq {rs}"})
 
     # Pin checks & cross-chain retired key checks
     pinned_names = {p["examiner"] for p in pins}
+    anchor_check = strict_anchors or bool(pins)
 
     def is_pinned(ln: dict[str, Any]) -> bool:
         ex = ln["obj"].get("examiner")
@@ -623,17 +652,48 @@ def verify_target(
             for p in pins
         )
 
+    def is_retired_use(ln: dict[str, Any]) -> bool:
+        ex = ln["obj"].get("examiner")
+        for m in all_lines:
+            if m is ln or m["obj"].get("examiner") != ex or not m["sig_ok"]:
+                continue
+            b_m = broken_at.get(m["chain"])
+            if (b_m is not None and m["seq"] >= b_m) or (
+                ex in pinned_names and not is_pinned(m)
+            ):
+                continue
+            if ln["fp"] in (m["obj"].get("supersedes") or []):
+                if m["chain"] == ln["chain"]:
+                    if m["seq"] < ln["seq"]:
+                        return True
+                elif not precedes(ln, m):
+                    return True
+        return False
+
     for ln in all_lines:
         ex = ln["obj"].get("examiner")
         if ex in pinned_names and not is_pinned(ln):
             failures.append({"code": "KEY_NOT_PINNED", "message": f"{ex} {ln['fp']} not pinned at seq {ln['seq']}"})
-        elif strict_anchors and not is_pinned(ln):
+        elif anchor_check and not is_pinned(ln):
             unanchored.append(f"{ex} {ln['fp']}")
-        for m in all_lines:
-            if m is ln or m["obj"].get("examiner") != ex or not m["sig_ok"]:
-                continue
-            if ln["fp"] in (m["obj"].get("supersedes") or []) and precedes(m, ln):
-                failures.append({"code": "RETIRED_KEY_USE", "message": f"retired key {ln['fp']} used at chain {ln['chain']} seq {ln['seq']}"})
+        if is_retired_use(ln):
+            failures.append({"code": "RETIRED_KEY_USE", "message": f"retired key {ln['fp']} used at chain {ln['chain']} seq {ln['seq']}"})
+
+    keys_of: dict[str, set[str]] = {}
+    for ln in all_lines:
+        ex_k = str(ln["obj"].get("examiner") or "")
+        keys_of.setdefault(ex_k, set()).add(ln["fp"])
+    for ex_k, fps in sorted(keys_of.items()):
+        if len(fps) < 2:
+            continue
+        pinned_fps = {p["fp"] for p in pins if p["examiner"] == ex_k}
+        if not all(fp in pinned_fps for fp in fps):
+            failures.append(
+                {
+                    "code": "KEY_CHANGED",
+                    "message": f"{ex_k} signed with {len(fps)} distinct keys without pins covering all of them",
+                }
+            )
 
     # Group lines by item_id
     by_item: dict[str, list[dict[str, Any]]] = {}
@@ -648,10 +708,8 @@ def verify_target(
     for iid, (kind, item) in sorted(items_by_id.items()):
         status = str(item.get("status") or "DRAFT")
         mine = by_item.get(iid, [])
-        if mine:
-            # Exclude peer co-sign lines (`decision == "attest"`) when picking primary state line,
-            # while still verifying every `"attest"` line's content_sha256 & signature!
-            state_lines = [m for m in mine if m["obj"].get("decision") != "attest"] or mine
+        state_lines = [m for m in mine if m["obj"].get("decision") != "attest"]
+        if state_lines:
             last_per_chain: dict[str, dict[str, Any]] = {}
             for m in state_lines:
                 if m["chain"] not in last_per_chain or m["seq"] > last_per_chain[m["chain"]]["seq"]:
@@ -708,16 +766,59 @@ def verify_target(
                     failures.append({"code": "ALTERED_AFTER_APPROVAL", "message": f"{iid} approval stamp altered"})
                     item_verdicts.append({"id": iid, "status": "ALTERED_AFTER_APPROVAL"})
                     continue
-            # Also verify any peer co-signatures on `iid` match current content snapshot
-            for att_ln in [m for m in mine if m["obj"].get("decision") == "attest"]:
-                att_vw = int(att_ln["obj"].get("view", 3))
-                att_sha = hashlib.sha256(_signed_text(item, kind, att_vw).encode("utf-8")).hexdigest()
-                if status == "APPROVED" and att_sha != att_ln["obj"].get("content_sha256"):
-                    failures.append({"code": "ALTERED_AFTER_APPROVAL", "message": f"{iid} altered after peer co-signature"})
-            item_verdicts.append({"id": iid, "status": "VALID", "examiner": o.get("examiner"), "fingerprint": chosen["fp"]})
+            # Verify active (non-superseded) peer co-signatures on `iid`
+            peer_failed = False
+            peer_unanchored = False
+            peer_attestors: list[str] = []
+            if status == "APPROVED":
+                for att_ln in [m for m in mine if m["obj"].get("decision") == "attest"]:
+                    b_att = broken_at.get(att_ln["chain"])
+                    if (
+                        not att_ln["sig_ok"]
+                        or (b_att is not None and b_att <= att_ln["seq"])
+                        or is_retired_use(att_ln)
+                    ):
+                        continue
+                    att_vw = int(att_ln["obj"].get("view", 3))
+                    att_sha = hashlib.sha256(_signed_text(item, kind, att_vw).encode("utf-8")).hexdigest()
+                    if precedes(att_ln, chosen) and att_sha != att_ln["obj"].get("content_sha256"):
+                        continue
+                    if att_sha != att_ln["obj"].get("content_sha256"):
+                        failures.append({"code": "ALTERED_AFTER_APPROVAL", "message": f"{iid} altered after peer co-signature"})
+                        item_verdicts.append({"id": iid, "status": "ALTERED_AFTER_APPROVAL"})
+                        peer_failed = True
+                        break
+                    ex_peer = str(att_ln["obj"].get("examiner") or "?")
+                    if ex_peer in pinned_names and not is_pinned(att_ln):
+                        peer_failed = True
+                        item_verdicts.append({"id": iid, "status": "KEY_NOT_PINNED"})
+                        break
+                    if anchor_check and not is_pinned(att_ln):
+                        peer_unanchored = True
+                    elif ex_peer not in peer_attestors:
+                        peer_attestors.append(ex_peer)
+            if peer_failed:
+                continue
+            iv_status = (
+                "UNANCHORED"
+                if (peer_unanchored or (anchor_check and not is_pinned(chosen)))
+                else "VALID"
+            )
+            verdict_entry: dict[str, Any] = {
+                "id": iid,
+                "status": iv_status,
+                "examiner": o.get("examiner"),
+                "fingerprint": chosen["fp"],
+            }
+            if peer_attestors and iv_status == "VALID":
+                verdict_entry["peer_attested_by"] = peer_attestors
+            item_verdicts.append(verdict_entry)
         elif status == "APPROVED":
             failures.append({"code": "APPROVED_NO_LINE", "message": f"{iid} is APPROVED with no signed ledger line"})
             item_verdicts.append({"id": iid, "status": "APPROVED_NO_LINE"})
+        elif mine:
+            failures.append({"code": "UNSIGNED_STATUS", "message": f"{iid} has peer co-signature without primary signed line"})
+            item_verdicts.append({"id": iid, "status": "UNSIGNED_STATUS"})
 
     if any(it[1].get("status") == "APPROVED" for it in items_by_id.values()) and not parsed_chains:
         failures.append({"code": "LEDGER_MISSING", "message": "APPROVED items present with no signed ledger chains"})
@@ -753,8 +854,95 @@ def verify_target(
             except Exception as e:
                 failures.append({"code": "EVIDENCE_UNREADABLE", "message": str(e)})
                 ev_entries = []
+            case_base = target.resolve()
             for ev in ev_entries:
-                if not isinstance(ev, dict) or ev.get("kind") == "folder":
+                if not isinstance(ev, dict):
+                    continue
+                if ev.get("kind") == "folder":
+                    mrel_raw = ev.get("manifest_path")
+                    msha_exp = ev.get("manifest_sha256")
+                    if (
+                        not isinstance(mrel_raw, str)
+                        or not mrel_raw
+                        or not isinstance(msha_exp, str)
+                        or not msha_exp
+                    ):
+                        failures.append({"code": "EVIDENCE_HASH_MISMATCH", "message": f"folder {ev.get('path')}: missing manifest metadata"})
+                        continue
+                    mrel = Path(mrel_raw)
+                    if mrel.is_absolute() or ".." in mrel.parts:
+                        failures.append({"code": "EVIDENCE_HASH_MISMATCH", "message": f"folder {ev.get('path')}: unsafe manifest_path"})
+                        continue
+                    cur_p = target
+                    bad_link = False
+                    for part in mrel.parts:
+                        cur_p = cur_p / part
+                        if os.path.islink(cur_p):
+                            bad_link = True
+                            break
+                    mfile = target / mrel
+                    try:
+                        mres = mfile.resolve(strict=False)
+                    except Exception:
+                        bad_link = True
+                        mres = case_base
+                    if bad_link or mres == case_base or not mres.is_relative_to(case_base):
+                        failures.append({"code": "EVIDENCE_HASH_MISMATCH", "message": f"folder {ev.get('path')}: manifest out of bounds"})
+                        continue
+                    try:
+                        mbytes = _read_regular_bytes(mfile)
+                        msha_act = hashlib.sha256(mbytes).hexdigest()
+                        if msha_act != msha_exp:
+                            failures.append({"code": "EVIDENCE_HASH_MISMATCH", "message": f"{mfile}: manifest SHA-256 mismatch"})
+                            continue
+                        mdoc = _strict_json_loads(mbytes.decode("utf-8"))
+                        mrows = mdoc.get("files") if isinstance(mdoc, dict) else None
+                        if not isinstance(mrows, list):
+                            raise ValueError("manifest files is not a list")
+                    except Exception as e:
+                        failures.append({"code": "EVIDENCE_HASH_MISMATCH", "message": f"{mrel_raw}: {e}"})
+                        continue
+                    folder_raw = ev.get("path")
+                    folder_root: Path | None = None
+                    if isinstance(folder_raw, str) and folder_raw:
+                        fp_cand = Path(folder_raw)
+                        if not fp_cand.is_absolute():
+                            fp_cand = target / fp_cand
+                        elif not fp_cand.exists() and (target / "evidence" / fp_cand.name).exists():
+                            fp_cand = target / "evidence" / fp_cand.name
+                        try:
+                            folder_root = fp_cand.resolve(strict=False)
+                        except Exception:
+                            folder_root = None
+                    for row in mrows:
+                        if not isinstance(row, dict):
+                            failures.append({"code": "EVIDENCE_HASH_MISMATCH", "message": f"{mrel_raw}: non-object row"})
+                            continue
+                        rpath = row.get("path")
+                        rsha = row.get("sha256")
+                        if (
+                            not isinstance(rpath, str)
+                            or not rpath
+                            or Path(rpath).is_absolute()
+                            or not isinstance(rsha, str)
+                            or not rsha
+                        ):
+                            failures.append({"code": "EVIDENCE_HASH_MISMATCH", "message": f"{mrel_raw}: invalid row {rpath!r}"})
+                            continue
+                        member = case_base / rpath
+                        try:
+                            m_resolved = member.resolve(strict=False)
+                            in_bounds = m_resolved.is_relative_to(case_base) or (
+                                folder_root is not None
+                                and (m_resolved == folder_root or m_resolved.is_relative_to(folder_root))
+                            )
+                            if not in_bounds:
+                                raise ValueError("member path escapes case and folder root")
+                            actual_msha = _sha256_evidence_file(member)
+                            if actual_msha != rsha:
+                                failures.append({"code": "EVIDENCE_HASH_MISMATCH", "message": f"{member}: expected {rsha}, got {actual_msha}"})
+                        except Exception as e:
+                            failures.append({"code": "EVIDENCE_HASH_MISMATCH", "message": f"{rpath}: {e}"})
                     continue
                 expected_sha = str(ev.get("sha256") or "")
                 raw_p = str(ev.get("path") or "")
@@ -768,7 +956,7 @@ def verify_target(
                     if rel_cand.exists():
                         cand = rel_cand
                 try:
-                    actual_sha = hashlib.sha256(_read_regular_bytes(cand)).hexdigest()
+                    actual_sha = _sha256_evidence_file(cand)
                     if actual_sha != expected_sha:
                         failures.append(
                             {

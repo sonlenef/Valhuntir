@@ -14,8 +14,8 @@ from vhir_cli.case_io import (
     CaseError,
     case_id_of,
     get_case_dir,
-    load_todos,
     load_todos_for_mutation,
+    load_todos_strict,
     save_todos,
 )
 from vhir_cli.display import display_safe, one_line
@@ -51,7 +51,7 @@ def cmd_todo(args, identity: dict) -> None:
 
 def _todo_list(case_dir, args) -> None:
     """List TODOs, optionally filtered."""
-    todos = load_todos(case_dir)
+    todos = load_todos_strict(case_dir)
     show_all = getattr(args, "all", False)
     assignee_filter = getattr(args, "assignee", "")
 
@@ -69,7 +69,7 @@ def _todo_list(case_dir, args) -> None:
     print("-" * 80)
     for t in todos:
         t = display_safe(t)  # for printing inline
-        todo_id = t["todo_id"]
+        todo_id = t.get("todo_id", "(invalid)")
         status = t.get("status", "open")
         priority = t.get("priority", "medium")
         assignee = t.get("assignee", "") or "-"

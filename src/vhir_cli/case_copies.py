@@ -47,7 +47,7 @@ def _now() -> str:
 def _write(path: Path, data: bytes) -> None:
     from vhir_cli.atomic_io import atomic_write_bytes
 
-    atomic_write_bytes(path, data, mode=0o644)
+    atomic_write_bytes(path, data, mode=0o444)
 
 
 def add_copy(path: Path, data: bytes, own: bool = False) -> tuple[str, Path]:

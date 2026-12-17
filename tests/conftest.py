@@ -105,6 +105,7 @@ def _scrub_host_env(monkeypatch):
         "VHIR_CASES_DIR",
         "VHIR_ACTIVE_CASE",
         "VHIR_GATEWAY_CERT_SHA256",
+        "VHIR_SNAPSHOTS_DIR",
     ):
         monkeypatch.delenv(var, raising=False)
 
@@ -113,8 +114,8 @@ def _scrub_host_env(monkeypatch):
 def _isolate_var_lib_vhir(tmp_path_factory, monkeypatch):
     import getpass
 
-    from vhir_cli import approval_auth, keys, ledger, verification
-    from vhir_cli.commands import backup, update
+    from vhir_cli import approval_auth, keys, ledger, rfc3161, verification
+    from vhir_cli.commands import backup, client_setup, update
 
     root = tmp_path_factory.mktemp("var_lib_vhir")
     for mod, name, sub in (
@@ -122,11 +123,15 @@ def _isolate_var_lib_vhir(tmp_path_factory, monkeypatch):
         (approval_auth, "_PASSWORDS_DIR", "passwords"),
         (keys, "KEYS_DIR", "keys"),
         (ledger, "LEDGER_DIR", "ledger"),
+        (rfc3161, "LEDGER_DIR", "ledger"),
         (backup, "VERIFICATION_DIR", "verification"),  # imported by name
         (backup, "_PASSWORDS_DIR", "passwords"),
         (backup, "_SNAPSHOTS_DIR", "snapshots"),
+        (update, "_PASSWORDS_DIR", "passwords"),
+        (update, "_PINS_DIR", "pins"),
     ):
         monkeypatch.setattr(mod, name, root / sub)
+    monkeypatch.setattr(client_setup, "SIGNING_DIRS", (root / "keys", root / "ledger"))
     # the installer makes both: the case lock lives in ledger/, and signing
     # checks for both before any prompt
     (root / "ledger").mkdir(mode=0o700)
@@ -138,7 +143,6 @@ def _isolate_var_lib_vhir(tmp_path_factory, monkeypatch):
     except Exception:
         pass
     monkeypatch.setattr(update, "_LINGER_DIR", linger_dir)
-    monkeypatch.setattr(update, "_ensure_password_dir", lambda: None)
 
 
 _HOME = Path.home()
@@ -193,11 +197,12 @@ def data_installed(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _no_codex_version_note(monkeypatch):
-    """No test runs the host's `codex --version`: client setup's version note
-    is a no-op. tests/test_codex_version_note.py restores it with a stand-in."""
+    """No test runs the host's `codex --version` or `claude --version`:
+    client setup's version notes are no-ops unless explicitly restored."""
     from vhir_cli.commands import client_setup
 
     monkeypatch.setattr(client_setup, "_codex_version_note", lambda: None)
+    monkeypatch.setattr(client_setup, "_claude_version_note", lambda *a, **k: None)
 
 
 @pytest.fixture(autouse=True)

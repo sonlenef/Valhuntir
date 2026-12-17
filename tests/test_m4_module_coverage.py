@@ -963,6 +963,7 @@ def test_cases_lifecycle_cli_edges_init_close_reopen_and_new_identity(
         (created_dirs[0] / "CASE.yaml").read_text(encoding="utf-8"),
         encoding="utf-8",
     )
+    pytest.importorskip("sift_common")
     cases.case_new_identity(
         argparse.Namespace(case_id=copied_id, cases_dir=str(cases_root))
     )
@@ -1687,6 +1688,7 @@ def test_join_apply_static_ip_netplan_cgnat_and_backup_opensearch_helpers(
     assert backup_cmd._parse_size("128") == 128
     assert backup_cmd._parse_size("bogus") == 0
 
+    pytest.importorskip("opensearch_mcp")
     import opensearch_mcp.client
     import opensearch_mcp.paths
 

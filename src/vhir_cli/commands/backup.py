@@ -29,6 +29,7 @@ from vhir_cli._platform import (
     O_NONBLOCK,
     is_reparse_or_symlink,
     lock_ex,
+    uid_gid_strings,
     unlock,
 )
 from vhir_cli.atomic_io import atomic_write_text, sha256_regular_file
@@ -50,8 +51,33 @@ _SNAPSHOTS_HOME = (
     "/var/lib/vhir/snapshots"  # what docker-compose.yml binds for OpenSearch
 )
 # an empty VHIR_SNAPSHOTS_DIR is unset, never the current folder
-_SNAPSHOTS_DIR = Path(os.environ.get("VHIR_SNAPSHOTS_DIR") or _SNAPSHOTS_HOME)
+_ENV_SNAPSHOTS_DIR = os.environ.get("VHIR_SNAPSHOTS_DIR") or ""
+_SNAPSHOTS_DIR = Path(_ENV_SNAPSHOTS_DIR or _SNAPSHOTS_HOME)
 _OPENSEARCH_UID = 1000  # the user OpenSearch runs as in its container
+
+
+def _read_regular_utf8(path: Path, *, max_bytes: int = 64 * 1024 * 1024) -> str:
+    """Read a regular non-symlink UTF-8 control file without blocking on FIFOs."""
+    if is_reparse_or_symlink(path):
+        raise ValueError(f"{path} is a symbolic link")
+    fd = os.open(path, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{path} is not a regular file")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            buf = os.read(fd, 65536)
+            if not buf:
+                break
+            total += len(buf)
+            if total > max_bytes:
+                raise ValueError(f"{path} exceeds maximum control size")
+            chunks.append(buf)
+        return b"".join(chunks).decode("utf-8")
+    finally:
+        os.close(fd)
 
 
 def cmd_backup(args, identity: dict) -> None:
@@ -704,7 +730,7 @@ def _verify_backup(backup_path: Path) -> bool:
         return False
 
     # Check for incomplete backup
-    if (backup_path / ".backup-in-progress").exists():
+    if os.path.lexists(backup_path / ".backup-in-progress"):
         print("FAILED: Incomplete backup — copy was interrupted")
         return False
 
@@ -1567,7 +1593,7 @@ def _read_manifest(backup_path: Path) -> tuple[dict, str]:
     """The backup's manifest and "", or {} and why it can't be used: the one
     check `--verify` and restore both make before touching anything."""
     try:
-        m = json.loads((backup_path / "backup-manifest.json").read_text())
+        m = json.loads(_read_regular_utf8(backup_path / "backup-manifest.json"))
     except (ValueError, OSError) as e:
         return {}, f"cannot read backup-manifest.json ({e})."
     if not isinstance(m, dict) or m.get("version") != 1:
@@ -1640,13 +1666,20 @@ def _repoint_evidence(
     can't be read, in which case it's left untouched.
     """
     reg = target_dir / "evidence.json"
-    if not reg.exists():
+    if not os.path.lexists(reg):
         return 0, 0, []
-    if not reg.is_file():  # a pipe would block the read
+    if is_reparse_or_symlink(reg):
         print("  Note: evidence.json isn't a regular file; it was left as it is.")
         return None
     try:
-        data = json.loads(reg.read_text())
+        st_reg = os.lstat(reg)
+    except OSError:
+        return 0, 0, []
+    if not stat.S_ISREG(st_reg.st_mode):  # a pipe would block the read
+        print("  Note: evidence.json isn't a regular file; it was left as it is.")
+        return None
+    try:
+        data = json.loads(_read_regular_utf8(reg))
         files = data["files"]
         if not isinstance(files, list):
             raise TypeError("files is not a list")
@@ -1706,16 +1739,40 @@ def _mark_relocation(
         "manifest_sha256": sha256_file(manifest_file),
     }
     line = json.dumps(entry).encode() + b"\n"
-    for log in sorted((target_dir / "audit").glob("*.jsonl")):
-        if log.is_symlink() or not log.is_file():
+    audit_dir = target_dir / "audit"
+    if not audit_dir.is_dir() or is_reparse_or_symlink(audit_dir):
+        return
+    for log in sorted(audit_dir.glob("*.jsonl")):
+        if is_reparse_or_symlink(log):
             continue
-        with open(log, "r+b") as f:
-            end, gap = f.seek(0, os.SEEK_END), b""
-            if end:  # a last line with no newline keeps its bytes
-                f.seek(end - 1)
-                gap = b"" if f.read(1) == b"\n" else b"\n"
-            f.seek(0, os.SEEK_END)
-            f.write(gap + line)
+        try:
+            st = os.lstat(log)
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        orig_mode = stat.S_IMODE(st.st_mode)
+        unlocked = (orig_mode & stat.S_IWUSR) == 0
+        if unlocked:
+            os.chmod(log, orig_mode | stat.S_IWUSR)
+        try:
+            fd = os.open(log, os.O_RDWR | O_NOFOLLOW | O_CLOEXEC)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    continue
+                end = os.lseek(fd, 0, os.SEEK_END)
+                gap = b""
+                if end > 0:  # a last line with no newline keeps its bytes
+                    os.lseek(fd, end - 1, os.SEEK_SET)
+                    gap = b"" if os.read(fd, 1) == b"\n" else b"\n"
+                os.lseek(fd, 0, os.SEEK_END)
+                os.write(fd, gap + line)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        finally:
+            if unlocked:
+                os.chmod(log, orig_mode)
 
 
 def _name_identity_left_behind(source_path: str) -> None:
@@ -1745,12 +1802,12 @@ def cmd_restore(args, identity: dict) -> None:
     skip_opensearch = getattr(args, "skip_opensearch", False)
     skip_ledger = getattr(args, "skip_ledger", False)
 
-    if not backup_path.is_dir():
+    if not backup_path.is_dir() or is_reparse_or_symlink(backup_path):
         print(f"Error: not a directory: {backup_path}", file=sys.stderr)
         sys.exit(1)
 
     # Check markers
-    if (backup_path / ".backup-in-progress").exists():
+    if os.path.lexists(backup_path / ".backup-in-progress"):
         print("Error: Incomplete backup — copy was interrupted.", file=sys.stderr)
         sys.exit(1)
 
@@ -1945,10 +2002,12 @@ def cmd_restore(args, identity: dict) -> None:
             print(f"  {label}... {i}/{total}", end="\r")
 
     # Conflict checks, every refusal before anything is removed
-    if restore_ledger and (VERIFICATION_DIR / f"{case_id}.jsonl").exists():
+    ledger_dest = VERIFICATION_DIR / f"{case_id}.jsonl"
+    if restore_ledger and (
+        os.path.lexists(ledger_dest) or is_reparse_or_symlink(ledger_dest)
+    ):
         print(
-            f"Error: 0.6 approval records already exist: "
-            f"{VERIFICATION_DIR / f'{case_id}.jsonl'}\n"
+            f"Error: 0.6 approval records already exist: {ledger_dest}\n"
             f"Remove it first or use --skip-ledger.",
             file=sys.stderr,
         )
@@ -1992,14 +2051,14 @@ def cmd_restore(args, identity: dict) -> None:
     # devices, sockets) BEFORE creating `target_dir` (`M-HIGH-01` / `SEC-02`).
     for pre_entry in manifest["files"]:
         pre_rel = pre_entry["path"]
-        if pre_rel.startswith("opensearch-snapshot/"):
-            if is_reparse_or_symlink(backup_path / "opensearch-snapshot"):
-                print(
-                    "Error: opensearch-snapshot in backup is a symbolic link; refusing restore.",
-                    file=sys.stderr,
-                )
-                sys.exit(1)
-            continue
+        if pre_rel.startswith("opensearch-snapshot/") and is_reparse_or_symlink(
+            backup_path / "opensearch-snapshot"
+        ):
+            print(
+                "Error: opensearch-snapshot in backup is a symbolic link; refusing restore.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
         if _has_symlink_component(backup_path, pre_rel):
             print(
                 f"Error: backup entry {pre_rel!r} traverses or is a symbolic link; refusing restore.",
@@ -2033,7 +2092,7 @@ def cmd_restore(args, identity: dict) -> None:
             f"Error: Cannot create {target_dir}: Permission denied\n\n"
             f"Fix with:\n"
             f"  sudo mkdir -p {cases_parent}\n"
-            f"  sudo chown $(whoami):$(whoami) {cases_parent}\n\n"
+            f'  sudo chown "$(id -u):$(id -g)" -- {cases_parent}\n\n'
             f"Then re-run: vhir restore {backup_path} --target {target_dir}",
             file=sys.stderr,
         )
@@ -2053,7 +2112,6 @@ def cmd_restore(args, identity: dict) -> None:
     pw_names = manifest.get("password_examiners") or []
 
     from vhir_cli import case_copies
-    from vhir_cli.evidence_registry import sha256_evidence_file
 
     refused: dict[str, str] = {}
     tainted: set[str] = set()
@@ -2163,12 +2221,7 @@ def cmd_restore(args, identity: dict) -> None:
                 mismatch_count += 1
         else:
             try:
-                actual_sha = (
-                    sha256_evidence_file(fpath)
-                    if _is_control(manifest, rel)
-                    and rel.startswith("opensearch-snapshot/")
-                    else sha256_file(fpath)
-                )
+                actual_sha = sha256_file(fpath)
             except (OSError, ValueError):
                 actual_sha = ""
             if actual_sha != expected:
@@ -2402,16 +2455,20 @@ def _ledger_bytes(path: Path, sha: str) -> bytes | None:
 def _install_ledger(data: bytes, case_id: str, folder: Path) -> str:
     """Install the verified 0.6 ledger bytes as root, from a file this user
     wrote in `folder` (root never opens the backup); "" or why it failed."""
-    import getpass
-
-    dest, user = str(VERIFICATION_DIR / f"{case_id}.jsonl"), getpass.getuser()
+    dest_path = VERIFICATION_DIR / f"{case_id}.jsonl"
+    if not VERIFICATION_DIR.is_absolute() or is_reparse_or_symlink(VERIFICATION_DIR):
+        return f"refusing symlinked or non-absolute verification directory: {VERIFICATION_DIR}"
+    if os.path.lexists(dest_path) or is_reparse_or_symlink(dest_path):
+        return f"refusing existing or symlinked destination: {dest_path}"
+    dest = str(dest_path)
+    uid, gid = uid_gid_strings()
     fd, tmp = tempfile.mkstemp(prefix=".ledger-", dir=folder)
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
         for argv in (
-            ["sudo", "cp", tmp, dest],
-            ["sudo", "chown", f"{user}:{user}", dest],
+            ["sudo", "cp", "-P", "--", tmp, dest],
+            ["sudo", "chown", "-h", f"{uid}:{gid}", "--", dest],
         ):
             r = subprocess.run(argv, capture_output=True, text=True, timeout=10)
             if r.returncode:
@@ -2468,7 +2525,7 @@ def _mark_partial(target_dir: Path, failed: dict, done: set) -> None:
 def _partial(target_dir: Path) -> dict | None:
     """The kept marker of a PARTIAL restore into `target_dir`, or None."""
     try:
-        m = json.loads((target_dir / ".restore-in-progress").read_text())
+        m = json.loads(_read_regular_utf8(target_dir / ".restore-in-progress"))
     except (OSError, ValueError):
         return None
     return m if isinstance(m, dict) and isinstance(m.get("partial"), list) else None
@@ -2478,10 +2535,10 @@ def _way_out(target_dir: Path, case_id: str, done) -> str:
     """How to finish a PARTIAL restore by hand."""
     ledger = VERIFICATION_DIR / f"{case_id}.jsonl"
     extra = []
-    if ledger.exists():
-        user = os.environ.get("USER") or "$USER"
+    if os.path.lexists(ledger) or is_reparse_or_symlink(ledger):
+        uid, gid = uid_gid_strings()
         extra.append(
-            f"--skip-ledger (or fix the installed 0.6 file: sudo chown {user}:{user} {ledger})"
+            f"--skip-ledger (or fix the installed 0.6 file: sudo chown -h {uid}:{gid} -- {ledger})"
         )
     adding = f", adding {' and '.join(extra)}" if extra else ""
     if "identity" in done:
@@ -2721,9 +2778,35 @@ def _restore_opensearch_snapshot(
     from opensearch_mcp.client import get_client
     from opensearch_mcp.paths import sanitize_index_component
 
+    live_env = os.environ.get("VHIR_SNAPSHOTS_DIR") or ""
+    if (live_env and Path(live_env) != Path(_SNAPSHOTS_HOME)) or (
+        _ENV_SNAPSHOTS_DIR
+        and Path(_ENV_SNAPSHOTS_DIR) != Path(_SNAPSHOTS_HOME)
+        and Path(_ENV_SNAPSHOTS_DIR) == _SNAPSHOTS_DIR
+    ):
+        raise RuntimeError(
+            f"Refusing privileged OpenSearch snapshot restore while VHIR_SNAPSHOTS_DIR is set "
+            f"({live_env or _ENV_SNAPSHOTS_DIR!r}); unset VHIR_SNAPSHOTS_DIR to stage in {_SNAPSHOTS_HOME}."
+        )
+    if not _SNAPSHOTS_DIR.is_absolute() or is_reparse_or_symlink(_SNAPSHOTS_DIR):
+        raise RuntimeError(
+            f"Refusing symlinked or non-absolute snapshots directory: {_SNAPSHOTS_DIR}"
+        )
+
     client = get_client()
     safe_id = sanitize_index_component(case_id)
     repo_name = f"vhir-backup-{safe_id}"
+    if (
+        not repo_name
+        or repo_name.startswith("-")
+        or "/" in repo_name
+        or "\\" in repo_name
+        or repo_name in (".", "..")
+    ):
+        raise RuntimeError(f"Invalid snapshot repository name: {repo_name!r}")
+    snapshot_abs = Path(os.path.abspath(snapshot_dir))
+    if is_reparse_or_symlink(snapshot_dir) or is_reparse_or_symlink(snapshot_abs):
+        raise RuntimeError(f"Refusing symlinked snapshot directory: {snapshot_dir}")
     staging = _SNAPSHOTS_DIR / repo_name
 
     lock_path = _SNAPSHOTS_DIR / ".backup.lock"
@@ -2732,9 +2815,11 @@ def _restore_opensearch_snapshot(
 
     try:
         # Copy snapshot to staging (use sudo — staging dir is owned by UID 1000)
-        if staging.exists():
+        if is_reparse_or_symlink(staging):
+            raise RuntimeError(f"Refusing symlinked staging path: {staging}")
+        if os.path.lexists(staging):
             subprocess.run(
-                ["sudo", "rm", "-rf", str(staging)],
+                ["sudo", "rm", "-rf", "--", str(staging)],
                 capture_output=True,
                 timeout=60,
             )
@@ -2746,7 +2831,8 @@ def _restore_opensearch_snapshot(
                 "cp",
                 "-r",
                 "-P",
-                str(snapshot_dir),
+                "--",
+                str(snapshot_abs),
                 str(staging),
             ],  # no link followed
             capture_output=True,
@@ -2754,7 +2840,7 @@ def _restore_opensearch_snapshot(
             check=True,
         )
         subprocess.run(
-            ["sudo", "chown", "-R", "-h", "1000:1000", str(staging)],
+            ["sudo", "chown", "-R", "-h", "1000:1000", "--", str(staging)],
             capture_output=True,
             timeout=30,
         )
@@ -2839,9 +2925,9 @@ def _restore_opensearch_snapshot(
             client.snapshot.delete_repository(repository=repo_name)
         except Exception:
             pass
-        if staging.exists():
+        if not is_reparse_or_symlink(staging) and os.path.lexists(staging):
             subprocess.run(
-                ["sudo", "rm", "-rf", str(staging)],
+                ["sudo", "rm", "-rf", "--", str(staging)],
                 capture_output=True,
                 timeout=60,
             )

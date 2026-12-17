@@ -278,9 +278,18 @@ def test_roots_snapshot_copy_follows_no_link(box, monkeypatch):
         return real_run(argv, *a, **k)
 
     monkeypatch.setattr(B.subprocess, "run", run)
-    assert restore(bk, box.tmp / "cases" / CASE) == 0
+    # 1. cmd_restore refuses nested symlinks inside opensearch-snapshot/ up front (BUG-C4-02)
+    assert restore(bk, box.tmp / "cases" / CASE) == 1
+    assert box.sudo == [] and not (box.tmp / "cases" / CASE).exists()
+    # 2. Defense-in-depth: _restore_opensearch_snapshot itself still copies links as links (-P) and chowns with -h
+    RESTORE(
+        CASE,
+        bk / "opensearch-snapshot",
+        case_uuid=UUID,
+        target=box.tmp / "cases" / CASE,
+    )
     (chown,) = [a for a in box.sudo if a[1] == "chown"]
-    assert copied == [True]  # cp -r copies a link as a link
+    assert copied == [True]  # cp -r -P copies a link as a link
     assert "-h" in chown  # and the ownership change mustn't follow it
 
 

@@ -7,7 +7,8 @@ from pathlib import Path
 
 import yaml
 
-from vhir_cli import approval_auth, atomic_io, credentials
+from vhir_cli import approval_auth, atomic_io, credentials, keys
+from vhir_cli.display import one_line
 
 _SECRET_PARTS = ("token", "secret", "pass", "pin", "api_key", "apikey")
 
@@ -38,8 +39,17 @@ def _redact_config(obj):
 def _credential(action, name: str, config_path: Path, **kw) -> None:
     try:
         action(name, config_path, **kw)
-    except (credentials.CredentialError, approval_auth.NoTerminal) as e:
-        print(str(e), file=sys.stderr)
+    except (
+        credentials.CredentialError,
+        approval_auth.NoTerminal,
+        keys.KeysFileInvalid,
+    ) as e:
+        msg = (
+            f"Error: {one_line(str(e))}"
+            if isinstance(e, keys.KeysFileInvalid)
+            else str(e)
+        )
+        print(msg, file=sys.stderr)
         sys.exit(1)
 
 
@@ -97,14 +107,18 @@ def cmd_config(args, identity: dict) -> None:
         if config_path.exists():
             try:
                 content = config_path.read_text(encoding="utf-8")
-            except OSError as e:
-                print(f"Failed to read configuration file: {e}", file=sys.stderr)
+            except (OSError, UnicodeDecodeError) as e:
+                print(
+                    f"Failed to read configuration file {config_path}: {one_line(str(e))}",
+                    file=sys.stderr,
+                )
                 sys.exit(1)
             try:
                 parsed_cfg = yaml.safe_load(content)
             except yaml.YAMLError as e:
+                reason = one_line(getattr(e, "problem", None) or "YAML syntax error")
                 print(
-                    f"Configuration file {config_path} contains invalid YAML ({e}); "
+                    f"Configuration file {config_path} contains invalid YAML ({reason}); "
                     "refusing to display raw unredacted contents.",
                     file=sys.stderr,
                 )
@@ -145,15 +159,16 @@ def cmd_config(args, identity: dict) -> None:
                 with open(config_path, encoding="utf-8") as f:
                     loaded = yaml.safe_load(f)
             except yaml.YAMLError as e:
+                reason = one_line(getattr(e, "problem", None) or "YAML syntax error")
                 print(
-                    f"Error: existing configuration {config_path} is invalid YAML ({e}); "
+                    f"Error: existing configuration {config_path} is invalid YAML ({reason}); "
                     "refusing to overwrite.",
                     file=sys.stderr,
                 )
                 sys.exit(1)
-            except OSError as e:
+            except (OSError, UnicodeDecodeError) as e:
                 print(
-                    f"Error: could not read existing configuration {config_path} ({e}); "
+                    f"Error: could not read existing configuration {config_path} ({one_line(str(e))}); "
                     "refusing to overwrite.",
                     file=sys.stderr,
                 )

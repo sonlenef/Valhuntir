@@ -84,14 +84,16 @@ def get_examiner_identity(flag_override: str | None = None) -> dict:
     config_path = Path.home() / ".vhir" / "config.yaml"
     if config_path.exists():
         try:
-            with open(config_path) as f:
-                config = yaml.safe_load(f) or {}
+            with open(config_path, encoding="utf-8") as f:
+                loaded_cfg = yaml.safe_load(f)
+            config = loaded_cfg if isinstance(loaded_cfg, dict) else {}
             examiner = config.get("examiner") or config.get("analyst")
-            if examiner:
+            if isinstance(examiner, str) and examiner:
                 return _result(examiner, "config")
-        except (OSError, yaml.YAMLError) as e:
+        except (OSError, UnicodeDecodeError, yaml.YAMLError) as e:
+            problem = getattr(e, "problem", None) or str(e).splitlines()[0]
             print(
-                f"Warning: could not read identity config {config_path}: {e}",
+                f"Warning: could not read identity config {config_path}: {problem}",
                 file=sys.stderr,
             )
 

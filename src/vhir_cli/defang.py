@@ -37,7 +37,7 @@ _SCHEME_SEP_RE = re.compile(r"\[://\]|\[:\]//")
 _COLON_RE = re.compile(r"(?<=[\w])\[:\](?=[\w/])")
 
 # hxxp / hXXps / HXXP -> http / https, preserving the surrounding case.
-_HXXP_RE = re.compile(r"\b(h)(xx)(ps?)(?=://)", re.IGNORECASE)
+_HXXP_RE = re.compile(r"\b(h)(xx)(ps?)(?=:[\\/]{2})", re.IGNORECASE)
 
 _REPLACEMENTS = (
     (_DOT_RE, "."),
@@ -71,7 +71,7 @@ def refang(text: str) -> str:
         if "[" in text:
             text = _SCHEME_SEP_RE.sub("://", text)
             text = _COLON_RE.sub(":", text)
-    if "://" in text:
+    if "://" in text or ":\\" in text or ":/" in text:
         return _HXXP_RE.sub(_unmask_scheme, text)
     return text
 
@@ -88,19 +88,23 @@ _DEFANG_UTS46_DOTS = {0x3002: "[.]", 0xFF0E: "[.]", 0xFF61: "[.]"}
 _IPV4 = re.compile(
     r"(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
 )
-_HOST_NONEMPTY = r"(?:\[[^\]/\\\s?#]+\]|[^/\\\s:?#]+)"
-_HOST_OPT = r"(?:\[[^\]/\\\s?#]+\]|[^/\\\s:?#]*)"
-_URL = re.compile(rf"(?i)(https?)://((?:[^/\\\s?#]*@)?{_HOST_NONEMPTY})(\S*)")
+_HOST_NONEMPTY = r"(?:\[[^\]/\\\s?#@]++\]|[^/\\\s:?#@]++)"
+_HOST_OPT = r"(?:\[[^\]/\\\s?#@]++\]|[^/\\\s:?#@]*+)"
+_URL = re.compile(
+    rf"(?i)(https?):([\\/]{{2}})((?:[^/\\\s?#@]*+@)*+{_HOST_NONEMPTY})(\S*+)"
+)
 # A URL, split as userinfo with its last @ (or none), host, rest, read after
-# any more slashes, as _AUTH reads them (WHATWG backslash terminates authority).
-_AUTHORITY = re.compile(rf"(?i)https?:///*((?:[^/\\\s?#]*@)?)({_HOST_OPT})(\S*)")
-# Every scheme, then its authority (any more slashes, userinfo and host, each of
-# which may be empty), read only up to the next scheme.
-_SCHEME = re.compile(r"(?i)(https?)://")
-_AUTH = re.compile(rf"/*(?:[^/\\\s?#]*@)?{_HOST_OPT}")
+# any more slashes/backslashes, as _AUTH reads them (WHATWG \ ends authority).
+_AUTHORITY = re.compile(
+    rf"(?i)https?:[\\/]{{2}}[\\/]*+((?:[^/\\\s?#@]*+@)*+)({_HOST_OPT})(\S*+)"
+)
+# Every scheme and its 2-char WHATWG slash/backslash pair (//, \\, /\, \/).
+_SCHEME = re.compile(r"(?i)(https?):([\\/]{2})")
+_AUTH = re.compile(rf"[\\/]*+(?:[^/\\\s?#@]*+@)*+{_HOST_OPT}")
 _DOMAIN = re.compile(
     r"(?i)(?:[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?\.)+[a-z][a-z0-9-]*[a-z0-9]"
 )
+_BAD_DOMAIN_CH = re.compile(r"[\s/\\:@]")
 _BRACKETED_IPV6_PORT = re.compile(r"^\[([^\]]+)\](?::(\d{1,5}))?$")
 _HEX_CONT = frozenset("0123456789abcdefABCDEF:")
 
@@ -165,11 +169,11 @@ def _defanged(text: str) -> str:
                 assert a is not None
                 parts_u += (
                     _defang_dots(text[at_u : m.start()]),
-                    f"{_hxxp(m[1])}://{_defang_authority(a[0])}",
+                    f"{_hxxp(m[1])}:{m[2]}{_defang_authority(a[0])}",
                 )
                 at_u = a.end()
             return "".join(parts_u) + _defang_dots(text[at_u:])
-        return _SCHEME.sub(lambda m: f"{_hxxp(m[1])}://", s)
+        return _SCHEME.sub(lambda m: f"{_hxxp(m[1])}:{m[2]}", s)
 
     heads = list(_SCHEME.finditer(text))  # the URL first, then each nested one
     ends = [h.start() for h in heads[1:]] + [len(text)]  # each before the next
@@ -180,7 +184,7 @@ def _defanged(text: str) -> str:
         assert a is not None
         parts += (
             text[at : m.start()],
-            f"{_hxxp(m[1])}://{_defang_authority(a[0])}",
+            f"{_hxxp(m[1])}:{m[2]}{_defang_authority(a[0])}",
         )
         at = a.end()
     return "".join(parts) + text[at:]
@@ -250,14 +254,20 @@ _LONGER_AFTER = re.compile(r"[\w-]|[.\u3002\uff0e\uff61][\w-]", re.I)
 def _period(key: str) -> int:
     """The least p with key[i] == key[i + p] wherever both are in key, from
     the prefix function: O(len(key))."""
-    border, k = [0] * len(key), 0
-    for i in range(1, len(key)):
+    n = len(key)
+    if n >= 8 and key.find(key[:4], 1) < 0:
+        for k in (3, 2, 1):
+            if key.endswith(key[:k]):
+                return n - k
+        return n
+    border, k = [0] * n, 0
+    for i in range(1, n):
         while k and key[i] != key[k]:
             k = border[k - 1]
         if key[i] == key[k]:
             k += 1
         border[i] = k
-    return len(key) - k
+    return n - k
 
 
 def _starts(folded: str, key: str, at: int) -> Iterator[int]:
@@ -392,7 +402,7 @@ def defang_iocs(text: str, iocs: list[str]) -> str:
                 and end_i < len(text)
                 and text[end_i] in _UTS46_DOT_CHARS
                 and i > 0
-                and text[i - 1] == "/"
+                and text[i - 1] in "/\\"
             ):
                 slash_start = i
                 while slash_start > 0 and text[slash_start - 1] in "/\\":
@@ -461,9 +471,11 @@ def _parse_ipv6_literal(text: str) -> str | None:
 def _is_valid_domain(candidate: str) -> bool:
     """Return True if `candidate` is a syntactically valid ASCII/underscore or
     IDN Unicode domain name (after UTS #46 dot normalization)."""
-    if not candidate or any(ch.isspace() or ch in "/\\:@" for ch in candidate):
+    if not candidate or len(candidate) > 255 or _BAD_DOMAIN_CH.search(candidate):
         return False
     norm = candidate.translate(_UTS46_DOTS)
+    if "." not in norm:
+        return False
     if norm.isascii():
         return bool(_DOMAIN.fullmatch(norm))
     labels = norm.split(".")

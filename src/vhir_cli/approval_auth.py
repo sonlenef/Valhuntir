@@ -553,7 +553,7 @@ def _load_config(config_path: Path) -> dict[str, Any]:
         with open(config_path, encoding="utf-8") as f:
             loaded = yaml.safe_load(f)
             return loaded if isinstance(loaded, dict) else {}
-    except (yaml.YAMLError, OSError):
+    except (yaml.YAMLError, OSError, UnicodeDecodeError):
         return {}
 
 

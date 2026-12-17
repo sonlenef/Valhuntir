@@ -37,6 +37,9 @@ OID_MESSAGE_DIGEST = "1.2.840.113549.1.9.4"
 OID_TIME_STAMPING = ExtendedKeyUsageOID.TIME_STAMPING.dotted_string  # 1.3.6.1.5.5.7.3.8
 
 
+LEDGER_DIR = Path("/var/lib/vhir/ledger")
+
+
 class TimestampError(ValueError):
     """Raised when an RFC 3161 TimeStampReq/TimeStampResp fails validation."""
 
@@ -709,15 +712,12 @@ def _tier0_case_meta(case_dir: Path) -> tuple[str, str]:
     return case_id, case_uuid
 
 
-def _tier0_case_heads_and_keys(
-    case_dir: Path, case_id: str
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Extract verified signing heads and keys from the box chain and/or case
-    ledger copies using strictly Tier-0 `keys` Ed25519 validation."""
+def _tier0_seen_chains(case_dir: Path, case_id: str) -> dict[str, list[dict[str, Any]]]:
+    """Parse and verify Ed25519 ledger chains for `case_id` using strictly Tier-0 `keys`."""
     from vhir_cli import keys
 
     chain_candidates: list[Path] = []
-    box_chain = Path("/var/lib/vhir/ledger") / f"{case_id}.jsonl"
+    box_chain = LEDGER_DIR / f"{case_id}.jsonl"
     if box_chain.exists():
         chain_candidates.append(box_chain)
     copies_dir = case_dir / "ledger" / "chains"
@@ -795,7 +795,23 @@ def _tier0_case_heads_and_keys(
         cid = str(parsed_lines[0]["body_hash"])[:width]
         if cid not in seen_chains or len(parsed_lines) > len(seen_chains[cid]):
             seen_chains[cid] = parsed_lines
+    return seen_chains
 
+
+def _tier0_case_chain_hashes(case_dir: Path, case_id: str) -> dict[str, dict[int, str]]:
+    """Return `{chain_id: {seq: body_hash}}` for verified ledger chains in `case_dir`."""
+    return {
+        cid: {int(ln["seq"]): str(ln["body_hash"]) for ln in clines}
+        for cid, clines in _tier0_seen_chains(case_dir, case_id).items()
+    }
+
+
+def _tier0_case_heads_and_keys(
+    case_dir: Path, case_id: str
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Extract verified signing heads and keys from the box chain and/or case
+    ledger copies using strictly Tier-0 `keys` Ed25519 validation."""
+    seen_chains = _tier0_seen_chains(case_dir, case_id)
     heads: list[dict[str, Any]] = []
     key_ranges: dict[tuple[str, str, str], tuple[str, int, int]] = {}
     for cid in sorted(seen_chains):
@@ -933,50 +949,129 @@ def verify_head_anchor_receipt(
     receipt: dict[str, Any], *, ca_cert: Path | str | None = None
 ) -> list[str]:
     """Verify a detached head-anchor receipt dictionary, raising `TimestampError`
-    if any embedded RFC 3161 `TimeStampResp` fails cryptographic verification."""
+    if metadata types, head bindings, or any embedded RFC 3161 `TimeStampResp` fail."""
     if (
         not isinstance(receipt, dict)
         or receipt.get("domain") != "vhir-ledger-anchor-v1"
     ):
         raise TimestampError("Invalid head-anchor receipt envelope")
-    case_id = str(receipt.get("case_id") or "")
-    case_uuid = str(receipt.get("case_uuid") or "")
+    raw_mode = receipt.get("mode")
+    if raw_mode is not None and not isinstance(raw_mode, str):
+        raise TimestampError("Malformed receipt mode")
+    raw_case_id = receipt.get("case_id")
+    if raw_case_id is not None and not isinstance(raw_case_id, str):
+        raise TimestampError("Malformed receipt case_id")
+    raw_case_uuid = receipt.get("case_uuid")
+    if raw_case_uuid is not None and not isinstance(raw_case_uuid, str):
+        raise TimestampError("Malformed receipt case_uuid")
+    case_id = raw_case_id or ""
+    case_uuid = raw_case_uuid or ""
+
+    raw_heads = receipt.get("heads")
+    heads_set: set[tuple[str, int, str]] | None = None
+    if raw_heads is not None:
+        if not isinstance(raw_heads, list):
+            raise TimestampError("Malformed receipt heads")
+        heads_set = set()
+        for h in raw_heads:
+            if (
+                not isinstance(h, dict)
+                or not isinstance(h.get("chain_id"), str)
+                or not h["chain_id"]
+                or not isinstance(h.get("seq"), int)
+                or isinstance(h.get("seq"), bool)
+                or h["seq"] < 1
+                or not isinstance(h.get("hash"), str)
+                or not h["hash"]
+            ):
+                raise TimestampError("Malformed receipt heads entry")
+            heads_set.add((h["chain_id"], h["seq"], h["hash"]))
+
+    raw_ts = receipt.get("rfc3161_timestamps")
+    if raw_ts is not None and not isinstance(raw_ts, list):
+        raise TimestampError("Malformed rfc3161_timestamps: expected list")
+    ts_list = raw_ts or []
+    if raw_mode == "rfc3161" and not ts_list:
+        raise TimestampError("Invalid rfc3161 receipt: rfc3161_timestamps is empty")
+
     notices: list[str] = []
-    for ts in receipt.get("rfc3161_timestamps") or []:
+    ts_heads_set: set[tuple[str, int, str]] = set()
+    for ts in ts_list:
         if not isinstance(ts, dict):
             raise TimestampError("Malformed rfc3161_timestamps entry")
-        cid = str(ts.get("chain_id") or "")
-        seq = int(ts.get("head_seq") or 0)
-        hhash = str(ts.get("head_hash") or "")
-        payload = build_anchor_payload(case_id, case_uuid, cid, seq, hhash)
-        imprint = hashlib.sha256(payload).digest()
+        raw_b64 = ts.get("timestamp_resp_b64")
+        if not isinstance(raw_b64, str) or not raw_b64:
+            raise TimestampError("Invalid base64 timestamp token: missing token")
         try:
-            der_resp = base64.b64decode(
-                str(ts.get("timestamp_resp_b64") or ""), validate=True
-            )
+            der_resp = base64.b64decode(raw_b64, validate=True)
         except ValueError as e:
             raise TimestampError(f"Invalid base64 timestamp token: {e}") from e
+        cid = ts.get("chain_id")
+        raw_seq = ts.get("head_seq")
+        hhash = ts.get("head_hash")
+        if (
+            not isinstance(cid, str)
+            or not cid
+            or not isinstance(raw_seq, int)
+            or isinstance(raw_seq, bool)
+            or raw_seq < 1
+            or not isinstance(hhash, str)
+            or not hhash
+        ):
+            raise TimestampError("Malformed rfc3161_timestamps head metadata")
+        raw_nonce = ts.get("nonce")
+        if raw_nonce is not None and (
+            not isinstance(raw_nonce, int) or isinstance(raw_nonce, bool)
+        ):
+            raise TimestampError("Malformed rfc3161_timestamps nonce")
+        payload = build_anchor_payload(case_id, case_uuid, cid, raw_seq, hhash)
+        imprint = hashlib.sha256(payload).digest()
         info = verify_timestamp_resp(
             der_resp,
             imprint,
-            ts.get("nonce") if isinstance(ts.get("nonce"), int) else None,
+            raw_nonce,
             ca_cert=ca_cert,
         )
+        ts_heads_set.add((cid, raw_seq, hhash))
         notices.append(
-            f"RFC 3161 timestamp verified: chain {cid} seq {seq} at "
+            f"RFC 3161 timestamp verified: chain {cid} seq {raw_seq} at "
             f"{info['gen_time']} ({info['tsa_subject']})"
         )
+
+    if (
+        ts_list
+        and (raw_mode == "rfc3161" or heads_set is not None)
+        and (heads_set is None or heads_set != ts_heads_set)
+    ):
+        raise TimestampError("Receipt heads do not match rfc3161_timestamps heads")
     return notices
 
 
-def verify_case_anchors_log(case_dir: Path) -> tuple[list[str], list[tuple[str, str]]]:
-    """Verify any RFC 3161 tokens recorded in `<case_dir>/ledger/anchors.jsonl`.
-    Returns `(verified_notices, failures)`."""
-    anchors_log = Path(case_dir) / "ledger" / "anchors.jsonl"
+def verify_case_anchors_log(
+    case_dir: Path,
+    *,
+    case_id: str | None = None,
+    case_uuid: str | None = None,
+    chain_hashes: dict[str, dict[int, str]] | None = None,
+    ca_cert: Path | str | None = None,
+) -> tuple[list[str], list[tuple[str, str]]]:
+    """Verify RFC 3161 / head-anchor receipts in `<case_dir>/ledger/anchors.jsonl`
+    and bind every anchored `(chain_id, seq, hash)` to the case's live ledger chains."""
+    cdir = Path(case_dir)
+    anchors_log = cdir / "ledger" / "anchors.jsonl"
     if not anchors_log.exists():
         return [], []
+    meta_cid, meta_uuid = _tier0_case_meta(cdir)
+    expected_cid = case_id if case_id is not None else meta_cid
+    expected_uuid = case_uuid if case_uuid is not None else meta_uuid
+    expected_chains = (
+        chain_hashes
+        if chain_hashes is not None
+        else _tier0_case_chain_hashes(cdir, expected_cid)
+    )
     notices: list[str] = []
     failures: list[tuple[str, str]] = []
+    max_anchored_seq: dict[str, int] = {}
     try:
         raw_lines = _tier0_read_regular(anchors_log).decode("utf-8").splitlines()
         for idx, line in enumerate(raw_lines, 1):
@@ -991,11 +1086,51 @@ def verify_case_anchors_log(case_dir: Path) -> tuple[list[str], list[tuple[str, 
                 )
                 continue
             if not isinstance(rec, dict):
+                failures.append(
+                    (
+                        "TSA_INVALID",
+                        f"ledger/anchors.jsonl line {idx} is not a JSON object",
+                    )
+                )
                 continue
             try:
-                notices.extend(verify_head_anchor_receipt(rec))
+                line_notices = verify_head_anchor_receipt(rec, ca_cert=ca_cert)
+                rec_cid = rec.get("case_id")
+                if not isinstance(rec_cid, str) or rec_cid != expected_cid:
+                    raise TimestampError(
+                        f"ledger/anchors.jsonl line {idx}: case_id {rec_cid!r} != {expected_cid!r}"
+                    )
+                rec_uuid = rec.get("case_uuid") or ""
+                if (expected_uuid and rec_uuid and rec_uuid != expected_uuid) or (
+                    rec_uuid and not expected_uuid
+                ):
+                    raise TimestampError(
+                        f"ledger/anchors.jsonl line {idx}: case_uuid {rec_uuid!r} != {expected_uuid!r}"
+                    )
+                anchored_heads: set[tuple[str, int, str]] = set()
+                for h in rec.get("heads") or []:
+                    anchored_heads.add((h["chain_id"], h["seq"], h["hash"]))
+                for ts in rec.get("rfc3161_timestamps") or []:
+                    anchored_heads.add(
+                        (ts["chain_id"], ts["head_seq"], ts["head_hash"])
+                    )
+                for a_cid, a_seq, a_hash in sorted(anchored_heads):
+                    seq_map = expected_chains.get(a_cid)
+                    if seq_map is None or seq_map.get(a_seq) != a_hash:
+                        raise TimestampError(
+                            f"ledger/anchors.jsonl line {idx}: anchored head "
+                            f"{a_cid}@{a_seq}:{a_hash} missing from case ledger (rollback or tamper)"
+                        )
+                    max_anchored_seq[a_cid] = max(max_anchored_seq.get(a_cid, 0), a_seq)
+                notices.extend(line_notices)
             except TimestampError as e:
                 failures.append(("TSA_INVALID", str(e)))
+        for a_cid, max_seq in sorted(max_anchored_seq.items()):
+            tip_seq = max(expected_chains.get(a_cid) or {0: ""})
+            if tip_seq > max_seq:
+                notices.append(
+                    f"Anchor notice: chain {a_cid} has {tip_seq - max_seq} line(s) after latest anchored seq {max_seq}"
+                )
     except (OSError, ValueError) as e:
         failures.append(("TSA_INVALID", f"ledger/anchors.jsonl unreadable: {e}"))
     return notices, failures

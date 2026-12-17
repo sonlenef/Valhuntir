@@ -169,9 +169,21 @@ def _run_connectivity_test(sift_tools: bool = True) -> None:
             print("    bwrap: NOT INSTALLED — kernel sandbox (L9) unavailable")
             print("    Install: sudo apt install bubblewrap")
     if bwrap:
+        true_bin = "/bin/true" if Path("/bin/true").exists() else "/usr/bin/true"
+        unshare_bin = shutil.which("unshare")
+        inner_cmd = [unshare_bin, "-Ur", true_bin] if unshare_bin else [true_bin]
         try:
             result = subprocess.run(
-                [bwrap, "--ro-bind", "/", "/", "--unshare-net", "--", "/bin/true"],
+                [
+                    bwrap,
+                    "--ro-bind",
+                    "/",
+                    "/",
+                    "--unshare-user",
+                    "--unshare-net",
+                    "--",
+                    *inner_cmd,
+                ],
                 capture_output=True,
                 text=True,
                 timeout=5,
@@ -180,7 +192,9 @@ def _run_connectivity_test(sift_tools: bool = True) -> None:
             result = None
             print("    bwrap: FAIL — test timed out (5s)")
             print("    bwrap may be hanging on a kernel call.")
-            print("    Run: timeout 5 bwrap --ro-bind / / --unshare-net -- /bin/true")
+            print(
+                "    Run: timeout 5 bwrap --ro-bind / / --unshare-user --unshare-net -- /bin/true"
+            )
         except Exception as e:
             result = None
             print(f"    bwrap: ERROR ({e})")
@@ -286,7 +300,9 @@ def _run_connectivity_test(sift_tools: bool = True) -> None:
                 print("    bwrap: FAIL — cannot create network namespace")
                 if bwrap_err:
                     print(f"    bwrap stderr: {bwrap_err}")
-                print("    Run: bwrap --ro-bind / / --unshare-net -- /bin/true")
+                print(
+                    "    Run: bwrap --ro-bind / / --unshare-user --unshare-net -- /bin/true"
+                )
 
     # --- Socat check (sandbox network proxy requires it) ---
     socat = shutil.which("socat")
@@ -346,6 +362,22 @@ def _run_connectivity_test(sift_tools: bool = True) -> None:
 
     health_url = f"{gateway_url}/health"
     print(f"\n  Gateway: {gateway_url}")
+
+    if (
+        sys.platform == "linux"
+        and (
+            Path.home() / ".config" / "systemd" / "user" / "vhir-gateway.service"
+        ).is_file()
+    ):
+        from vhir_cli.commands.update import systemd_linger_status
+
+        linger_ok, linger_user = systemd_linger_status()
+        if not linger_ok and linger_user:
+            print(
+                f"  WARNING: Systemd user linger is not enabled for {linger_user}"
+                " — vhir-gateway stops at SSH logout."
+            )
+            print(f"    Fix: sudo loginctl enable-linger {linger_user}")
 
     # Fetch health with retries for startup delay (~6s typical)
     data: dict[str, object] | None = None

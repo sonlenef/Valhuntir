@@ -29,7 +29,7 @@ def folders(tmp_path, monkeypatch):
 
     def run(argv, **kw):
         calls.append(argv)
-        if argv[1:3] == ["-I", "-c"] and argv[3] == cs._ENSURE_SCRIPT:
+        if argv[1:4] == ["-I", "-B", "-c"] and argv[4] == cs._ENSURE_SCRIPT:
             cs.ensure_signing_dirs()  # what the fresh process runs, with new modules
             return types.SimpleNamespace(returncode=0, stdout="", stderr="")
         if argv[:1] == ["sudo"]:
@@ -376,7 +376,7 @@ def test_inside_an_older_update_the_folders_are_made_in_a_fresh_process(
     )
     cs._isolate_gateway_launchers()
     ((argv, kw),) = spawned
-    assert argv == [sys.executable, "-I", "-c", cs._ENSURE_SCRIPT]
+    assert argv == [sys.executable, "-I", "-B", "-c", cs._ENSURE_SCRIPT]
     assert "capture_output" not in kw  # its output and sudo's prompt use the terminal
 
 

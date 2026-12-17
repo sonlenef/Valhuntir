@@ -31,7 +31,7 @@ from vhir_cli.case_io import (
     load_findings,
     load_iocs,
     load_timeline,
-    load_todos,
+    load_todos_strict,
     load_withdrawals,
     no_terminal_line,
     open_regular,
@@ -123,7 +123,7 @@ def _show_summary(case_dir: Path) -> None:
 
     print(f"Evidence: {len(evidence)} registered files")
 
-    todos = load_todos(case_dir)
+    todos = load_todos_strict(case_dir)
     open_t = sum(1 for t in todos if t.get("status") == "open")
     completed_t = sum(1 for t in todos if t.get("status") == "completed")
     print(f"TODOs: {len(todos)} total ({open_t} open, {completed_t} completed)")
@@ -134,7 +134,7 @@ def _show_summary(case_dir: Path) -> None:
 
 def _show_todos(case_dir: Path, open_only: bool = False) -> None:
     """Show TODO items in a table."""
-    todos = load_todos(case_dir)
+    todos = load_todos_strict(case_dir)
     if open_only:
         todos = [t for t in todos if t.get("status") == "open"]
 
@@ -146,7 +146,7 @@ def _show_todos(case_dir: Path, open_only: bool = False) -> None:
     print("-" * 90)
     for t in todos:
         t = display_safe(t)  # for printing inline
-        todo_id = t["todo_id"]
+        todo_id = t.get("todo_id", "(invalid)")
         status = t.get("status", "open")
         priority = t.get("priority", "medium")
         assignee = t.get("assignee", "") or "-"
@@ -157,8 +157,12 @@ def _show_todos(case_dir: Path, open_only: bool = False) -> None:
         print()
         for t in todos:
             t = display_safe(t)
+            tid_safe = t.get("todo_id", "(invalid)")
             for note in t.get("notes", []):
-                print(f"  {t['todo_id']}: [{note.get('by', '?')}] {note['note']}")
+                if isinstance(note, dict):
+                    print(
+                        f"  {tid_safe}: [{note.get('by', '?')}] {note.get('note', '')}"
+                    )
 
 
 def _show_findings_table(case_dir: Path) -> None:

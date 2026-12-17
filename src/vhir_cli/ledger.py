@@ -51,6 +51,7 @@ from vhir_cli.keys import (
     validate_ed25519_public_bytes,
     validate_ed25519_signature_bytes,
 )
+from vhir_cli.rfc3161 import jcs_canonicalize as jcs_canonicalize
 
 LEDGER_DIR = Path("/var/lib/vhir/ledger")
 VERSION = 5

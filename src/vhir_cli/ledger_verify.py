@@ -748,6 +748,8 @@ def _legacy(
     if not chains:
         for data in sources:
             for text, obj in records(data):
+                if obj.get("case_id") not in (None, "", case_id):
+                    continue
                 item_id = str(obj["finding_id"])
                 if text not in seen.setdefault(item_id, []):
                     seen[item_id].append(text)
@@ -1095,9 +1097,7 @@ def verify_case(
         else:
             # Peer co-signatures (`decision == "attest"`) do not replace the
             # primary status-setting line (`approve`, `reattest`, `edit`, `reject`)
-            non_attest = [ln for ln in mine if ln.obj.get("decision") != "attest"]
-            if non_attest:
-                mine = non_attest
+            mine = [ln for ln in mine if ln.obj.get("decision") != "attest"]
         last_per_chain: dict[str, Line] = {}
         for ln in mine:
             if ln.chain not in last_per_chain or ln.seq > last_per_chain[ln.chain].seq:
@@ -1232,7 +1232,10 @@ def verify_case(
     cascade_sources: dict[str, str] = {}
     for item_id, (kind, item) in sorted(items.items()):
         status = item.get("status", "DRAFT")
-        if item_id in latest_of:
+        has_primary = any(
+            ln.obj.get("decision") != "attest" for ln in latest_of.get(item_id, [])
+        )
+        if has_primary:
             v = _v3_verdict(
                 item_id, kind, item, latest_line, chains, pinned, pinned_names,
                 retired_use, legacy_by_item,
@@ -1266,17 +1269,33 @@ def verify_case(
                 v.approval_override_reason = last.get("approval_override_reason") or ""
                 if v.status == "VALID" and v.approval_override_reason:
                     v.label = f"approved with override: {v.approval_override_reason}"
-            # Verify any peer co-signatures (`decision == "attest"`) on this item
+            # Verify active (non-superseded) peer co-signatures (`decision == "attest"`)
             attest_lines = [
                 ln for ln in latest_of[item_id] if ln.obj.get("decision") == "attest"
             ]
+            unanchored_peers: list[tuple[str, str]] = []
             if attest_lines and status == "APPROVED" and v.status == "VALID":
                 peer_names: list[str] = []
                 for att in attest_lines:
-                    att_view = int(att.obj.get("view", 3))
-                    if _record_sha(item, kind, att_view) != att.obj.get(
-                        "content_sha256"
+                    att_chain = chains[att.chain]
+                    if (
+                        not att.sig_ok
+                        or (
+                            att_chain.broken_at is not None
+                            and att_chain.broken_at <= att.seq
+                        )
+                        or retired_use(att)
                     ):
+                        continue
+                    att_view = int(att.obj.get("view", 3))
+                    att_sha_now = _record_sha(item, kind, att_view)
+                    if (
+                        line is not None
+                        and order.before(att, line)
+                        and att_sha_now != att.obj.get("content_sha256")
+                    ):
+                        continue
+                    if att_sha_now != att.obj.get("content_sha256"):
                         v = ItemVerdict(
                             item_id,
                             kind,
@@ -1286,9 +1305,21 @@ def verify_case(
                         v.view = att_view
                         break
                     ex_peer = str(att.obj.get("examiner") or "?")
+                    if ex_peer in pinned_names and not pinned(att):
+                        v = ItemVerdict(
+                            item_id,
+                            kind,
+                            "KEY_NOT_PINNED",
+                            f"peer co-signature {att.fp} isn't pinned for seq {att.seq}",
+                        )
+                        break
+                    if not pinned(att) and not held_here(ex_peer, att.fp):
+                        if (ex_peer, att.fp) not in unanchored_peers:
+                            unanchored_peers.append((ex_peer, att.fp))
+                        continue
                     if ex_peer not in peer_names:
                         peer_names.append(ex_peer)
-                if v.status == "VALID" and peer_names:
+                if v.status == "VALID" and peer_names and not unanchored_peers:
                     peer_note = f"peer-attested by {', '.join(peer_names)}"
                     v.label = f"{v.label}; {peer_note}" if v.label else peer_note
             raw_source = line.obj.get("coupled_from") if line else None
@@ -1305,8 +1336,21 @@ def verify_case(
                     f"signed by {line.obj.get('examiner')} {line.fp}, a key that isn't "
                     "held here or pinned"
                 )
-        elif item_id in legacy_by_item and status == "APPROVED":
-            v = _legacy_verdict(item_id, kind, item, legacy_by_item[item_id])
+            if v.status in ("VALID", "UNANCHORED") and unanchored_peers:
+                v.status = "UNANCHORED"
+                for p_ex, p_fp in unanchored_peers:
+                    v.detail.append(
+                        f"peer co-signed by {p_ex} {p_fp}, a key that isn't "
+                        "held here or pinned"
+                    )
+        elif (
+            item_id in legacy_by_item
+            and status == "APPROVED"
+            and item_id not in latest_of
+        ):
+            v = _legacy_verdict(
+                item_id, kind, item, legacy_by_item[item_id], case_id=case_id
+            )
             v.view = 0
         elif status == "APPROVED":
             v = ItemVerdict(
@@ -1316,6 +1360,13 @@ def verify_case(
                 "its only 0.6 lines aren't in the 0.6 history signing froze, so they don't count"
                 if item_id in uncounted
                 else "no approval record exists for this item",
+            )
+        elif item_id in latest_of:
+            v = ItemVerdict(
+                item_id,
+                kind,
+                "UNSIGNED_STATUS",
+                "peer co-signature exists without a primary signed decision",
             )
         else:
             continue
@@ -1334,7 +1385,8 @@ def verify_case(
 
     resting = [
         i for i, (_, it) in items.items()
-        if it.get("status") == "APPROVED" and i not in latest_of
+        if it.get("status") == "APPROVED"
+        and not any(ln.obj.get("decision") != "attest" for ln in latest_of.get(i, []))
     ]  # fmt: skip
     if resting:
         result.failures += prefix_problems
@@ -1361,9 +1413,24 @@ def verify_case(
         )
 
     if (Path(case_dir) / "ledger" / "anchors.jsonl").exists():
+        from vhir_cli.case_io import load_case_meta
         from vhir_cli.rfc3161 import verify_case_anchors_log
 
-        tsa_notices, tsa_failures = verify_case_anchors_log(Path(case_dir))
+        actual_uuid = str(load_case_meta(Path(case_dir)).get("case_uuid") or "")
+        verified_hashes: dict[str, dict[int, str]] = {
+            cid: {
+                ln.seq: ledger.body_hash(ledger.body_of(ln.obj))
+                for ln in ch.lines
+                if ln.sig_ok and (ch.broken_at is None or ln.seq < ch.broken_at)
+            }
+            for cid, ch in chains.items()
+        }
+        tsa_notices, tsa_failures = verify_case_anchors_log(
+            Path(case_dir),
+            case_id=case_id,
+            case_uuid=actual_uuid,
+            chain_hashes=verified_hashes,
+        )
         result.notices.extend(tsa_notices)
         result.failures.extend(tsa_failures)
 
@@ -1658,7 +1725,9 @@ def _cascade_unsupported(
     return ""
 
 
-def _legacy_verdict(item_id, kind, item, lines) -> ItemVerdict:
+def _legacy_verdict(
+    item_id, kind, item, lines, case_id: str | None = None
+) -> ItemVerdict:
     last = lines[-1]
     try:
         snap = json.loads(last.get("content_snapshot", ""))
@@ -1667,7 +1736,16 @@ def _legacy_verdict(item_id, kind, item, lines) -> ItemVerdict:
     if isinstance(snap, dict) and kind == "ioc":
         snap = {k: v for k, v in snap.items() if k not in IOC_DERIVED_KEYS}
     now = json.loads(signed_text(item, kind, 0))
-    if snap != now or item.get("approved_by") != last.get("approved_by"):
+    wrong_case = case_id is not None and last.get("case_id") not in (None, "", case_id)
+    wrong_at = last.get("approved_at") is not None and item.get(
+        "approved_at"
+    ) != last.get("approved_at")
+    if (
+        wrong_case
+        or snap != now
+        or item.get("approved_by") != last.get("approved_by")
+        or wrong_at
+    ):
         return ItemVerdict(
             item_id, kind, "ALTERED_AFTER_APPROVAL", "changed since its 0.6 approval",
             [f"0.6 content: {last.get('content_snapshot', '')}; approved by {last.get('approved_by')} at {last.get('approved_at')}"],

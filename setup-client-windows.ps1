@@ -502,7 +502,7 @@ if ($CaCert) {
 
 $normalizedPin = $null
 if ($GatewayCertSha256) {
-    $normalizedPin = ($GatewayCertSha256 -replace ':', '').Trim().ToLowerInvariant()
+    $normalizedPin = (($GatewayCertSha256.Trim() -replace '^(?i)sha256:\s*', '') -replace ':', '').Trim().ToLowerInvariant()
     if ($normalizedPin -notmatch '^[0-9a-f]{64}\z') {
         Write-Err "Invalid -GatewayCertSha256 fingerprint (expected 64 hex characters): $GatewayCertSha256"
         exit 1
@@ -1488,6 +1488,8 @@ $settingsObj = @{
             "Edit(~/.claude/agents/**)",
             "Edit(/.claude/skills/**)",
             "Edit(/.claude/agents/**)",
+            "Edit(~/.agents/**)",
+            "Edit(~/.codex/**)",
             "Edit(**/host-observations.jsonl)",
             "Edit(**/host-decisions.jsonl)",
             "Edit(**/host-ops.json)",

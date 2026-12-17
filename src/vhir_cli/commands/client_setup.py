@@ -334,7 +334,7 @@ def _setup_client(args, identity: dict) -> None:
         sys.exit(1)
     if client == "codex":
         _codex_version_note()  # a codex that can't be run stops setup here
-    elif client == "claude-code" and "PYTEST_CURRENT_TEST" not in os.environ:
+    elif client == "claude-code":
         _claude_version_note()
     if client != "codex":  # its Codex options are refused before anything is asked
         _codex_provider(args, client, store=False)
@@ -1469,7 +1469,9 @@ def _ensure_signing_dirs_fresh() -> None:
 
     try:
         subprocess.run(
-            [sys.executable, "-I", "-c", _ENSURE_SCRIPT], timeout=900, check=False
+            [sys.executable, "-I", "-B", "-c", _ENSURE_SCRIPT],
+            timeout=900,
+            check=False,
         )
     except (OSError, subprocess.SubprocessError) as e:
         human_steps.add(

@@ -290,6 +290,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_reject.add_argument(
         "--analyst", dest="examiner_override", help="(deprecated, use --examiner)"
     )
+    p_reject.add_argument(
+        "--full-hash",
+        action="store_true",
+        help="Re-hash all cited evidence files bypassing stat cache",
+    )
+    p_reject.add_argument(
+        "--tsa-url",
+        default=None,
+        help="RFC 3161 Time-Stamp Authority HTTP(S) URL",
+    )
+    p_reject.add_argument(
+        "--tsa-ca-cert",
+        default=None,
+        help="Custom CA PEM bundle for RFC 3161 TSA verification",
+    )
+    p_reject.add_argument(
+        "--anchor-out",
+        default=None,
+        help="Write detached offline/RFC 3161 head-anchor receipt JSON to PATH",
+    )
 
     # case (init, activate, close, migrate)
     p_case = sub.add_parser("case", help="Case management")

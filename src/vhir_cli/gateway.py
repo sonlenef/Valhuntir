@@ -173,8 +173,12 @@ def remote_pinned_opener(cert_sha256: str, ca_cert: str | None = None):
     """Build an HTTPS opener pinned to a remote gateway's leaf cert SHA-256."""
     from vhir_cli._net_pin import build_pinned_opener
 
+    resolved_ca: str | None = None
+    if ca_cert:
+        p = Path(ca_cert).expanduser()
+        resolved_ca = str(p if p.is_absolute() else (Path.cwd() / p))
     try:
-        return build_pinned_opener(cert_sha256, ca_cert=remote_ca_cert(ca_cert))
+        return build_pinned_opener(cert_sha256, ca_cert=resolved_ca)
     except (OSError, ssl.SSLError, ValueError) as e:
         raise GatewayCertError(str(e)) from e
 

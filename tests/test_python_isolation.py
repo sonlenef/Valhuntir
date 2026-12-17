@@ -72,7 +72,7 @@ def test_setup_client_enforces_http_gateway_and_isolated_signing_helper(
         lambda cmd, *a, **k: launched.append(list(cmd)),
     )
     cs._ensure_signing_dirs_fresh()
-    assert launched == [[sys.executable, "-I", "-c", cs._ENSURE_SCRIPT]]
+    assert launched == [[sys.executable, "-I", "-B", "-c", cs._ENSURE_SCRIPT]]
 
 
 def test_the_pytorch_probe_never_imports_from_the_cwd(tmp_path, monkeypatch):

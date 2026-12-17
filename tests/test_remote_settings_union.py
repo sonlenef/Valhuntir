@@ -51,10 +51,10 @@ def _deny(text):
 
 
 @pytest.mark.parametrize("script", [LINUX, MAC, WIN], ids=["linux", "macos", "windows"])
-def test_each_script_carries_the_home_and_host_rules_without_codex(script):
+def test_each_script_carries_the_home_host_and_codex_rules(script):
     deny = _deny(script)
     assert all(f'"{r}"' in deny for r in NEW_RULES)
-    assert ".codex" not in deny and ".agents" not in deny
+    assert '"Edit(~/.codex/**)"' in deny and '"Edit(~/.agents/**)"' in deny
 
 
 @pytest.mark.skipif(shutil.which("python3") is None, reason="python3 not installed")

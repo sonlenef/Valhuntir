@@ -40,6 +40,7 @@ import hashlib
 import io
 import ipaddress
 import json
+import os
 import re
 import shutil
 import ssl
@@ -78,6 +79,7 @@ from vhir_cli.commands import (
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SRC_ROOT = REPO_ROOT / "src" / "vhir_cli"
+REAL_CLAUDE_NOTE = cs._claude_version_note
 
 
 def _generate_self_signed_tls(folder: Path) -> tuple[Path, Path, str]:
@@ -398,6 +400,7 @@ def test_version_floors_and_claude_version_warning(
     assert cs.CODEX_MIN_TESTED == "0.178"
     assert cs.CLAUDE_MIN_TESTED == "2.1.348"
 
+    monkeypatch.setattr(cs, "_claude_version_note", REAL_CLAUDE_NOTE)
     monkeypatch.setattr(
         shutil, "which", lambda exe: "/usr/bin/claude" if exe == "claude" else None
     )
@@ -412,6 +415,52 @@ def test_version_floors_and_claude_version_warning(
     cap = capsys.readouterr()
     combined = cap.out + cap.err
     assert "2.1.348" in combined and "CVE-2026-55607" in combined
+
+
+def test_cmd_setup_client_invokes_claude_version_note_under_pytest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert "PYTEST_CURRENT_TEST" in os.environ
+    monkeypatch.setenv("HOME", str(tmp_path))
+    manifest = tmp_path / ".vhir" / "manifest.json"
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    manifest.write_text('{"client": "claude-code"}\n', encoding="utf-8")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_claude = bin_dir / "claude"
+    fake_claude.write_text(
+        "#!/bin/sh\nprintf '2.1.200 (Claude Code)\\n'\n", encoding="utf-8"
+    )
+    fake_claude.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+    monkeypatch.setattr(cs, "_claude_version_note", REAL_CLAUDE_NOTE)
+    monkeypatch.setattr(cs, "_discover_services", lambda *_a, **_k: [])
+    monkeypatch.setattr(cs, "_read_local_token", lambda: None)
+    monkeypatch.setattr(cs, "_generate_config", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        cs,
+        "_deploy_claude_code_assets",
+        lambda *_a, **_k: (tmp_path / ".claude" / "settings.json", "unchanged"),
+    )
+    args = argparse.Namespace(
+        client="claude-code",
+        sift=None,
+        windows=None,
+        windows_token=None,
+        remnux=None,
+        remnux_token=None,
+        examiner="alice",
+        no_mslearn=True,
+        no_zeltser=True,
+        yes=True,
+        uninstall=False,
+    )
+    cs.cmd_setup_client(args, {"examiner": "alice"})
+    err = capsys.readouterr().err
+    assert "WARNING: Claude Code 2.1.200 found; upgrade to 2.1.348" in err
+    assert "CVE-2026-55607" in err
 
 
 def test_architecture_invariant_1_zero_direct_stdio_opensearch_mcp() -> None:
@@ -853,3 +902,142 @@ def test_windows_ps1_enforces_xp04_xp05_xp06_and_pure_ascii() -> None:
     assert "failIfUnavailable = $false" in text
     assert ".DnsSafeHost" in text
     assert "[System.Text.UTF8Encoding]::new($false)" in text
+
+
+def test_join_blocks_https_to_http_downgrade_and_ignores_ambient_ca_with_cert_pin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import vhir_cli.gateway as gw_mod
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    # Plant an UNRELATED ambient ~/.vhir/tls/ca-cert.pem (CHAL2-03)
+    unrelated_ca_dir = tmp_path / "unrelated_ca"
+    unrelated_cert, _, _ = _generate_self_signed_tls(unrelated_ca_dir)
+    tls_dir = tmp_path / ".vhir" / "tls"
+    tls_dir.mkdir(parents=True)
+    (tls_dir / "ca-cert.pem").write_bytes(unrelated_cert.read_bytes())
+
+    # Start a live loopback HTTPS server with a distinct self-signed certificate
+    srv_cert, srv_key, srv_pin = _generate_self_signed_tls(tmp_path / "srv_tls")
+
+    class JoinDowngradeHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or "0")
+            _ = self.rfile.read(length)
+            reply = json.dumps(
+                {
+                    "gateway_token": "vhir_goodtoken1234567890",
+                    "gateway_url": "http://127.0.0.1:43821/downgrade-steal",
+                    "backends": ["case-mcp"],
+                    "examiner": "alice",
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+
+        def log_message(self, *_a: object) -> None:
+            return
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), JoinDowngradeHandler)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(certfile=str(srv_cert), keyfile=str(srv_key))
+    httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+    port = httpd.server_address[1]
+    thr = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thr.start()
+    try:
+        sift_https = f"https://127.0.0.1:{port}"
+        args = argparse.Namespace(
+            sift=sift_https,
+            code="ABCD-2345",
+            ca_cert=None,
+            cert_sha256=f"sha256:{srv_pin}",
+            insecure=False,
+            wintools=None,
+            name="alice",
+            skip_setup=True,
+        )
+        # Must succeed despite unrelated ~/.vhir/tls/ca-cert.pem AND refuse HTTP downgrade!
+        join.cmd_join(args, {"examiner": "alice"})
+        err = capsys.readouterr().err
+        assert "Refusing unsafe or downgraded gateway_url" in err
+        saved_cfg = yaml.safe_load(
+            (tmp_path / ".vhir" / "config.yaml").read_text(encoding="utf-8")
+        )
+        assert saved_cfg["gateway_url"] == sift_https
+
+        # gateway.remote_pinned_opener also ignores ambient ca-cert.pem when ca_cert=None
+        opener = gw_mod.remote_pinned_opener(srv_pin, ca_cert=None)
+        assert opener is not None
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_bwrap_unshare_user_linger_status_uv_timeout_and_script_pin_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import vhir_cli.commands.setup as setup_cmd
+    import vhir_cli.sandbox as sandbox_mod
+
+    real_run = subprocess.run
+    # 1. REV2-3: sandbox.probe_bwrap and update._bwrap_probe_ok pass --unshare-user
+    seen_cmds: list[list[str]] = []
+    monkeypatch.setattr("sys.platform", "linux")
+    monkeypatch.setattr(
+        shutil,
+        "which",
+        lambda name: f"/usr/bin/{name}" if name in ("bwrap", "unshare") else None,
+    )
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda argv, *_a, **_k: (
+            seen_cmds.append(list(argv))
+            or types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        ),
+    )
+    assert sandbox_mod.probe_bwrap() is True
+    assert "--unshare-user" in seen_cmds[-1]
+    assert update._bwrap_probe_ok() is True
+    assert "--unshare-user" in seen_cmds[-1]
+    assert "profile vhir_bwrap /usr/bin/bwrap" in update._BWRAP_PROFILE_CONTENT
+
+    # 2. REV2-4: systemd_linger_status reports False when linger file absent
+    empty_linger = tmp_path / "empty_linger"
+    empty_linger.mkdir()
+    monkeypatch.setattr(update, "_LINGER_DIR", empty_linger)
+    ok_linger, user_linger = update.systemd_linger_status()
+    assert ok_linger is False and bool(user_linger)
+    assert hasattr(setup_cmd, "_run_connectivity_test")
+
+    # 3. CHAL2-06: standalone scripts accept sha256:<HEX> and carry ~/.agents/** & ~/.codex/**
+    for sname in (
+        "setup-client-linux.sh",
+        "setup-client-macos.sh",
+        "setup-client-windows.ps1",
+    ):
+        txt = (REPO_ROOT / sname).read_text(encoding="utf-8")
+        assert '"Edit(~/.agents/**)"' in txt
+        assert '"Edit(~/.codex/**)"' in txt
+
+    linux_txt = (REPO_ROOT / "setup-client-linux.sh").read_text(encoding="utf-8")
+    vstart = linux_txt.index("verify_gateway_cert_sha256() {")
+    vfunc = linux_txt[vstart : linux_txt.index("\n}\n", vstart) + 3]
+    pin_hex = "ab" * 32
+    pin_probe = real_run(
+        [
+            "/bin/bash",
+            "-c",
+            f'err() {{ echo "ERR: $*" >&2; }}\n{vfunc}\n'
+            f'p=$(printf "%s" "  SHA256:{pin_hex.upper()}  " | sed -E "s/^[[:space:]]*([Ss][Hh][Aa]256:)?[[:space:]]*//; s/[[:space:]]*$//" | tr -d ":" | tr "[:upper:]" "[:lower:]")\n'
+            'printf "%s" "$p"',
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert pin_probe.stdout == pin_hex

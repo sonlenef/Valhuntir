@@ -386,3 +386,278 @@ def test_concurrent_todo_add_preserves_all_entries_and_provenance_escapes_zalgo(
     flines = provenance_view.finding_lines({"id": "F-1", "title": "T" + "\u0301" * 6})
     assert "\u0301" * 4 not in "\n".join(flines)
     assert signal.SIGKILL > 0
+
+
+# ---------------------------------------------------------------------------
+# 6. Tier-5 Cluster B Regressions (backup/migrate/report/p_reject/corrupt CLI)
+# ---------------------------------------------------------------------------
+
+
+def test_backup_fifo_manifest_locked_audit_relocation_dangling_ledger_and_snapshots_env(
+    m2_case: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import subprocess
+    import types
+
+    # 1. BUG-C4-01: FIFO backup-manifest.json fails immediately without hanging
+    fifo_dir = tmp_path / "hostile_fifo_bk"
+    fifo_dir.mkdir()
+    os.mkfifo(fifo_dir / "backup-manifest.json")
+    t0 = time.monotonic()
+    assert backup_cmd._verify_backup(fifo_dir) is False
+    assert (time.monotonic() - t0) < 1.0
+    assert "cannot read backup-manifest.json" in capsys.readouterr().err
+
+    # Symlink backup_path refused in cmd_restore
+    sym_bk = tmp_path / "sym_bk"
+    sym_bk.symlink_to(fifo_dir)
+    with pytest.raises(SystemExit) as exc_sym:
+        backup_cmd.cmd_restore(
+            Namespace(
+                backup_path=str(sym_bk),
+                target=None,
+                skip_opensearch=True,
+                skip_ledger=True,
+            ),
+            {"examiner": "alice"},
+        )
+    assert exc_sym.value.code == 1
+
+    # 2. BUG-C4-03: 0o444 locked audit/*.jsonl relocates cleanly during restore --target
+    aud_file = m2_case / "audit" / "cli-exec.jsonl"
+    aud_file.write_text(
+        '{"audit_id": "cliexec-alice-001", "tool": "exec"}\n', encoding="utf-8"
+    )
+    aud_file.chmod(0o444)
+    bk_dest = tmp_path / "backups"
+    res_bk = backup_cmd.create_backup_data(
+        m2_case, bk_dest, examiner="alice", include_opensearch=False
+    )
+    bk_folder = Path(res_bk["backup_path"])
+    assert backup_cmd._verify_backup(bk_folder) is True
+
+    reloc_target = tmp_path / "relocated_case"
+    backup_cmd.cmd_restore(
+        Namespace(
+            backup_path=str(bk_folder),
+            target=str(reloc_target),
+            skip_opensearch=True,
+            skip_ledger=True,
+        ),
+        {"examiner": "alice"},
+    )
+    reloc_aud = reloc_target / "audit" / "cli-exec.jsonl"
+    assert stat.S_IMODE(reloc_aud.stat().st_mode) == 0o444
+    lines = [
+        json.loads(ln)
+        for ln in reloc_aud.read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    assert len(lines) == 2 and lines[-1]["tool"] == "restore"
+    assert not (reloc_target / ".restore-in-progress").exists()
+
+    # 3. REV1-1 / REV2-1: _install_ledger refuses dangling destination symlink before sudo
+    backup_cmd.VERIFICATION_DIR.mkdir(parents=True, exist_ok=True)
+    dangling_target = tmp_path / "root_owned_cron"
+    dangling_link = backup_cmd.VERIFICATION_DIR / "INC-DANGLING.jsonl"
+    dangling_link.symlink_to(dangling_target)
+    sudo_calls: list[list[str]] = []
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda argv, *_a, **_k: (
+            sudo_calls.append(list(argv))
+            or types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        ),
+    )
+    why = backup_cmd._install_ledger(
+        b'{"finding_id":"F-1"}\n', "INC-DANGLING", tmp_path
+    )
+    assert "symlink" in why.lower() or "existing" in why.lower()
+    assert sudo_calls == []
+    assert not dangling_target.exists()
+
+    # Clean _install_ledger uses cp -P -- and numeric uid:gid chown -h --
+    dangling_link.unlink()
+    why_ok = backup_cmd._install_ledger(
+        b'{"finding_id":"F-1"}\n', "INC-CLEAN", tmp_path
+    )
+    assert why_ok == ""
+    assert sudo_calls[0][:4] == ["sudo", "cp", "-P", "--"]
+    assert sudo_calls[1][:3] == ["sudo", "chown", "-h"]
+    assert "--" in sudo_calls[1]
+
+
+def test_migrate_examiner_slug_validation_0444_protection_and_report_intra_symlink(
+    m2_case: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from vhir_cli import main as main_mod
+    from vhir_cli.commands import migrate as migrate_cmd
+
+    # 1. REV2-6: p_reject accepts --full-hash, --tsa-url, --tsa-ca-cert, --anchor-out
+    parsed_rej = main_mod.build_parser().parse_args(
+        [
+            "reject",
+            "--full-hash",
+            "--tsa-url",
+            "https://tsa.example.test/tsr",
+            "--tsa-ca-cert",
+            "/etc/ssl/tsa.pem",
+            "--anchor-out",
+            str(tmp_path / "rej_anchor.json"),
+            "F-alice-001",
+        ]
+    )
+    assert parsed_rej.full_hash is True
+    assert parsed_rej.tsa_url == "https://tsa.example.test/tsr"
+
+    # 2. REV1-2 / REV2-2: migrate rejects --examiner traversal and writes 0o444 findings/timeline
+    monkeypatch.setenv("VHIR_CASES_DIR", str(tmp_path / "cases"))
+    mig_case = tmp_path / "cases" / "INC-MIG"
+    (mig_case / "examiners" / "alice").mkdir(parents=True)
+    (mig_case / "examiners" / "BAD..NAME").mkdir(parents=True)
+    (mig_case / "CASE.yaml").write_text(
+        "case_id: INC-MIG\nstatus: open\nexaminer: alice\n", encoding="utf-8"
+    )
+    (mig_case / "examiners" / "alice" / "findings.json").write_text(
+        json.dumps([{"id": "F-001", "status": "DRAFT", "title": "Legacy"}]),
+        encoding="utf-8",
+    )
+    (mig_case / "examiners" / "alice" / "timeline.json").write_text(
+        "[]", encoding="utf-8"
+    )
+
+    with pytest.raises(SystemExit) as exc_trav:
+        migrate_cmd.cmd_migrate(
+            Namespace(case="INC-MIG", examiner="../outside", import_all=False),
+            {"examiner": "alice"},
+        )
+    assert exc_trav.value.code == 1
+    assert "Error:" in capsys.readouterr().err
+
+    migrate_cmd.cmd_migrate(
+        Namespace(case="INC-MIG", examiner="alice", import_all=True),
+        {"examiner": "alice"},
+    )
+    assert stat.S_IMODE((mig_case / "findings.json").stat().st_mode) == 0o444
+    assert stat.S_IMODE((mig_case / "timeline.json").stat().st_mode) == 0o444
+
+    # 3. BUG-C4-04: report --save blocks intra-reports symlink & .. segments & 0o444 target
+    sealed = m2_case / "reports" / "sealed.txt"
+    sealed.write_text("SEALED_444", encoding="utf-8")
+    sealed.chmod(0o444)
+    intra_link = m2_case / "reports" / "intra_link.txt"
+    intra_link.symlink_to(sealed)
+
+    for bad_save in (
+        str(m2_case / "audit" / ".." / "reports" / "intra_link.txt"),
+        str(intra_link),
+        str(sealed),
+    ):
+        with pytest.raises(SystemExit) as exc_rep:
+            report_cmd._save_output(m2_case, bad_save, "NEW_CONTENT", None)
+        assert exc_rep.value.code == 1
+    assert sealed.read_text(encoding="utf-8") == "SEALED_444"
+
+
+def test_corrupt_state_cli_vectors_exit_cleanly_without_tracebacks(
+    tmp_path: Path,
+) -> None:
+    import subprocess
+
+    home = tmp_path / "home"
+    cases = tmp_path / "cases"
+    store = tmp_path / "store"
+    (home / ".vhir").mkdir(parents=True)
+    cases.mkdir(parents=True)
+    for sub in ("keys", "ledger", "verification", "passwords"):
+        (store / sub).mkdir(parents=True, mode=0o700)
+
+    cdir = cases / "INC-CORRUPT"
+    for sub in ("evidence", "extractions", "audit", "reports"):
+        (cdir / sub).mkdir(parents=True)
+    (cdir / "CASE.yaml").write_text(
+        "case_id: INC-CORRUPT\nstatus: open\nexaminer: alice\n", encoding="utf-8"
+    )
+    (cdir / "findings.json").write_text("[]", encoding="utf-8")
+    (cdir / "timeline.json").write_text("[]", encoding="utf-8")
+    (cdir / "todos.json").write_text("[]", encoding="utf-8")
+    (home / ".vhir" / "active_case").write_text(str(cdir), encoding="utf-8")
+
+    # Run via python -c invoking vhir_cli.main:main with isolated store redirects
+    def _invoke(
+        argv: list[str], *, unset_exam: bool = False
+    ) -> subprocess.CompletedProcess[str]:
+        env = {
+            **os.environ,
+            "HOME": str(home),
+            "VHIR_CASES_DIR": str(cases),
+        }
+        if unset_exam:
+            env.pop("VHIR_EXAMINER", None)
+            env.pop("VHIR_ANALYST", None)
+        else:
+            env["VHIR_EXAMINER"] = "alice"
+        env.pop("VHIR_CASE_DIR", None)
+        code = (
+            "import sys; from pathlib import Path; "
+            "from vhir_cli import keys, ledger, verification, approval_auth, main; "
+            f"s = Path({str(store)!r}); "
+            "keys.KEYS_DIR = s / 'keys'; ledger.LEDGER_DIR = s / 'ledger'; "
+            "verification.VERIFICATION_DIR = s / 'verification'; "
+            "approval_auth._PASSWORDS_DIR = s / 'passwords'; "
+            f"sys.argv = ['vhir', *{argv!r}]; main.main()"
+        )
+        return subprocess.run(
+            [sys.executable, "-B", "-c", code],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # 1. BUG-C1-01: corrupt keys/<examiner>.json
+    (store / "keys" / "alice.json").write_text("{corrupt-json!!", encoding="utf-8")
+    (store / "keys" / "alice.json").chmod(0o600)
+    r_keys = _invoke(["config", "--setup-password"])
+    assert r_keys.returncode == 1 and "Traceback" not in r_keys.stderr
+    (store / "keys" / "alice.json").unlink()
+
+    # 2–3. CHAL2-05 #1-#2 (+ identity.py unset VHIR_EXAMINER): non-UTF-8 config.yaml
+    (home / ".vhir" / "config.yaml").write_bytes(b"\xff\xfe\x00\x81")
+    for cmd_args in (["config", "--show"], ["config", "--examiner", "bob"]):
+        r_cfg = _invoke(cmd_args, unset_exam=True)
+        assert r_cfg.returncode == 1 and "Traceback" not in r_cfg.stderr
+    (home / ".vhir" / "config.yaml").unlink()
+
+    # 4–6. CHAL2-05 #3-#5: non-UTF-8 active_case
+    (home / ".vhir" / "active_case").write_bytes(b"\xff\xfe\xfd")
+    for cmd_args in (["case", "status"], ["todo"], ["review"]):
+        r_act = _invoke(cmd_args)
+        assert r_act.returncode == 1 and "Traceback" not in r_act.stderr
+    (home / ".vhir" / "active_case").write_text(str(cdir), encoding="utf-8")
+
+    # 7–11. CHAL2-05 #6-#10: malformed todos.json (non-dict item & missing todo_id)
+    for payload in ('["not_a_dict"]', '[{"status": "open", "description": "no id"}]'):
+        (cdir / "todos.json").write_text(payload, encoding="utf-8")
+        for cmd_args in (["todo"], ["review", "--todos"], ["case", "status"]):
+            r_td = _invoke(cmd_args)
+            assert r_td.returncode == 1 and "Traceback" not in r_td.stderr
+    (cdir / "todos.json").write_text("[]", encoding="utf-8")
+
+    # 12–14. CHAL2-05 #11-#13: invalid YAML and non-UTF-8 bytes in CASE.yaml
+    for raw_yaml in (b":::invalid: [yaml\n", b"\xff\xfe\xfd"):
+        (cdir / "CASE.yaml").write_bytes(raw_yaml)
+        for cmd_args in (
+            ["case", "status"],
+            ["case", "reopen", "INC-CORRUPT"],
+            ["case", "close", "INC-CORRUPT"],
+        ):
+            r_cy = _invoke(cmd_args)
+            assert r_cy.returncode == 1 and "Traceback" not in r_cy.stderr

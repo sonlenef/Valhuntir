@@ -63,11 +63,11 @@ _BWRAP_ZZ_PROFILE_NAME = "zz-vhir-bwrap"
 _BWRAP_PROFILE_CONTENT = """\
 # AppArmor profile for bubblewrap — grants user namespace access.
 # Installed by Valhuntir for Claude Code and Codex kernel sandboxes.
-# Safe to remove: sudo rm /etc/apparmor.d/zz-vhir-bwrap /etc/apparmor.d/bwrap && sudo systemctl reload apparmor
+# Safe to remove: sudo rm -f /etc/apparmor.d/zz-vhir-bwrap /etc/apparmor.d/disable/bwrap-userns-restrict /etc/apparmor.d/bwrap && sudo systemctl reload apparmor
 abi <abi/4.0>,
 include <tunables/global>
 
-profile bwrap /usr/bin/bwrap flags=(unconfined) {
+profile vhir_bwrap /usr/bin/bwrap flags=(unconfined) {
   userns,
   include if exists <local/bwrap>
 }
@@ -75,7 +75,12 @@ profile bwrap /usr/bin/bwrap flags=(unconfined) {
 
 
 def _bwrap_probe_ok() -> bool:
-    """Return True if bubblewrap can create both user and network namespaces."""
+    """Return True if bubblewrap can create user (including nested) and network namespaces."""
+    import shutil
+
+    true_bin = "/bin/true" if Path("/bin/true").exists() else "/usr/bin/true"
+    unshare_bin = shutil.which("unshare")
+    inner = [unshare_bin, "-Ur", true_bin] if unshare_bin else [true_bin]
     try:
         result = subprocess.run(
             [
@@ -86,7 +91,7 @@ def _bwrap_probe_ok() -> bool:
                 "--unshare-user",
                 "--unshare-net",
                 "--",
-                "/bin/true",
+                *inner,
             ],
             capture_output=True,
             text=True,
@@ -120,14 +125,51 @@ def _ensure_bwrap_profile() -> None:
     except (subprocess.TimeoutExpired, OSError):
         return
 
-    # On Ubuntu 25.04+/26.04, stock `bwrap-userns-restrict` loads after `bwrap`
-    # alphabetically; `zz-vhir-bwrap` loads last and overrides cleanly.
+    # On Ubuntu 25.04+/26.04, disable stock `bwrap-userns-restrict` so
+    # `apparmor_parser -a` at boot has zero duplicate `/usr/bin/bwrap` attachment,
+    # and install `zz-vhir-bwrap` (`profile vhir_bwrap`).
     default_bwrap_path = Path("/etc/apparmor.d/bwrap")
     target_path = (
         _BWRAP_PROFILE_PATH.with_name(_BWRAP_ZZ_PROFILE_NAME)
         if default_bwrap_path == _BWRAP_PROFILE_PATH
         else _BWRAP_PROFILE_PATH
     )
+    apparmor_dir = target_path.parent
+    stock_restrict = apparmor_dir / "bwrap-userns-restrict"
+    if stock_restrict.is_file():
+        disable_dir = apparmor_dir / "disable"
+        disable_link = disable_dir / "bwrap-userns-restrict"
+        try:
+            subprocess.run(
+                ["sudo", "install", "-d", "-m", "0755", "--", str(disable_dir)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            subprocess.run(
+                ["sudo", "ln", "-sfn", "--", str(stock_restrict), str(disable_link)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            subprocess.run(
+                ["sudo", "apparmor_parser", "-R", str(stock_restrict)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+    if target_path.name == _BWRAP_ZZ_PROFILE_NAME and default_bwrap_path.is_file():
+        try:
+            subprocess.run(
+                ["sudo", "rm", "-f", "--", str(default_bwrap_path)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            pass
 
     if target_path.is_file():
         print("  Sandbox: bwrap profile exists but sandbox failing. Reloading...")
@@ -182,6 +224,24 @@ def _valid_posix_account(user: str) -> bool:
     return bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,31}\$?", user))
 
 
+def systemd_linger_status() -> tuple[bool, str | None]:
+    """Return ``(enabled, username)`` for systemd user linger on Linux."""
+    import getpass
+
+    if sys.platform != "linux":
+        return True, None
+    try:
+        user = getpass.getuser()
+    except Exception:  # noqa: BLE001
+        return True, None
+    if not _valid_posix_account(user):
+        return True, None
+    try:
+        return (_LINGER_DIR / user).exists(), user
+    except OSError:
+        return True, None
+
+
 def _check_systemd_linger() -> None:
     """Ensure systemd user linger is enabled so vhir-gateway survives logout."""
     import getpass
@@ -225,13 +285,17 @@ def _check_systemd_linger() -> None:
         )
 
 
+_PASSWORDS_DIR = Path("/var/lib/vhir/passwords")
+_PINS_DIR = Path("/var/lib/vhir/pins")
+
+
 def _ensure_password_dir() -> None:
     """Ensure /var/lib/vhir/passwords/ exists, migrating from pins/ if needed,
     and the signing folders keys/ and ledger/ (the case lock lives there)."""
     from vhir_cli import _platform
 
-    passwords_dir = Path("/var/lib/vhir/passwords")
-    pins_dir = Path("/var/lib/vhir/pins")
+    passwords_dir = _PASSWORDS_DIR
+    pins_dir = _PINS_DIR
     _ensure_signing_dirs()
 
     if passwords_dir.is_dir():
@@ -1720,7 +1784,13 @@ def _install_packages(
     for p in pkg_paths:
         cmd.extend(["-e", p])
 
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+    except subprocess.TimeoutExpired:
+        human_steps.add(
+            "  Package install timed out after 900 seconds.",
+        )
+        _stop_part_way(args)
     if result.returncode != 0:
         human_steps.add(
             f"  Package install failed: {result.stderr.strip()}",

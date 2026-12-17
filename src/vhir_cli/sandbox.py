@@ -225,16 +225,27 @@ def probe_landlock_abi() -> int:
 
 
 def probe_bwrap(bwrap_path: str | None = None) -> bool:
-    """Return True if `bwrap` is installed and unprivileged namespaces succeed."""
+    """Return True if `bwrap` is installed and unprivileged user+net namespaces succeed."""
     if not sys.platform.startswith("linux"):
         return False
     exe = bwrap_path or shutil.which("bwrap")
     if not exe:
         return False
     true_bin = "/bin/true" if os.path.exists("/bin/true") else "/usr/bin/true"
+    unshare_bin = shutil.which("unshare")
+    inner = [unshare_bin, "-Ur", true_bin] if unshare_bin else [true_bin]
     try:
         proc = subprocess.run(
-            [exe, "--ro-bind", "/", "/", "--unshare-net", "--", true_bin],
+            [
+                exe,
+                "--ro-bind",
+                "/",
+                "/",
+                "--unshare-user",
+                "--unshare-net",
+                "--",
+                *inner,
+            ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=5,

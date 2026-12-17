@@ -1,7 +1,7 @@
 """Migrate cases from old examiners/ directory structure to flat layout.
 
 Usage:
-  vhir case migrate [--case-dir <path>] [--examiner <name>] [--import-all]
+  vhir case migrate [--case <id>] [--examiner <name>] [--import-all]
 
 Detects the old examiners/ subdirectory structure and flattens it:
 - Re-IDs findings: F-001 → F-alice-001
@@ -29,17 +29,30 @@ from vhir_cli import ledger
 from vhir_cli._platform import is_reparse_or_symlink
 from vhir_cli.atomic_io import append_jsonl_line
 from vhir_cli.case_io import (
+    CaseError,
     _atomic_write,
+    _protected_write,
+    _validate_examiner,
     case_id_of,
     get_case_dir,
     get_examiner,
 )
+from vhir_cli.identity import valid_name
 
 
 def cmd_migrate(args, identity: dict) -> None:
     """Migrate a case from examiners/ structure to flat layout."""
     case_dir = get_case_dir(getattr(args, "case", None))
-    examiner = getattr(args, "examiner", None) or get_examiner(case_dir)
+    raw_examiner = getattr(args, "examiner", None)
+    if raw_examiner is not None:
+        examiner = str(raw_examiner).strip()
+        try:
+            _validate_examiner(examiner)
+        except CaseError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
+    else:
+        examiner = get_examiner(case_dir)
     import_all = getattr(args, "import_all", False)
 
     examiners_root = case_dir / "examiners"
@@ -63,6 +76,7 @@ def cmd_migrate(args, identity: dict) -> None:
             if d.is_dir()
             and not is_reparse_or_symlink(d)
             and not d.name.startswith(".")
+            and valid_name(d.name)
         ]
         print(f"Examiner directory not found: {exam_dir}", file=sys.stderr)
         if available:
@@ -82,6 +96,12 @@ def cmd_migrate(args, identity: dict) -> None:
                 and not d.name.startswith(".")
                 and d.name != examiner
             ):
+                if not valid_name(d.name):
+                    print(
+                        f"  WARNING: skipping invalid examiner directory name {d.name!r}",
+                        file=sys.stderr,
+                    )
+                    continue
                 examiners_to_process.append(d.name)
         print(f"Import all: merging {len(examiners_to_process)} examiner(s)")
 
@@ -227,10 +247,10 @@ def cmd_migrate(args, identity: dict) -> None:
                     )
                     sys.exit(1)
 
-        _atomic_write(
+        _protected_write(
             case_dir / "findings.json", json.dumps(all_findings, indent=2, default=str)
         )
-        _atomic_write(
+        _protected_write(
             case_dir / "timeline.json", json.dumps(all_timeline, indent=2, default=str)
         )
         _atomic_write(
