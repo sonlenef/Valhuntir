@@ -132,7 +132,7 @@ def test_wf15_case_close_with_anchor_out_tsa_and_standalone_verifier_roundtrip(
 ) -> None:
     """`wf15`: `approve` -> `case close --anchor-out --tsa-url` -> `export case-uco & stix21` -> standalone `vhir-verify.py` pass & tamper fail."""
     case_dir = vhir_env.init_case("INC-2026-3015")
-    vhir_env.enrol_examiner("alice")
+    alice_fp = vhir_env.enrol_examiner("alice")
     ev = case_dir / "evidence" / "System.evtx"
     ev.write_bytes(b"ElfFile\x00" + b"Z" * 1024)
     assert vhir_env.register_evidence(ev).returncode == 0
@@ -183,8 +183,9 @@ def test_wf15_case_close_with_anchor_out_tsa_and_standalone_verifier_roundtrip(
     assert verifier.is_file()
 
     clean_env = {"PATH": "/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1"}
+    pin = ["--expect-key", f"alice={alice_fp}"]
     ok_proc = subprocess.run(
-        [sys.executable, str(verifier), str(case_dir)],
+        [sys.executable, str(verifier), str(case_dir), *pin],
         env=clean_env,
         capture_output=True,
         text=True,
@@ -198,13 +199,13 @@ def test_wf15_case_close_with_anchor_out_tsa_and_standalone_verifier_roundtrip(
     write_protected_json(case_dir / "timeline.json", tl, mode=0o444)
 
     bad_proc = subprocess.run(
-        [sys.executable, str(verifier), str(case_dir)],
+        [sys.executable, str(verifier), str(case_dir), *pin],
         env=clean_env,
         capture_output=True,
         text=True,
         timeout=20,
     )
-    assert bad_proc.returncode in (2, 3)
+    assert bad_proc.returncode == 2, f"{bad_proc.stdout}\n{bad_proc.stderr}"
 
 
 def test_wf16_case_close_reopen_additional_finding_reclose_updates_ledger_copies(

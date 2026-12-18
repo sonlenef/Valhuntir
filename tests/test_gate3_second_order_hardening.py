@@ -338,7 +338,13 @@ def test_retired_key_line_item_verdict_is_invalid(tmp_path: Path) -> None:
     )  # fmt: skip
     sl.add("a", k1, "alice", f_evil, "approve", "APPROVED", AT3)
     sl.write([f1, f2, f_evil])
-    code, report, _ = _run_verifier(sl.case_dir)
+    code, report, _ = _run_verifier(
+        sl.case_dir,
+        "--expect-key",
+        f"alice={_fp(k1)}",
+        "--expect-key",
+        f"alice={_fp(k2)}",
+    )
     assert code == 2
     assert "RETIRED_KEY_USE" in _codes(report)
     assert _statuses(report)["F-EVIL"] == "INVALID"
@@ -429,8 +435,79 @@ def test_attest_superseded_by_a_reject_verifies_cleanly(
         result.failures,
         [(v.item_id, v.status) for v in result.items],
     )
-    code, report, _ = _run_verifier(case_dir)
+    code, report, _ = _run_verifier(
+        case_dir,
+        "--expect-key",
+        f"alice={_fp(alice)}",
+        "--expect-key",
+        f"bob={_fp(bob)}",
+    )
     assert code == 0, report
+
+
+def test_standalone_verifier_never_says_valid_for_an_unpinned_key(
+    tmp_path: Path,
+) -> None:
+    """Regression: with no --expect-key, vhir-verify.py reported every item
+    VALID (exit 0) for whatever key signed it, so a case re-signed end to end
+    with a fresh key under the examiner's name passed, while `vhir review
+    --verify` reported it UNANCHORED (exit 3)."""
+    forger = ed25519.Ed25519PrivateKey.generate()
+    f1 = _finding("F-001", status="APPROVED", approved_by="alice", approved_at=AT1)
+    sl = SignedLedger(tmp_path / CASE_ID)
+    sl.add("a", forger, "alice", f1, "approve", "APPROVED", AT1)
+    sl.write([f1])
+
+    code, report, _ = _run_verifier(sl.case_dir)
+    assert code == 3
+    assert _statuses(report) == {"F-001": "UNANCHORED"}
+    assert report["unanchored"] == [f"alice {_fp(forger)}"]
+
+    vpath = sl.case_dir / "vhir-verify.py"
+    text = subprocess.run(
+        [sys.executable, "-I", "-B", str(vpath), str(sl.case_dir)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+    assert text.returncode == 3
+    assert "Item F-001: UNANCHORED" in text.stdout
+    assert f"UNANCHORED KEY: alice {_fp(forger)}" in text.stderr
+    assert "--expect-key" in text.stderr
+
+    # The examiner's real key, recorded off this machine, exposes the forgery.
+    real = ed25519.Ed25519PrivateKey.generate()
+    code, report, _ = _run_verifier(sl.case_dir, "--expect-key", f"alice={_fp(real)}")
+    assert code == 2
+    assert "KEY_NOT_PINNED" in _codes(report)
+
+    # The right pin verifies cleanly.
+    code, report, _ = _run_verifier(sl.case_dir, "--expect-key", f"alice={_fp(forger)}")
+    assert code == 0 and _statuses(report) == {"F-001": "VALID"}
+
+    # Internal consistency only, asked for by name, and said so.
+    lenient = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            str(vpath),
+            str(sl.case_dir),
+            "--allow-unanchored",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+    assert lenient.returncode == 0
+    assert "Item F-001: VALID" in lenient.stdout
+    assert "--allow-unanchored" in lenient.stderr and "WARNING" in lenient.stderr
+
+    # --strict-anchors (accepted for compatibility) wins over --allow-unanchored.
+    code, _, _ = _run_verifier(sl.case_dir, "--allow-unanchored", "--strict-anchors")
+    assert code == 3
 
 
 def test_attest_on_a_rejected_item_after_the_reject_fails_both_verifiers(

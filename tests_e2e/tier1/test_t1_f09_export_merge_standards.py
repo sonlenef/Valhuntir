@@ -19,9 +19,10 @@ from tests_e2e.helpers import (
 )
 
 
-def _prepare_signed_case(vhir_env: VhirEnv, case_id: str) -> None:
+def _prepare_signed_case(vhir_env: VhirEnv, case_id: str) -> str:
+    """Stage and approve a case signed by alice; return alice's key fingerprint."""
     case_dir = vhir_env.init_case(case_id, name="Standards Export Investigation")
-    vhir_env.enrol_examiner("alice")
+    alice_fp = vhir_env.enrol_examiner("alice")
     ev = case_dir / "evidence" / "Security.evtx"
     ev.write_bytes(b"ElfFile\x00" + b"\xab" * 2048)
     assert vhir_env.register_evidence(ev).returncode == 0
@@ -55,6 +56,7 @@ def _prepare_signed_case(vhir_env: VhirEnv, case_id: str) -> None:
     )
     app = vhir_env.approve_ids("F-alice-001", "T-alice-001")
     assert app.returncode == 0, app.combined
+    return alice_fp
 
 
 def test_export_default_bundle_writes_0600_json_and_merges_into_peer_case(
@@ -134,7 +136,7 @@ def test_export_include_verifier_and_standalone_vhir_verify_execution(
     vhir_env: VhirEnv,
 ) -> None:
     """`vhir export --include-verifier` emits zero-dependency `vhir-verify.py` that verifies case."""
-    _prepare_signed_case(vhir_env, "INC-2026-0914")
+    alice_fp = _prepare_signed_case(vhir_env, "INC-2026-0914")
     case_dir = vhir_env.cases_dir / "INC-2026-0914"
     out_dir = vhir_env.root / "verifier_pkg"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -159,8 +161,26 @@ def test_export_include_verifier_and_standalone_vhir_verify_execution(
         "HOME": str(vhir_env.root / "airgapped_home"),
         "PYTHONDONTWRITEBYTECODE": "1",
     }
-    proc = subprocess.run(
+    # Without the examiner's fingerprint, recorded off this machine, signatures
+    # verify but nothing proves who signed: UNANCHORED, exit 3.
+    unpinned = subprocess.run(
         [sys.executable, str(verifier_script), str(case_dir)],
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert unpinned.returncode == 3, f"{unpinned.stdout}\n{unpinned.stderr}"
+    assert "UNANCHORED" in unpinned.stdout
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(verifier_script),
+            str(case_dir),
+            "--expect-key",
+            f"alice={alice_fp}",
+        ],
         env=clean_env,
         capture_output=True,
         text=True,

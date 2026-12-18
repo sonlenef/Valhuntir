@@ -146,8 +146,21 @@ def test_scenario_06_airgapped_head_anchored_courtroom_submission(
         "HOME": str(vhir_env.root / "opposing_counsel_machine"),
         "PYTHONDONTWRITEBYTECODE": "1",
     }
-    pass_proc = subprocess.run(
+    # Opposing counsel has alice's fingerprint from the examiner's sworn
+    # statement, not from the case folder: without it nothing proves who signed.
+    unpinned_proc = subprocess.run(
         [sys.executable, str(standalone_script), str(counsel_dir)],
+        env=airgapped_env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert unpinned_proc.returncode == 3, (
+        f"{unpinned_proc.stdout}\n{unpinned_proc.stderr}"
+    )
+    counsel_pin = ["--expect-key", f"alice={alice_fp}"]
+    pass_proc = subprocess.run(
+        [sys.executable, str(standalone_script), str(counsel_dir), *counsel_pin],
         env=airgapped_env,
         capture_output=True,
         text=True,
@@ -178,13 +191,13 @@ def test_scenario_06_airgapped_head_anchored_courtroom_submission(
     write_protected_json(counsel_dir / "findings.json", f_list, mode=0o444)
 
     tamper_proc = subprocess.run(
-        [sys.executable, str(standalone_script), str(counsel_dir)],
+        [sys.executable, str(standalone_script), str(counsel_dir), *counsel_pin],
         env=airgapped_env,
         capture_output=True,
         text=True,
         timeout=20,
     )
-    assert tamper_proc.returncode in (2, 3), (
+    assert tamper_proc.returncode == 2, (
         f"Standalone verifier missed VIEW=3 examiner_notes tampering!\n"
         f"{tamper_proc.stdout}\n{tamper_proc.stderr}"
     )

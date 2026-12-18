@@ -25,13 +25,19 @@ under VIEW=3), causal multi-chain vector clocks, cross-chain key retirement,
 and optional full SHA-256 evidence re-hashing on any machine with Python 3.11+
 and zero external pip packages installed.
 
+A valid signature only proves that some key signed a line. Which keys belong to
+which examiner must come from outside the case: pass each examiner's key
+fingerprint, recorded off this machine, with --expect-key. Until then every item
+is UNANCHORED and the exit code is 3, never 0 (as with `vhir review --verify`).
+
 Exit codes:
-  0  Every APPROVED record and signed ledger chain verified cleanly.
+  0  Every APPROVED record and signed ledger chain verified cleanly, and every
+     signing key is pinned with --expect-key.
   2  Cryptographic or structural verification FAILURE (tampering, broken chain,
      forged/low-order key, retired key reuse, duplicate JSON key, or evidence
      hash mismatch).
-  3  Anchor mismatch (e.g., extra post-head lines after --expect-head, or
-     unpinned key under --strict-anchors).
+  3  Signatures verify but are not anchored: a signing key not pinned with
+     --expect-key, or extra post-head lines after --expect-head.
   5  CLI usage error or invalid target path.
 """
 
@@ -462,8 +468,10 @@ def verify_target(
     expect_keys: list[str] | None = None,
     expect_heads: list[str] | None = None,
     full_hash: bool = False,
-    strict_anchors: bool = False,
+    allow_unanchored: bool = False,
 ) -> tuple[int, dict[str, Any]]:
+    """Verify `target`. A signing key not pinned with `expect_keys` leaves its
+    items UNANCHORED (exit 3) unless `allow_unanchored` is set."""
     failures: list[dict[str, str]] = []
     after_head: list[str] = []
     unanchored: list[str] = []
@@ -778,7 +786,7 @@ def verify_target(
 
     # Pin checks & cross-chain retired key checks
     pinned_names = {p["examiner"] for p in pins}
-    anchor_check = strict_anchors or bool(pins)
+    anchor_check = bool(pins) or not allow_unanchored
 
     def is_pinned(ln: dict[str, Any]) -> bool:
         ex = ln["obj"].get("examiner")
@@ -1189,6 +1197,7 @@ def verify_target(
         "items": item_verdicts,
         "failures": failures,
         "after_head": after_head,
+        "unanchored": sorted(set(unanchored)),
     }
     return exit_code, summary
 
@@ -1221,7 +1230,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--strict-anchors",
         action="store_true",
-        help="Exit 3 when signatures verify but no --expect-key pins were supplied",
+        help="Accepted for compatibility: unpinned keys are UNANCHORED by default",
+    )
+    parser.add_argument(
+        "--allow-unanchored",
+        action="store_true",
+        help=(
+            "Report signatures that verify under unpinned keys as VALID (exit 0). "
+            "Proves only internal consistency, not who signed."
+        ),
     )
     parser.add_argument(
         "--json",
@@ -1236,7 +1253,7 @@ def main(argv: list[str] | None = None) -> int:
             expect_keys=args.expect_key,
             expect_heads=args.expect_head,
             full_hash=args.full_hash,
-            strict_anchors=args.strict_anchors,
+            allow_unanchored=args.allow_unanchored and not args.strict_anchors,
         )
     except Exception as e:  # fail closed on hostile input: never VALID, no traceback
         code = 2
@@ -1252,6 +1269,7 @@ def main(argv: list[str] | None = None) -> int:
                 }
             ],
             "after_head": [],
+            "unanchored": [],
         }
     if args.as_json:
         print(json.dumps(summary, indent=2, sort_keys=True))
@@ -1271,6 +1289,21 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  FAILURE {f['code']}: {f['message']}", file=sys.stderr)
         for ah in summary["after_head"]:
             print(f"  UNANCHORED HEAD: {ah}", file=sys.stderr)
+        for uk in summary.get("unanchored", []):
+            print(f"  UNANCHORED KEY: {uk}", file=sys.stderr)
+        if summary.get("unanchored"):
+            print(
+                "  Signatures verify, but these keys are not pinned: confirm each "
+                "examiner's fingerprint from a record kept off this machine and pass "
+                "it with --expect-key EXAMINER=SHA256:<fingerprint>.",
+                file=sys.stderr,
+            )
+        elif args.allow_unanchored and not args.strict_anchors:
+            print(
+                "  WARNING: --allow-unanchored: signatures were checked for internal "
+                "consistency only; no signing key was confirmed with --expect-key.",
+                file=sys.stderr,
+            )
     return code
 
 
