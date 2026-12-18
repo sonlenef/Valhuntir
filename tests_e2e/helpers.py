@@ -861,11 +861,26 @@ def generate_tls_bundle(dest_dir: Path) -> TlsBundle:
         .not_valid_after(until)
         .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
         .add_extension(
+            x509.KeyUsage(
+                digital_signature=False,
+                content_commitment=False,
+                key_encipherment=False,
+                data_encipherment=False,
+                key_agreement=False,
+                key_cert_sign=True,
+                crl_sign=True,
+                encipher_only=False,
+                decipher_only=False,
+            ),
+            critical=True,
+        )
+        .add_extension(
             x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key()),
             critical=False,
         )
         .sign(ca_key, hashes.SHA256())
     )
+    ca_ski = ca_cert.extensions.get_extension_for_class(x509.SubjectKeyIdentifier).value
     ca_cert_path = dest_dir / "ca-cert.pem"
     ca_cert_path.write_bytes(ca_cert.public_bytes(serialization.Encoding.PEM))
 
@@ -888,6 +903,15 @@ def generate_tls_bundle(dest_dir: Path) -> TlsBundle:
         .not_valid_after(until)
         .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
         .add_extension(san, critical=False)
+        # Python 3.13+ verifies with VERIFY_X509_STRICT, which refuses a CA-issued
+        # certificate that has no Authority Key Identifier.
+        .add_extension(
+            x509.AuthorityKeyIdentifier.from_issuer_subject_key_identifier(ca_ski),
+            critical=False,
+        )
+        .add_extension(
+            x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False
+        )
         .sign(ca_key, hashes.SHA256())
     )
     server_cert_path = dest_dir / "server-cert.pem"
