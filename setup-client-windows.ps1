@@ -509,65 +509,133 @@ if ($GatewayCertSha256) {
     }
 }
 
-function Test-GatewayTlsPeer {
-    param([string]$Url, [string]$ExpectedSha256, [string]$CaPemPath)
-    $u = [Uri]$Url
-    if ($u.Scheme -ne "https") { return }
-    $port = if ($u.Port -gt 0) { $u.Port } else { 443 }
-    $tcp = New-Object System.Net.Sockets.TcpClient
-    try {
-        if (-not $tcp.ConnectAsync($u.DnsSafeHost, $port).Wait(10000)) {
-            throw "Timed out connecting to $($u.DnsSafeHost):$port"
+# The gateway's certificate is checked on the join request's own connection
+# (a separate probe connection proves nothing about the next one). Compiled C#,
+# because a PowerShell scriptblock can't run as a .NET callback on a thread
+# pool thread (PowerShell 7's HttpClient).
+$script:VhirGatewayTlsSource = @'
+using System;
+using System.Net.Security;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+
+public static class VhirGatewayTls
+{
+    public static string Pin;
+    public static X509Certificate2Collection Anchors = new X509Certificate2Collection();
+    public static bool Insecure;
+    public static string Failure;
+
+    public static bool Check(X509Certificate cert, SslPolicyErrors errors)
+    {
+        if (Insecure) { return true; }
+        if (cert == null) { Failure = "the gateway presented no TLS certificate"; return false; }
+        byte[] der = cert.Export(X509ContentType.Cert);
+        string hex;
+        using (SHA256 sha = SHA256.Create())
+        {
+            hex = BitConverter.ToString(sha.ComputeHash(der)).Replace("-", "").ToLowerInvariant();
         }
-        $remoteCertObj = $null
-        $cb = [System.Net.Security.RemoteCertificateValidationCallback]{
-            param($s, $cert, $chain, $errs)
-            if ($null -ne $cert) {
-                $script:capturedLeafDer = $cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert)
+        if (!String.IsNullOrEmpty(Pin))
+        {
+            if (String.Equals(hex, Pin, StringComparison.Ordinal)) { return true; }
+            Failure = "gateway TLS certificate SHA-256 mismatch (expected " + Pin + ", got " + hex + ")";
+            return false;
+        }
+        if (Anchors.Count > 0)
+        {
+            if ((errors & SslPolicyErrors.RemoteCertificateNameMismatch) != 0)
+            {
+                Failure = "gateway TLS certificate does not name this host";
+                return false;
             }
-            return $true
+            X509Chain chain = new X509Chain();
+            chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+            chain.ChainPolicy.VerificationFlags = X509VerificationFlags.AllowUnknownCertificateAuthority;
+            chain.ChainPolicy.ExtraStore.AddRange(Anchors);
+            if (chain.Build(new X509Certificate2(der)) && chain.ChainElements.Count > 0)
+            {
+                string root = chain.ChainElements[chain.ChainElements.Count - 1].Certificate.Thumbprint;
+                foreach (X509Certificate2 anchor in Anchors)
+                {
+                    if (String.Equals(anchor.Thumbprint, root, StringComparison.OrdinalIgnoreCase)) { return true; }
+                }
+            }
+            Failure = "gateway TLS certificate is not signed by the given CA";
+            return false;
         }
-        $ssl = New-Object System.Net.Security.SslStream($tcp.GetStream(), $false, $cb)
-        try {
-            $ssl.AuthenticateAsClient($u.DnsSafeHost)
-        } finally {
-            $ssl.Dispose()
-        }
-    } finally {
-        $tcp.Close()
+        if (errors == SslPolicyErrors.None) { return true; }
+        Failure = "gateway TLS certificate is not trusted (" + errors + ")";
+        return false;
     }
-    if (-not $script:capturedLeafDer) {
-        throw "Gateway did not present a TLS certificate"
+
+    public static bool Legacy(object sender, X509Certificate cert, X509Chain chain, SslPolicyErrors errors)
+    {
+        return Check(cert, errors);
     }
-    if ($ExpectedSha256) {
-        $sha = [System.Security.Cryptography.SHA256]::Create()
-        try {
-            $gotPin = ([System.BitConverter]::ToString($sha.ComputeHash($script:capturedLeafDer))).Replace("-", "").ToLowerInvariant()
-        } finally {
-            $sha.Dispose()
-        }
-        if ($gotPin -cne $ExpectedSha256) {
-            throw "Gateway TLS certificate SHA-256 mismatch (expected $ExpectedSha256, got $gotPin)"
-        }
-        return
+
+    public static bool Http(object request, X509Certificate2 cert, X509Chain chain, SslPolicyErrors errors)
+    {
+        return Check(cert, errors);
     }
-    if ($CaPemPath) {
+
+    public static RemoteCertificateValidationCallback LegacyCallback()
+    {
+        return new RemoteCertificateValidationCallback(Legacy);
+    }
+}
+'@
+
+function Initialize-GatewayTlsCheck {
+    param([string]$Pin, [string]$CaPemPath, [bool]$AllowAny)
+    if (-not ('VhirGatewayTls' -as [type])) {
+        Add-Type -TypeDefinition $script:VhirGatewayTlsSource -Language CSharp
+    }
+    [VhirGatewayTls]::Pin = $Pin
+    [VhirGatewayTls]::Insecure = $AllowAny
+    [VhirGatewayTls]::Failure = $null
+    [VhirGatewayTls]::Anchors.Clear()
+    if ($CaPemPath -and -not $Pin) {
         $pemText = [IO.File]::ReadAllText($CaPemPath)
-        $m = [regex]::Match($pemText, '-----BEGIN CERTIFICATE-----\s*([A-Za-z0-9+/=\r\n]+)\s*-----END CERTIFICATE-----')
-        if (-not $m.Success) { throw "Could not parse CA PEM at $CaPemPath" }
-        $caBytes = [Convert]::FromBase64String(($m.Groups[1].Value -replace '\s+', ''))
-        $caX509 = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2(,$caBytes)
-        $leafX509 = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2(,$script:capturedLeafDer)
-        $chain = New-Object System.Security.Cryptography.X509Certificates.X509Chain
-        $chain.ChainPolicy.RevocationMode = [System.Security.Cryptography.X509Certificates.X509RevocationMode]::NoCheck
-        $chain.ChainPolicy.VerificationFlags = [System.Security.Cryptography.X509Certificates.X509VerificationFlags]::AllowUnknownCertificateAuthority
-        [void]$chain.ChainPolicy.ExtraStore.Add($caX509)
-        $built = $chain.Build($leafX509)
-        $rootThumb = if ($chain.ChainElements.Count -gt 0) { $chain.ChainElements[$chain.ChainElements.Count - 1].Certificate.Thumbprint } else { "" }
-        if (-not $built -or $rootThumb -ne $caX509.Thumbprint) {
-            throw "Gateway TLS certificate is not signed by $CaPemPath"
+        $found = [regex]::Matches($pemText, '-----BEGIN CERTIFICATE-----\s*([A-Za-z0-9+/=\r\n]+?)\s*-----END CERTIFICATE-----')
+        foreach ($m in $found) {
+            $caBytes = [Convert]::FromBase64String(($m.Groups[1].Value -replace '\s+', ''))
+            $caX509 = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2(,$caBytes)
+            [void][VhirGatewayTls]::Anchors.Add($caX509)
         }
+        if ([VhirGatewayTls]::Anchors.Count -eq 0) { throw "Could not parse CA PEM at $CaPemPath" }
     }
+}
+
+# POST the join over the checked connection: PowerShell 7 through HttpClient
+# with the callback (no proxy, no redirect, so the check covers the gateway
+# itself), PowerShell 5.1 through ServicePointManager with the same callback.
+function Invoke-CheckedJoin {
+    param([string]$Uri, [string]$JsonBody)
+    if ($PSVersionTable.PSVersion.Major -ge 6) {
+        $funcType = [Func[System.Net.Http.HttpRequestMessage, System.Security.Cryptography.X509Certificates.X509Certificate2, System.Security.Cryptography.X509Certificates.X509Chain, System.Net.Security.SslPolicyErrors, bool]]
+        $handler = New-Object System.Net.Http.HttpClientHandler
+        $handler.ServerCertificateCustomValidationCallback = [Delegate]::CreateDelegate($funcType, [VhirGatewayTls].GetMethod('Http'))
+        $handler.AllowAutoRedirect = $false
+        $handler.UseProxy = $false
+        $client = New-Object System.Net.Http.HttpClient($handler)
+        $client.Timeout = [TimeSpan]::FromSeconds(30)
+        try {
+            $content = New-Object System.Net.Http.StringContent($JsonBody, [System.Text.Encoding]::UTF8, "application/json")
+            $resp = $client.PostAsync($Uri, $content).GetAwaiter().GetResult()
+            $text = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+        } finally {
+            $client.Dispose()
+        }
+        if (-not $resp.IsSuccessStatusCode) {
+            $script:joinErrorText = $text
+            throw "The gateway answered HTTP $([int]$resp.StatusCode)"
+        }
+        return [pscustomobject]@{ Content = $text }
+    }
+    [System.Net.ServicePointManager]::ServerCertificateValidationCallback = [VhirGatewayTls]::LegacyCallback()
+    return Invoke-WebRequest -Uri $Uri -Method Post -ContentType "application/json" `
+        -Body $JsonBody -TimeoutSec 30 -UseBasicParsing -MaximumRedirection 0
 }
 
 # =============================================================================
@@ -591,43 +659,21 @@ $body = @{
 } | ConvertTo-Json
 
 try {
+    $script:joinErrorText = $null
     $useCustomVerified = $false
     if ($Sift -like "https://*") {
         if ($normalizedPin -or $caCertResolved) {
-            Test-GatewayTlsPeer -Url $Sift -ExpectedSha256 $normalizedPin -CaPemPath $caCertResolved
+            Initialize-GatewayTlsCheck -Pin $normalizedPin -CaPemPath $caCertResolved -AllowAny $false
             $useCustomVerified = $true
         } elseif ($Insecure) {
             Write-Warn "TLS certificate verification disabled (-Insecure). Use -CaCert or -GatewayCertSha256 in production."
+            Initialize-GatewayTlsCheck -Pin $null -CaPemPath $null -AllowAny $true
             $useCustomVerified = $true
         }
     }
-    if ($PSVersionTable.PSVersion.Major -ge 6) {
-        $iwrParams = @{
-            Uri = "$Sift/api/v1/setup/join"
-            Method = "Post"
-            ContentType = "application/json"
-            Body = $body
-            TimeoutSec = 30
-            UseBasicParsing = $true
-        }
-        if ($useCustomVerified) { $iwrParams["SkipCertificateCheck"] = $true }
-        $response = Invoke-WebRequest @iwrParams
+    if ($useCustomVerified) {
+        $response = Invoke-CheckedJoin -Uri "$Sift/api/v1/setup/join" -JsonBody $body
     } else {
-        if ($normalizedPin) {
-            $pinCopy = $normalizedPin
-            [System.Net.ServicePointManager]::ServerCertificateValidationCallback = {
-                param($s, $cert, $chain, $errs)
-                if ($null -eq $cert) { return $false }
-                $der = $cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert)
-                $sha = [System.Security.Cryptography.SHA256]::Create()
-                try {
-                    $h = ([System.BitConverter]::ToString($sha.ComputeHash($der))).Replace("-", "").ToLowerInvariant()
-                } finally { $sha.Dispose() }
-                return ($h -ceq $pinCopy)
-            }
-        } elseif ($useCustomVerified) {
-            [System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
-        }
         $response = Invoke-WebRequest -Uri "$Sift/api/v1/setup/join" `
             -Method Post -ContentType "application/json" -Body $body `
             -TimeoutSec 30 -UseBasicParsing
@@ -635,7 +681,9 @@ try {
 } catch {
     $failure = $_
     $text = $null
-    if ($failure.ErrorDetails -and $failure.ErrorDetails.Message) {
+    if ($script:joinErrorText) {
+        $text = $script:joinErrorText
+    } elseif ($failure.ErrorDetails -and $failure.ErrorDetails.Message) {
         $text = $failure.ErrorDetails.Message
     } elseif ($failure.Exception -is [System.Net.WebException] -and $failure.Exception.Response) {
         try {
@@ -654,6 +702,9 @@ try {
     }
     Write-Err "Failed to connect to gateway at $Sift"
     Write-Host "  $(Show-Text $failure.Exception.Message)" -ForegroundColor Red  # escaped
+    if (('VhirGatewayTls' -as [type]) -and [VhirGatewayTls]::Failure) {
+        Write-Host "  TLS: $(Show-Text ([VhirGatewayTls]::Failure))" -ForegroundColor Red
+    }
     if ($Sift -like "https://*" -and -not $normalizedPin -and -not $caCertResolved -and -not $Insecure) {
         Write-Host "  For a self-signed SIFT gateway certificate, pass -CaCert PATH or -GatewayCertSha256 HEX."
     }
