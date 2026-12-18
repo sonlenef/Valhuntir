@@ -53,10 +53,93 @@ def test_combining_mark_cluster_backspace(monkeypatch):
     assert _read(monkeypatch, typed) == "caf!"
 
 
-def test_vietnamese_nfd_input_normalizes_to_nfc(monkeypatch):
-    # Vietnamese 2-combining-mark NFD cluster normalizes to NFC
+def test_vietnamese_nfd_input_is_returned_as_typed(monkeypatch):
+    # The reader never normalizes: a credential made before 0.6.6.3 hashed the
+    # raw text, and the raw-text fallbacks in `keys` only run when the typed
+    # text differs from its NFC form.
     vn_nfd = "tie\u0302\u0301ng-viet\r".encode()
-    assert _read(monkeypatch, vn_nfd) == "tiếng-viet"
+    assert _read(monkeypatch, vn_nfd) == "tie\u0302\u0301ng-viet"
+
+
+def _main_era_schema3_credential(examiner: str, typed: str) -> dict:
+    """A schema-3 credential made the way 0.6.6.2 made it: PBKDF2 over the raw
+    typed text, with no Unicode normalization."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from vhir_cli import keys
+
+    salt_auth, salt_ledger = os.urandom(16).hex(), os.urandom(16).hex()
+    iters = keys.ITERATIONS
+    kek = keys.derive_kek(typed, salt_ledger, iterations=iters, normalize_nfc=False)
+    public_b64, wrapped = keys.wrap(
+        Ed25519PrivateKey.generate(), kek, examiner, schema=keys.SCHEMA_V3
+    )
+    return {
+        "schema": keys.SCHEMA_V3,
+        "kdf": {"alg": keys.KDF_ALG_V3, "iterations": iters},
+        "auth_hash": keys.derive_auth(
+            typed, salt_auth, iterations=iters, normalize_nfc=False
+        ),
+        "salt_auth": salt_auth,
+        "salt_ledger": salt_ledger,
+        "keys": [
+            {
+                "public_key": public_b64,
+                "wrapped_private": wrapped,
+                "created_at": "2026-01-01T00:00:00Z",
+                "status": "active",
+            }
+        ],
+    }
+
+
+def test_a_main_era_nfd_passphrase_still_unlocks_through_the_reader(
+    tmp_path, monkeypatch
+):
+    """Regression: the reader returned NFC text, so the raw-text fallback for a
+    schema-3 credential enrolled from an NFD input method never ran and the
+    examiner was locked out."""
+    from vhir_cli import credentials, keys
+
+    monkeypatch.setattr(approval_auth, "_LOCKOUT_FILE", tmp_path / "lockout")
+    typed = "tie\u0302\u0301ng vie\u0323\u0302t ma\u0323\u0302t ma\u0303"
+    cred = _main_era_schema3_credential("steve", typed)
+    keys._validate(cred)
+    monkeypatch.setattr(keys, "load", lambda examiner: cred)
+
+    real_prompt = approval_auth.getpass_prompt
+    monkeypatch.setattr(
+        approval_auth,
+        "getpass_prompt",
+        lambda prompt: _read_with(monkeypatch, real_prompt, (typed + "\r").encode()),
+    )
+    private, public_b64 = credentials.unlock("steve", "Passphrase: ")
+    assert public_b64 == keys.active(cred)["public_key"]
+    assert keys.b64(keys.public_raw(private)) == public_b64
+    assert approval_auth._recent_failure_count("steve") == 0
+
+
+def _read_with(monkeypatch, prompt_fn, typed: bytes) -> str:
+    master, slave = pty.openpty()
+    monkeypatch.setattr(
+        approval_auth, "open", lambda *a, **k: os.fdopen(slave, "r"), raising=False
+    )
+    real_setraw = approval_auth.tty.setraw
+
+    def setraw(fd, *a, **k):
+        real_setraw(fd, *a, **k)
+        os.write(master, typed)
+
+    monkeypatch.setattr(approval_auth.tty, "setraw", setraw)
+    signal.signal(
+        signal.SIGALRM, lambda *a: (_ for _ in ()).throw(TimeoutError("no Enter"))
+    )
+    signal.alarm(10)
+    try:
+        return prompt_fn("Password: ")
+    finally:
+        signal.alarm(0)
+        os.close(master)
 
 
 def test_the_0_6_reading_is_reproduced_for_the_upgrade_only():

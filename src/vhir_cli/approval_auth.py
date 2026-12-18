@@ -474,7 +474,14 @@ def require_terminal() -> None:
 def getpass_prompt(prompt: str) -> str:
     """Read passphrase from /dev/tty with masked input (`*` per base character),
     grouping combining marks (`Mn`/`Me`) onto their base character for single-step
-    backspace and returning Unicode `NFC`-normalized text.
+    backspace.
+
+    The text is returned exactly as typed, never Unicode-normalized here:
+    credentials made before 0.6.6.3 hashed the raw text, so an examiner whose
+    terminal or input method sends decomposed (NFD) characters can only match
+    them through the raw-text fallbacks in `keys` and `verify_password`. Those
+    fallbacks run only when the text differs from its NFC form, so normalizing
+    here would disable them. The KDF layer applies NFC itself.
 
     Raises NoTerminal if /dev/tty or termios is unavailable.
     """
@@ -527,7 +534,7 @@ def getpass_prompt(prompt: str) -> str:
                         clusters.append(ch)
                         sys.stderr.write("*")
                         sys.stderr.flush()
-            return unicodedata.normalize("NFC", "".join(clusters))
+            return "".join(clusters)
         finally:
             termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
             sys.stderr.write("\n")
