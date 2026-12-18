@@ -12,6 +12,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import signal
 import stat
 import subprocess
@@ -76,6 +77,14 @@ _SCRUB_ENV_KEYS = frozenset(
 _LAST_STREAM_META = threading.local()
 
 
+# A sandboxed tool gets only these variables: a denylist would still hand it
+# DBUS_SESSION_BUS_ADDRESS, XDG_RUNTIME_DIR, SSH_AUTH_SOCK, proxy credentials and
+# any token the examiner's shell exports.
+_SANDBOX_ENV_KEYS = frozenset(
+    {"PATH", "HOME", "USER", "LOGNAME", "LANG", "LANGUAGE", "TZ", "TERM"}
+)
+
+
 def _scrubbed_env() -> dict[str, str]:
     """Return child environment with dynamic-linker/preload and gateway token secrets removed."""
     return {
@@ -83,6 +92,29 @@ def _scrubbed_env() -> dict[str, str]:
         for k, v in os.environ.items()
         if k not in _SCRUB_ENV_KEYS and not k.startswith("VHIR_SECRET_")
     }
+
+
+def _sandbox_env() -> dict[str, str]:
+    """Return the allowlisted environment for a sandboxed tool, with `TMPDIR`
+    pointed at the sandbox's private `/tmp`."""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k in _SANDBOX_ENV_KEYS or k.startswith("LC_")
+    }
+    env["TMPDIR"] = "/tmp"
+    return env
+
+
+def _tool_ro_paths(cmd_parts: list[str]) -> tuple[Path, ...]:
+    """The folder of the tool being run, so a tool installed under the
+    examiner's (hidden) home stays reachable read-only inside the sandbox."""
+    if not cmd_parts:
+        return ()
+    found = shutil.which(cmd_parts[0])
+    if not found:
+        return ()
+    return (Path(found).resolve().parent,)
 
 
 def cmd_exec(args, identity: dict) -> None:
@@ -371,7 +403,11 @@ def _run_capture(
             var_lib_vhir=keys.KEYS_DIR.parent,
             allow_network=False,
             allow_unsandboxed=allow_unsandboxed,
-            extra_ro_paths=(Path(sys.prefix), Path(sys.base_prefix)),
+            extra_ro_paths=(
+                Path(sys.prefix),
+                Path(sys.base_prefix),
+                *_tool_ro_paths(cmd_parts),
+            ),
         )
         if backend_used == "bwrap":
             exec_argv = build_bwrap_command(cmd_parts, pol)
@@ -398,7 +434,7 @@ def _run_capture(
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
         "cwd": str(case_dir),
-        "env": _scrubbed_env(),
+        "env": _sandbox_env() if sandbox else _scrubbed_env(),
     }
     if not IS_WINDOWS:
         popen_kwargs["start_new_session"] = True

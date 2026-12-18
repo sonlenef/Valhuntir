@@ -3,8 +3,12 @@
 Provides defense-in-depth process isolation with two Linux kernel backends:
 1. Bubblewrap (`bwrap`): unprivileged mount/network/PID/IPC/UTS namespaces
    with `--ro-bind / /`, `--unshare-net`, `--die-with-parent`, `--new-session`,
-   `--tmpfs` hiding `/var/lib/vhir` and `~/.vhir`, read-only `<case_dir>`, and
-   a single writable extraction directory (`--bind`).
+   `--cap-drop ALL`, `--tmpfs` hiding `/var/lib/vhir`, the examiner's home
+   (`~/.vhir`, `~/.ssh`, client tokens) and the runtime directories (`/run`:
+   the D-Bus session bus, the systemd user manager, ssh-agent and container
+   sockets, which a read-only mount does not stop a process connecting to),
+   then read-only `<case_dir>` and tool paths, and a single writable extraction
+   directory (`--bind`).
 2. Linux Landlock LSM (ABI v1–v5) + `PR_SET_NO_NEW_PRIVS` (`prctl(38, 1, ...)`):
    pure-Python `ctypes` fallback when container/AppArmor policies block user
    namespaces, using packed 12-byte `LandlockPathBeneathAttr` rulesets and ABI
@@ -135,9 +139,15 @@ class SandboxPolicy:
     allow_network: bool = False
     allow_unsandboxed: bool = False
     extra_ro_paths: tuple[Path, ...] = ()
+    home_dir: Path | None = None
+    hide_home: bool = True
+    runtime_dirs: tuple[Path, ...] = (Path("/run"), Path("/var/run"))
 
     def resolved_vhir_home(self) -> Path:
         return self.vhir_home if self.vhir_home is not None else (Path.home() / ".vhir")
+
+    def resolved_home(self) -> Path:
+        return self.home_dir if self.home_dir is not None else Path.home()
 
 
 def _load_libc() -> ctypes.CDLL | None:
@@ -274,16 +284,22 @@ def build_bwrap_command(
 ) -> list[str]:
     """Construct the `bwrap` command line enforcing `policy`.
 
-    Mounts `/` read-only, isolates `/tmp`, hides `/var/lib/vhir` and `~/.vhir`
-    with empty tmpfs overlays, mounts `case_dir` read-only, exposes only the
-    single `writable_dir` via `--bind`, unshares network/IPC/PID/UTS namespaces,
-    and sets `--die-with-parent` + `--new-session`.
+    Mounts `/` read-only, isolates `/tmp`, hides the runtime directories
+    (`/run`), the examiner's home, `/var/lib/vhir` and `~/.vhir` with empty tmpfs
+    overlays, then mounts `case_dir` and `extra_ro_paths` read-only and exposes
+    only the single `writable_dir` via `--bind` (a later mount shows through an
+    earlier tmpfs). Drops every capability, unshares network/IPC/PID/UTS
+    namespaces, and sets `--die-with-parent` + `--new-session`.
     """
     if not command:
         raise ValueError("command must not be empty")
     pol = policy or SandboxPolicy()
     exe = bwrap_path or shutil.which("bwrap") or "bwrap"
     vhir_home = pol.resolved_vhir_home()
+    home = pol.resolved_home()
+    hidden_home = (
+        pol.hide_home and home != Path("/") and home.is_dir() and not home.is_symlink()
+    )
 
     cmd: list[str] = [
         exe,
@@ -297,21 +313,38 @@ def build_bwrap_command(
         "--tmpfs",
         "/tmp",
     ]
+    # A symlinked runtime dir (/var/run -> /run) is covered by its target.
+    for runtime in pol.runtime_dirs:
+        if runtime.is_dir() and not runtime.is_symlink():
+            cmd.extend(["--tmpfs", str(runtime)])
+    if hidden_home:
+        cmd.extend(["--tmpfs", str(home)])
     if pol.var_lib_vhir.is_dir():
         cmd.extend(["--tmpfs", str(pol.var_lib_vhir)])
-    if vhir_home.is_dir():
+    if vhir_home.is_dir() and not (hidden_home and _is_under(vhir_home, home)):
         cmd.extend(["--tmpfs", str(vhir_home)])
     if pol.case_dir is not None and pol.case_dir.is_dir():
         cmd.extend(["--ro-bind", str(pol.case_dir), str(pol.case_dir)])
     for ro_path in pol.extra_ro_paths:
-        if ro_path.exists():
-            cmd.extend(["--ro-bind", str(ro_path), str(ro_path)])
+        if not ro_path.exists():
+            continue
+        # Never re-expose what the tmpfs overlays hide: the vhir state, or the
+        # home folder (or a parent of it) as a whole.
+        if (
+            _is_under(ro_path, pol.var_lib_vhir)
+            or _is_under(ro_path, vhir_home)
+            or (hidden_home and _is_under(home, ro_path))
+        ):
+            continue
+        cmd.extend(["--ro-bind", str(ro_path), str(ro_path)])
     if pol.writable_dir is not None:
         cmd.extend(["--bind", str(pol.writable_dir), str(pol.writable_dir)])
     if not pol.allow_network:
         cmd.append("--unshare-net")
     cmd.extend(
         [
+            "--cap-drop",
+            "ALL",
             "--unshare-ipc",
             "--unshare-pid",
             "--unshare-uts",

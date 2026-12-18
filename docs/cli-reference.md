@@ -588,7 +588,7 @@ vhir exec --purpose "Sandboxed triage" --sandbox -- sha256sum evidence/disk.raw
 | Option | Description |
 |--------|-------------|
 | `--purpose` | Why this command is being run (must appear before `--`) |
-| `--sandbox` | Execute inside kernel sandbox (`bwrap` or Landlock LSM); fails closed if unavailable |
+| `--sandbox` | Execute inside kernel sandbox (`bwrap` or Landlock LSM); fails closed if unavailable. Under `bwrap` the tool sees `/` read-only without `/run` (host sockets) or your home folder; only the case (read-only), `extractions/` (writable), the tool's own folder and the Python install are mounted back, and it gets a minimal environment (`PATH`, `HOME`, `LANG`/`LC_*`, `TZ`, `TERM`, `USER`, `LOGNAME`, `TMPDIR=/tmp`) |
 | `--allow-unsandboxed` | With `--sandbox`, permit unsandboxed fallback when no kernel sandbox backend is available |
 
 ## Setup
