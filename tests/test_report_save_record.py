@@ -52,13 +52,20 @@ def test_a_cli_save_outside_reports_records_its_path_from_reports(
     case = _case(tmp_path, monkeypatch)
     top = case / "top.txt"
     _save_to(top)
-    assert top.is_file()
+    assert not top.is_file()
+    assert _entries(case) == []
+    nested = case / "reports" / "sub" / "nested.txt"
+    _save_to(nested)
+    assert nested.is_file()
     entries = _entries(case)
     assert len(entries) == 1, entries
-    assert entries[0]["params"]["filename"] == "../top.txt"
+    assert entries[0]["params"]["filename"] == "sub/nested.txt"
     assert entries[0]["result_summary"] == {
-        "status": "saved", "filename": "../top.txt", "sha256": _sha(top),
-        "size_bytes": _size(top)}  # fmt: skip
+        "status": "saved",
+        "filename": "sub/nested.txt",
+        "sha256": _sha(nested),
+        "size_bytes": _size(nested),
+    }
 
 
 def test_a_cli_save_into_reports_records_save_record(tmp_path, monkeypatch):

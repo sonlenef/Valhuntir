@@ -10,7 +10,7 @@ import contextlib
 import io
 import json
 import os
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 
@@ -41,7 +41,7 @@ TEXT = {  # input -> (why, the refusal's text)
     "hardlink": ("another name links to it",
                  "{p} has another name linking to it, so it wasn't read. " + BACK),
 }  # fmt: skip
-TODAY = datetime.now(timezone.utc).strftime("%Y%m%d")
+TODAY = datetime.now(UTC).strftime("%Y%m%d")
 
 
 def _quiet(fn):

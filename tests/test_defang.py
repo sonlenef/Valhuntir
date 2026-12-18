@@ -236,7 +236,7 @@ def test_a_typed_domain_with_its_root_dot_counts_without_it():
 
     assert network_ioc("evil.com.", True) == "evil.com"
     got = defang_iocs("evil.com. and https://evil.com./x", ["evil.com"])
-    assert got == "evil[.]com. and https://evil[.]com./x"
+    assert got == "evil[.]com. and hxxps://evil[.]com./x"
 
 
 # Where a domain IOC names a host, whatever the separators before it (a browser
@@ -553,3 +553,45 @@ def test_the_occurrence_walk_agrees_with_a_naive_find_on_random_texts():
             ioc = "".join(rnd.choice(letters) for _ in range(rnd.randint(1, 6)))
         walked, naive = _walked_and_naive(text, ioc)
         assert walked == naive, (text, ioc)
+
+
+def test_possessive_url_defang_defeats_at_whitespace_redos() -> None:
+    import time
+
+    from vhir_cli import defang
+
+    for mal in ("http://" + "@" * 2500 + " x", "http://" + "a" * 30000 + " x"):
+        t0 = time.perf_counter()
+        sel = defang.select_network_ioc(mal, "url")
+        expanded = defang.expand_report_iocs([sel] if sel else [])
+        out = defang.defang_iocs(f"observed {mal} in telemetry", expanded)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert elapsed_ms < 25.0, f"ReDoS regression ({elapsed_ms:.2f} ms)"
+        assert "http://" not in out.lower()
+
+
+def test_whatwg_double_backslash_and_mixed_slash_urls_defanged() -> None:
+    from vhir_cli import defang
+
+    for raw_url, expected_scheme in (
+        (r"http:\\evil.example\payload", r"hxxp:\\"),
+        (r"https:\\evil.example\payload", r"hxxps:\\"),
+        (r"http:\/evil.example/payload", r"hxxp:\/"),
+        (r"https:/\evil.example\payload", r"hxxps:/\\"),
+    ):
+        sel = defang.select_network_ioc(raw_url, "url")
+        assert sel == raw_url
+        assert defang.url_host(raw_url) == "evil.example"
+        expanded = defang.expand_report_iocs([sel])
+        assert "evil.example" in expanded
+        prose = (
+            f"fetched {raw_url} and host evil.example from "
+            r"C:\Windows\System32 and \\fileserver\share\doc.txt"
+        )
+        out = defang.defang_iocs(prose, expanded)
+        assert "evil.example" not in out
+        assert "http:" not in out.lower() and "https:" not in out.lower()
+        assert expected_scheme[:5] in out
+        assert r"C:\Windows\System32" in out
+        assert r"\\fileserver\share\doc.txt" in out
+        assert defang.refang(out).count("evil.example") == 2

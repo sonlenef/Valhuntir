@@ -63,7 +63,7 @@ def hand_over_older_update() -> None:
 
 def _hand_over() -> None:
     global _tried
-    if _tried:
+    if _tried or sys.platform == "win32":
         return
     module = sys.modules.get("vhir_cli.commands.update")
     if module is None or hasattr(module, "_reexec_after_pull"):
@@ -79,11 +79,11 @@ def _hand_over() -> None:
         return
     if not isinstance(venv, str) or not venv:
         return
-    venv = Path(venv)
-    python, script = venv / "bin" / "python", venv / "bin" / "vhir"
+    venv_dir = Path(venv)
+    python, script = venv_dir / "bin" / "python", venv_dir / "bin" / "vhir"
     if not script.is_file():
         return
-    payload = {"older_update": True}
+    payload: dict[str, object] = {"older_update": True}
     torch_record = _older_torch_record()
     if torch_record:
         payload["torch_record"] = torch_record
@@ -103,7 +103,9 @@ def _older_torch_record() -> str:
     """The PyTorch build the older update was told in its Step 4 (0.6.2-0.6.4
     ask it there, or take --cpu/--gpu). Its Step 6, which this hand-over
     replaces, would have recorded it from cmd_update's torch_record."""
-    frame = sys._getframe(1)
+    from types import FrameType
+
+    frame: FrameType | None = sys._getframe(1)
     while frame is not None:
         if (
             frame.f_code.co_name == "cmd_update"

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import contextlib
 import errno
-import fcntl
 import hashlib
 import json
 import os
@@ -21,15 +20,26 @@ import stat
 import subprocess
 import sys
 import tempfile
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
+from vhir_cli._platform import (
+    O_CLOEXEC,
+    O_NOFOLLOW,
+    O_NONBLOCK,
+    is_reparse_or_symlink,
+    lock_ex,
+    uid_gid_strings,
+    unlock,
+)
+from vhir_cli.atomic_io import atomic_write_text, sha256_regular_file
 from vhir_cli.case_io import (
     CaseError,
     _validate_case_id,
     get_case_dir,
     load_case_meta,
 )
+from vhir_cli.display import one_line
 from vhir_cli.identity import valid_name
 from vhir_cli.verification import VERIFICATION_DIR
 
@@ -42,8 +52,33 @@ _SNAPSHOTS_HOME = (
     "/var/lib/vhir/snapshots"  # what docker-compose.yml binds for OpenSearch
 )
 # an empty VHIR_SNAPSHOTS_DIR is unset, never the current folder
-_SNAPSHOTS_DIR = Path(os.environ.get("VHIR_SNAPSHOTS_DIR") or _SNAPSHOTS_HOME)
+_ENV_SNAPSHOTS_DIR = os.environ.get("VHIR_SNAPSHOTS_DIR") or ""
+_SNAPSHOTS_DIR = Path(_ENV_SNAPSHOTS_DIR or _SNAPSHOTS_HOME)
 _OPENSEARCH_UID = 1000  # the user OpenSearch runs as in its container
+
+
+def _read_regular_utf8(path: Path, *, max_bytes: int = 64 * 1024 * 1024) -> str:
+    """Read a regular non-symlink UTF-8 control file without blocking on FIFOs."""
+    if is_reparse_or_symlink(path):
+        raise ValueError(f"{path} is a symbolic link")
+    fd = os.open(path, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{path} is not a regular file")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            buf = os.read(fd, 65536)
+            if not buf:
+                break
+            total += len(buf)
+            if total > max_bytes:
+                raise ValueError(f"{path} exceeds maximum control size")
+            chunks.append(buf)
+        return b"".join(chunks).decode("utf-8")
+    finally:
+        os.close(fd)
 
 
 def cmd_backup(args, identity: dict) -> None:
@@ -313,7 +348,7 @@ def _create_backup_data(
 
     # Build under an ".incomplete" name; only a finished backup takes the
     # case-date name, so a failed or interrupted one can't pass for a backup.
-    date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    date_str = datetime.now(UTC).strftime("%Y-%m-%d")
     backup_name = f"{case_id}-{date_str}"
     # Scan case directory (an excluded evidence/ or extractions/ isn't walked)
     scan = scan_case_dir(
@@ -407,205 +442,203 @@ def _create_backup_data(
         )
     # Reserved only now: a backup stopped before copying leaves nothing
     backup_dir = _reserve_dir(dest, f"{backup_name}.incomplete")
-
-    # Write in-progress marker
-    marker = backup_dir / ".backup-in-progress"
-    marker.write_text(json.dumps(_MARKER))
-
-    skipped = [
-        {"path": os.path.relpath(e.filename, case_dir), "reason": _reason(e)}
-        for e in problems
-    ]
-    # Earlier backups made into the case are left out, and listed (this one
-    # is left out too, but isn't anything to report)
-    this = os.path.realpath(backup_dir)
-    skipped += [
-        {"path": rel, "reason": "an earlier Valhuntir backup"}
-        for rel in sorted(scan["pruned_backups"])
-        if os.path.realpath(case_dir / rel) != this
-    ]
-
-    # Build file list
-    files_to_copy = list(scan["case_data"])
-    if include_evidence:
-        files_to_copy.extend(scan["evidence"])
-    if include_extractions:
-        files_to_copy.extend(scan["extractions"])
-
-    # Copy verification ledger if it exists
-    ledger_path = VERIFICATION_DIR / f"{case_id}.jsonl"
-    ledger_included = ledger_failed = False
-    ledger_note = ""
-    if ledger_path.is_file():
-        try:
-            vdir = backup_dir / "verification"
-            vdir.mkdir(exist_ok=True)
-            shutil.copy2(str(ledger_path), str(vdir / f"{case_id}.jsonl"))
-            ledger_included = True
-        except OSError:
-            ledger_failed = True
-            ledger_note = "Warning: could not copy the case's 0.6 approval records"
-
-    # No credential file is ever backed up: a key's private half stays on its
-    # box, and the case's signed lines carry the public keys that check them
-
-    # Copy files — hash each stream in flight so the manifest needs no second
-    # pass over the payload, and so the recorded hash is the bytes read.
-    copied_hashes: dict[str, str] = {}
-    refused = {e["path"] for e in skipped}
-    point_in_time: list[str] = []
-
-    def copy_one(src: Path, rel: str) -> None:
-        dst = backup_dir / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        written_to, fhash = _copy_file_hashing(Path(src), dst)
-        copied_hashes[str(written_to.relative_to(backup_dir))] = fhash
-
-    def writer_set() -> None:
-        """Under the writers' lock: the writer set as the scan finds it now
-        (its root names and ledger/), copying exactly what the scan accepts;
-        what it can't read stops the backup, or is skipped and listed."""
-        now = scan_case_dir(case_dir, within={*_WRITER_SET, "ledger"})
-        accepted = [*now["case_data"], *(now["evidence"] if include_evidence else []),
-                    *(now["extractions"] if include_extractions else [])]  # fmt: skip
-        for e in unreadable_here(now):
-            rel = os.path.relpath(e.filename, case_dir)
-            if rel in refused:
-                continue
-            if not skip_unreadable:
-                raise OSError(f"Backup stopped: {e.filename}: {_reason(e)}")
-            skipped.append({"path": rel, "reason": _reason(e)})
-        for rel, src, _size in accepted:
-            if rel not in refused and not _is_credential_copy(rel):
-                copy_one(Path(src), rel)
-
-    # The writer set and this box's copies of the signed history (its chain,
-    # 0.6 copy and the signing keys) in one hold of the writers' lock: the
-    # copies go into the backup, never the case. CopyFailed stops the backup.
-    copied = case_copies.write_case_copies(
-        case_id, case_dir, into=backup_dir, inside_lock=writer_set
-    )
-    for root, _dirs, files in os.walk(backup_dir / "ledger"):
-        point_in_time += [os.path.relpath(Path(root, f), backup_dir) for f in files]
-    point_in_time += [n for n in _WRITER_SET if (backup_dir / n).is_file()]
-    # the case's own 0.6 copy, copied under the lock and then moved beside the box's
-    point_in_time += [os.path.relpath(path, backup_dir) for what, path in copied.get("copies", [])
-                      if what in ("moved beside", "kept beside") and Path(path).parent == backup_dir]  # fmt: skip
-    # the copies may have rewritten or moved any of these: hashed from disk
-    for rel in [r for r in copied_hashes if r.startswith("ledger/")]:
-        del copied_hashes[rel]
-    copied_hashes.pop("verification.jsonl", None)
-    if not ledger_path.is_file() and not copied.get("chain_id"):
-        ledger_note = (
-            "Note: this case has no 0.6 approval records and no signed decisions yet"
-        )
-
-    total_files = len(files_to_copy)
-    # A case file at a control path this backup just wrote (e.g. a copy left
-    # in the case dir by an older restore) must not replace the live copy.
-    written: set[str] = set()
-    if ledger_included:
-        written.add(f"verification/{case_id}.jsonl")
-    for i, (rel_path, abs_path, _size) in enumerate(files_to_copy, 1):
-        if rel_path in written or _is_credential_copy(rel_path):
-            continue
-        if rel_path in _WRITER_SET or rel_path.startswith("ledger/"):
-            continue  # the locked section's, never copied again
-        copy_one(Path(abs_path), rel_path)
-        if progress_fn:
-            progress_fn("Copying", i, total_files)
-    # The chain copies were written before the case files were copied; a
-    # decision signed in between would leave files newer than their chain
-    if case_copies.box_moved(case_id, copied):
-        raise OSError("a decision was signed during the backup; run it again")
-
-    # OpenSearch snapshot (local Docker only)
-    opensearch_snapshot_info: dict = {}
-    if include_opensearch:
-        try:
-            opensearch_snapshot_info = _create_opensearch_snapshot(
-                case_id, backup_dir, progress_fn, case_dir=case_dir
-            )
-        except _NothingToSnapshot:
-            pass
-        except Exception as e:
-            opensearch_snapshot_info = {"error": str(e)}
-
-    # Generate manifest — walk the backup dir (not source)
-    all_backup_files = []
-    for root, _dirs, filenames in os.walk(backup_dir, followlinks=True):
-        for fname in filenames:
-            fpath = Path(root) / fname
-            if fpath == marker:  # this backup's own; another is case data
-                continue
-            rel = fpath.relative_to(backup_dir)
-            all_backup_files.append((str(rel), fpath))
-
-    manifest_files = []
-    total_bytes = 0
-    total_manifest = len(all_backup_files)
-    for i, (rel, fpath) in enumerate(sorted(all_backup_files), 1):
-        fsize = fpath.stat().st_size
-        # Copied payload was already hashed in flight; everything else here
-        # (the signed-history copies, the 0.6 file, the snapshot) from disk.
-        fhash = copied_hashes.get(rel)
-        if fhash is None:
-            fhash = sha256_file(fpath)
-        manifest_files.append({"path": rel, "sha256": fhash, "bytes": fsize})
-        total_bytes += fsize
-        if progress_fn:
-            progress_fn("Generating manifest", i, total_manifest)
-
-    manifest = {
-        "version": 1,
-        "case_id": case_id,
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "source": str(case_dir),
-        # Where the case's files really were: evidence is registered by real
-        # path, so a restore re-points from here when the source was a link
-        "source_realpath": os.path.realpath(case_dir),
-        "examiner": examiner,
-        "includes_evidence": include_evidence,
-        "includes_extractions": include_extractions,
-        "includes_verification_ledger": ledger_included,
-        "includes_password_hashes": False,
-        "includes_opensearch": bool(
-            opensearch_snapshot_info and not opensearch_snapshot_info.get("error")
-        ),
-        # the archival note only where the backup holds the file
-        "notes": [
-            "approvals.jsonl is an archival copy, not used for verification"
-            for e in manifest_files
-            if e["path"] == "approvals.jsonl"
-        ],
-        # copied or written in one hold of the writers' lock: the case's state
-        # at one moment; every other file was copied after it
-        "point_in_time": {"files": sorted(point_in_time)},
-        "files": manifest_files,
-        "total_bytes": total_bytes,
-        "file_count": len(manifest_files),
-    }
-    if opensearch_snapshot_info and not opensearch_snapshot_info.get("error"):
-        manifest["opensearch_snapshot"] = opensearch_snapshot_info
-    if purpose:
-        manifest["purpose"] = purpose
-    if skipped:
-        manifest["skipped"] = skipped
-
-    manifest_path = backup_dir / "backup-manifest.json"
-    with open(manifest_path, "w") as f:
-        json.dump(manifest, f, indent=2)
-        f.flush()
-        os.fsync(f.fileno())
-
-    # Remove in-progress marker
     try:
-        marker.unlink()
-    except OSError:
-        pass
-    final = _reserve_dir(dest, backup_name)
-    os.rename(backup_dir, final)  # replaces the empty directory just reserved
-    backup_dir = final
+        # Write in-progress marker
+        marker = backup_dir / ".backup-in-progress"
+        marker.write_text(json.dumps(_MARKER))
+
+        skipped = [
+            {"path": os.path.relpath(e.filename, case_dir), "reason": _reason(e)}
+            for e in problems
+        ]
+        # Earlier backups made into the case are left out, and listed (this one
+        # is left out too, but isn't anything to report)
+        this = os.path.realpath(backup_dir)
+        skipped += [
+            {"path": rel, "reason": "an earlier Valhuntir backup"}
+            for rel in sorted(scan["pruned_backups"])
+            if os.path.realpath(case_dir / rel) != this
+        ]
+
+        # Build file list
+        files_to_copy = list(scan["case_data"])
+        if include_evidence:
+            files_to_copy.extend(scan["evidence"])
+        if include_extractions:
+            files_to_copy.extend(scan["extractions"])
+
+        # Copy verification ledger if it exists
+        ledger_path = VERIFICATION_DIR / f"{case_id}.jsonl"
+        ledger_included = ledger_failed = False
+        ledger_note = ""
+        if ledger_path.is_file():
+            try:
+                vdir = backup_dir / "verification"
+                vdir.mkdir(exist_ok=True)
+                shutil.copy2(str(ledger_path), str(vdir / f"{case_id}.jsonl"))
+                ledger_included = True
+            except OSError:
+                ledger_failed = True
+                ledger_note = "Warning: could not copy the case's 0.6 approval records"
+
+        # No credential file is ever backed up: a key's private half stays on its
+        # box, and the case's signed lines carry the public keys that check them
+
+        # Copy files — hash each stream in flight so the manifest needs no second
+        # pass over the payload, and so the recorded hash is the bytes read.
+        copied_hashes: dict[str, str] = {}
+        refused = {e["path"] for e in skipped}
+        point_in_time: list[str] = []
+
+        def copy_one(src: Path, rel: str) -> None:
+            dst = backup_dir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            written_to, fhash = _copy_file_hashing(Path(src), dst)
+            copied_hashes[str(written_to.relative_to(backup_dir))] = fhash
+
+        def writer_set() -> None:
+            """Under the writers' lock: the writer set as the scan finds it now
+            (its root names and ledger/), copying exactly what the scan accepts;
+            what it can't read stops the backup, or is skipped and listed."""
+            now = scan_case_dir(case_dir, within={*_WRITER_SET, "ledger"})
+            accepted = [*now["case_data"], *(now["evidence"] if include_evidence else []),
+                        *(now["extractions"] if include_extractions else [])]  # fmt: skip
+            for e in unreadable_here(now):
+                rel = os.path.relpath(e.filename, case_dir)
+                if rel in refused:
+                    continue
+                if not skip_unreadable:
+                    raise OSError(f"Backup stopped: {e.filename}: {_reason(e)}")
+                skipped.append({"path": rel, "reason": _reason(e)})
+            for rel, src, _size in accepted:
+                if rel not in refused and not _is_credential_copy(rel):
+                    copy_one(Path(src), rel)
+
+        # The writer set and this box's copies of the signed history (its chain,
+        # 0.6 copy and the signing keys) in one hold of the writers' lock: the
+        # copies go into the backup, never the case. CopyFailed stops the backup.
+        copied = case_copies.write_case_copies(
+            case_id, case_dir, into=backup_dir, inside_lock=writer_set
+        )
+        for root, _dirs, files in os.walk(backup_dir / "ledger"):
+            point_in_time += [os.path.relpath(Path(root, f), backup_dir) for f in files]
+        point_in_time += [n for n in _WRITER_SET if (backup_dir / n).is_file()]
+        # the case's own 0.6 copy, copied under the lock and then moved beside the box's
+        point_in_time += [os.path.relpath(path, backup_dir) for what, path in copied.get("copies", [])
+                          if what in ("moved beside", "kept beside") and Path(path).parent == backup_dir]  # fmt: skip
+        # the copies may have rewritten or moved any of these: hashed from disk
+        for rel in [r for r in copied_hashes if r.startswith("ledger/")]:
+            del copied_hashes[rel]
+        copied_hashes.pop("verification.jsonl", None)
+        if not ledger_path.is_file() and not copied.get("chain_id"):
+            ledger_note = "Note: this case has no 0.6 approval records and no signed decisions yet"
+
+        total_files = len(files_to_copy)
+        # A case file at a control path this backup just wrote (e.g. a copy left
+        # in the case dir by an older restore) must not replace the live copy.
+        written: set[str] = set()
+        if ledger_included:
+            written.add(f"verification/{case_id}.jsonl")
+        for i, (rel_path, abs_path, _size) in enumerate(files_to_copy, 1):
+            if rel_path in written or _is_credential_copy(rel_path):
+                continue
+            if rel_path in _WRITER_SET or rel_path.startswith("ledger/"):
+                continue  # the locked section's, never copied again
+            copy_one(Path(abs_path), rel_path)
+            if progress_fn:
+                progress_fn("Copying", i, total_files)
+        # The chain copies were written before the case files were copied; a
+        # decision signed in between would leave files newer than their chain
+        if case_copies.box_moved(case_id, copied):
+            raise OSError("a decision was signed during the backup; run it again")
+
+        # OpenSearch snapshot (local Docker only)
+        opensearch_snapshot_info: dict = {}
+        if include_opensearch:
+            try:
+                opensearch_snapshot_info = _create_opensearch_snapshot(
+                    case_id, backup_dir, progress_fn, case_dir=case_dir
+                )
+            except _NothingToSnapshot:
+                pass
+            except Exception as e:
+                opensearch_snapshot_info = {"error": str(e)}
+
+        # Generate manifest — walk the backup dir (not source)
+        all_backup_files: list[tuple[str, Path]] = []
+        for root, _dirs, filenames in os.walk(backup_dir, followlinks=False):
+            for fname in filenames:
+                fpath = Path(root) / fname
+                if fpath == marker:  # this backup's own; another is case data
+                    continue
+                rel_str = str(fpath.relative_to(backup_dir))
+                all_backup_files.append((rel_str, fpath))
+
+        manifest_files = []
+        total_bytes = 0
+        total_manifest = len(all_backup_files)
+        for i, (rel, fpath) in enumerate(sorted(all_backup_files), 1):
+            fsize = fpath.stat().st_size
+            # Copied payload was already hashed in flight; everything else here
+            # (the signed-history copies, the 0.6 file, the snapshot) from disk.
+            fhash = copied_hashes.get(rel)
+            if fhash is None:
+                fhash = sha256_file(fpath)
+            manifest_files.append({"path": rel, "sha256": fhash, "bytes": fsize})
+            total_bytes += fsize
+            if progress_fn:
+                progress_fn("Generating manifest", i, total_manifest)
+
+        manifest = {
+            "version": 1,
+            "case_id": case_id,
+            "timestamp": datetime.now(UTC).isoformat(),
+            "source": str(case_dir),
+            # Where the case's files really were: evidence is registered by real
+            # path, so a restore re-points from here when the source was a link
+            "source_realpath": os.path.realpath(case_dir),
+            "examiner": examiner,
+            "includes_evidence": include_evidence,
+            "includes_extractions": include_extractions,
+            "includes_verification_ledger": ledger_included,
+            "includes_password_hashes": False,
+            "includes_opensearch": bool(
+                opensearch_snapshot_info and not opensearch_snapshot_info.get("error")
+            ),
+            # the archival note only where the backup holds the file
+            "notes": [
+                "approvals.jsonl is an archival copy, not used for verification"
+                for e in manifest_files
+                if e["path"] == "approvals.jsonl"
+            ],
+            # copied or written in one hold of the writers' lock: the case's state
+            # at one moment; every other file was copied after it
+            "point_in_time": {"files": sorted(point_in_time)},
+            "files": manifest_files,
+            "total_bytes": total_bytes,
+            "file_count": len(manifest_files),
+        }
+        if opensearch_snapshot_info and not opensearch_snapshot_info.get("error"):
+            manifest["opensearch_snapshot"] = opensearch_snapshot_info
+        if purpose:
+            manifest["purpose"] = purpose
+        if skipped:
+            manifest["skipped"] = skipped
+
+        manifest_path = backup_dir / "backup-manifest.json"
+        atomic_write_text(manifest_path, json.dumps(manifest, indent=2), mode=0o600)
+
+        # Remove in-progress marker
+        try:
+            marker.unlink()
+        except OSError:
+            pass
+        final = _reserve_dir(dest, backup_name)
+        os.rename(backup_dir, final)  # replaces the empty directory just reserved
+        backup_dir = final
+    except BaseException:
+        shutil.rmtree(backup_dir, ignore_errors=True)
+        raise
 
     return {
         "backup_path": str(backup_dir),
@@ -644,19 +677,27 @@ def _is_credential_copy(rel_path: str) -> bool:
 
 def _reason(err: OSError) -> str:
     """Why a path can't be backed up, in words."""
-    if err.errno == errno.ENOENT and os.path.islink(err.filename):
+    if (
+        err.errno == errno.ENOENT
+        and isinstance(err.filename, (str, os.PathLike))
+        and os.path.islink(err.filename)
+    ):
         return "broken symlink (its target is missing)"
     if err.errno == errno.ELOOP:
         return "symlink loop"
-    return err.strerror
+    return str(err.strerror or err)
 
 
 def _print_skipped(skipped) -> None:
     """List the paths left out when the backup was made (in its manifest)."""
-    if skipped:
-        print(f"  Skipped when backed up: {len(skipped)} path(s), not in the backup:")
-        for s in skipped:
-            print(f"    SKIPPED: {s.get('path')} ({s.get('reason')})")
+    if isinstance(skipped, list) and skipped:
+        rows = [s for s in skipped if isinstance(s, dict)]
+        if rows:
+            print(f"  Skipped when backed up: {len(rows)} path(s), not in the backup:")
+            for s in rows:
+                print(
+                    f"    SKIPPED: {one_line(s.get('path'))} ({one_line(s.get('reason'))})"
+                )
 
 
 def _reserve_dir(dest: Path, name: str) -> Path:
@@ -676,14 +717,25 @@ def _reserve_dir(dest: Path, name: str) -> Path:
 # ---------------------------------------------------------------------------
 
 
+def _has_symlink_component(root: Path, rel_path: str) -> bool:
+    """Return True if any component from `root` down to `root / rel_path` is a
+    symbolic link or reparse point (`M-HIGH-01` / `SEC-02`)."""
+    cur = root
+    for part in Path(rel_path).parts:
+        cur = cur / part
+        if is_reparse_or_symlink(cur):
+            return True
+    return False
+
+
 def _verify_backup(backup_path: Path) -> bool:
     """Verify a backup's integrity. Returns True if all checks pass."""
-    if not backup_path.is_dir():
+    if not backup_path.is_dir() or is_reparse_or_symlink(backup_path):
         print(f"Error: not a directory: {backup_path}", file=sys.stderr)
         return False
 
     # Check for incomplete backup
-    if (backup_path / ".backup-in-progress").exists():
+    if os.path.lexists(backup_path / ".backup-in-progress"):
         print("FAILED: Incomplete backup — copy was interrupted")
         return False
 
@@ -704,16 +756,24 @@ def _verify_backup(backup_path: Path) -> bool:
         expected_hash = entry["sha256"]
         fpath = backup_path / rel_path
 
-        if not fpath.exists():
+        if _has_symlink_component(backup_path, rel_path):
+            problems.append(f"  MISMATCH: {rel_path} (symbolic link refused)")
+            mismatch_count += 1
+        elif not fpath.exists():
             problems.append(f"  MISSING: {rel_path}")
             missing_count += 1
         else:
-            actual_hash = sha256_file(fpath)
-            if actual_hash != expected_hash:
-                problems.append(f"  MISMATCH: {rel_path}")
+            try:
+                actual_hash = sha256_file(fpath)
+            except (OSError, ValueError):
+                problems.append(f"  MISMATCH: {rel_path} (not a regular file)")
                 mismatch_count += 1
             else:
-                ok_count += 1
+                if actual_hash != expected_hash:
+                    problems.append(f"  MISMATCH: {rel_path}")
+                    mismatch_count += 1
+                else:
+                    ok_count += 1
 
         if i % 50 == 0 or i == total:
             print(f"Checking... {i}/{total}", end="\r")
@@ -757,26 +817,23 @@ def _verify_backup(backup_path: Path) -> bool:
 
 
 def sha256_file(path: Path) -> str:
-    """Compute SHA-256 hash of a file in 64KB chunks."""
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        while True:
-            chunk = f.read(65536)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
+    """Stream-compute SHA-256 of a regular file without following symlinks or
+    blocking on FIFOs (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK` + `stat.S_ISREG`)."""
+    digest, _ = sha256_regular_file(Path(path))
+    return digest
 
 
 def human_size(nbytes: int) -> str:
     """Format byte count for display."""
+    if not isinstance(nbytes, (int, float)) or isinstance(nbytes, bool) or nbytes < 0:
+        return "? B"
     if nbytes >= 1_000_000_000:
         return f"{nbytes / 1_000_000_000:.1f} GB"
     if nbytes >= 1_000_000:
         return f"{nbytes / 1_000_000:.1f} MB"
     if nbytes >= 1_000:
         return f"{nbytes / 1_000:.0f} KB"
-    return f"{nbytes} B"
+    return f"{int(nbytes)} B"
 
 
 def _registered_paths(case_dir: Path, folders: set | None = None) -> set[str]:
@@ -819,7 +876,7 @@ def _folder_members(case_dir: Path, folders: set) -> dict[str, list[str] | None]
     """Each registered folder root's members as its manifest lists them,
     resolved; None when the manifest is missing or no longer has the hash
     recorded at registration."""
-    from vhir_cli.commands.evidence import _manifest_rows
+    from vhir_cli.evidence_registry import _manifest_rows
 
     if not (case_dir / "evidence.json").is_file():  # a pipe would block the read
         return {}
@@ -935,6 +992,7 @@ def scan_case_dir(
     # at one of them (evidence/ is normally itself a symlink to a collection
     # mount) is re-entered until the kernel's symlink limit bites, so the same
     # subtree gets listed — and copied and hashed — up to 41 times.
+    chains: dict[str, tuple[tuple[int, int], ...]]
     try:
         case_st = case_dir.stat()
         chains = {str(case_dir): ((case_st.st_dev, case_st.st_ino),)}
@@ -1110,8 +1168,9 @@ def _detect_opensearch(case_dir: Path) -> dict:
 
         import yaml
 
-        config = yaml.safe_load(config_path.read_text()) or {}
-        host = config.get("host", "")
+        loaded_cfg = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        config = loaded_cfg if isinstance(loaded_cfg, dict) else {}
+        host = str(config.get("host") or "")
         local = "localhost" in host or "127.0.0.1" in host
 
         client = get_client()
@@ -1489,10 +1548,16 @@ def snapshot_staging_check(client) -> str:
 def _lock_guard(lock_path: Path):
     """Held while the lock file is checked, taken or released, so two
     processes can't both find it free."""
-    fd = os.open(f"{lock_path}.guard", os.O_RDONLY | os.O_CREAT, 0o644)
+    fd = os.open(
+        f"{lock_path}.guard", os.O_RDWR | os.O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600
+    )
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
+        lock_ex(fd)
+        try:
+            yield
+        finally:
+            with contextlib.suppress(OSError):
+                unlock(fd)
     finally:
         os.close(fd)
 
@@ -1536,7 +1601,7 @@ def _read_manifest(backup_path: Path) -> tuple[dict, str]:
     """The backup's manifest and "", or {} and why it can't be used: the one
     check `--verify` and restore both make before touching anything."""
     try:
-        m = json.loads((backup_path / "backup-manifest.json").read_text())
+        m = json.loads(_read_regular_utf8(backup_path / "backup-manifest.json"))
     except (ValueError, OSError) as e:
         return {}, f"cannot read backup-manifest.json ({e})."
     if not isinstance(m, dict) or m.get("version") != 1:
@@ -1545,25 +1610,65 @@ def _read_manifest(backup_path: Path) -> tuple[dict, str]:
             {},
             f"Backup manifest version {v} is not supported (vhir reads version 1).",
         )
-    case_id, files = m.get("case_id"), m.get("files")
-    if not isinstance(case_id, str) or not case_id or not m.get("source"):
+    case_id, source, files = m.get("case_id"), m.get("source"), m.get("files")
+    if (
+        not isinstance(case_id, str)
+        or not case_id
+        or not isinstance(source, str)
+        or not source.strip()
+        or "\x00" in source
+    ):
         return {}, "manifest missing case_id or source."
     try:
         _validate_case_id(case_id)
     except CaseError as e:
         return {}, f"the backup's case_id can't be used: {e}."
+    tb = m.get("total_bytes")
+    if tb is not None and (not isinstance(tb, int) or isinstance(tb, bool) or tb < 0):
+        return {}, "manifest total_bytes must be a non-negative integer."
+    pe = m.get("password_examiners")
+    if pe is not None and (
+        not isinstance(pe, list) or not all(isinstance(x, str) for x in pe)
+    ):
+        return {}, "manifest password_examiners must be a list of strings."
+    snap = m.get("opensearch_snapshot")
+    if snap is not None or (
+        "opensearch_snapshot" in m and m.get("includes_opensearch")
+    ):
+        if not isinstance(snap, dict):
+            return {}, "manifest opensearch_snapshot must be an object."
+        for k in ("index_count", "total_docs"):
+            v_num = snap.get(k)
+            if v_num is not None and (
+                not isinstance(v_num, int) or isinstance(v_num, bool) or v_num < 0
+            ):
+                return (
+                    {},
+                    f"manifest opensearch_snapshot.{k} must be a non-negative integer.",
+                )
+        os_ver = snap.get("opensearch_version")
+        if os_ver is not None and not isinstance(os_ver, str):
+            return (
+                {},
+                "manifest opensearch_snapshot.opensearch_version must be a string.",
+            )
+    sk = m.get("skipped")
+    if sk is not None and (
+        not isinstance(sk, list) or not all(isinstance(x, dict) for x in sk)
+    ):
+        return {}, "manifest skipped must be a list of objects."
     if not isinstance(files, list) or not files:
         return {}, "the manifest lists no files."
     for entry in files:
         rel = entry.get("path") if isinstance(entry, dict) else None
-        if not _stays_inside(rel):
+        if not isinstance(rel, str) or not _stays_inside(rel):
             return {}, f"the backup lists a file outside the case folder: {rel!r}."
         if os.path.normpath(rel) != rel:  # ./x, x//y, x/: an alias of a control path
             return (
                 {},
                 f"the backup lists {rel!r}, which isn't a file path its backup writes.",
             )
-        if not isinstance(entry.get("sha256"), str):
+        if not isinstance(entry, dict) or not isinstance(entry.get("sha256"), str):
             return {}, f"the manifest gives no sha256 for {rel!r}."
     ledger = f"verification/{case_id}.jsonl"
     if m.get("includes_verification_ledger") and ledger not in {
@@ -1592,7 +1697,7 @@ def _stays_inside(rel) -> bool:
 def _repoint_evidence(
     target_dir: Path,
     source: str,
-    restored: set[str] = frozenset(),
+    restored: set[str] | frozenset[str] = frozenset(),
     source_realpath: str | None = None,
 ) -> tuple[int, int, list[str]] | None:
     """Point evidence.json entries under the backed-up case at the restored copy.
@@ -1609,13 +1714,20 @@ def _repoint_evidence(
     can't be read, in which case it's left untouched.
     """
     reg = target_dir / "evidence.json"
-    if not reg.exists():
+    if not os.path.lexists(reg):
         return 0, 0, []
-    if not reg.is_file():  # a pipe would block the read
+    if is_reparse_or_symlink(reg):
         print("  Note: evidence.json isn't a regular file; it was left as it is.")
         return None
     try:
-        data = json.loads(reg.read_text())
+        st_reg = os.lstat(reg)
+    except OSError:
+        return 0, 0, []
+    if not stat.S_ISREG(st_reg.st_mode):  # a pipe would block the read
+        print("  Note: evidence.json isn't a regular file; it was left as it is.")
+        return None
+    try:
+        data = json.loads(_read_regular_utf8(reg))
         files = data["files"]
         if not isinstance(files, list):
             raise TypeError("files is not a list")
@@ -1665,7 +1777,7 @@ def _mark_relocation(
     case was backed up from and the one it's in now. The lines before it
     still name the old folder, byte for byte (they're cited by their hashes);
     provenance maps their paths through this entry."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     entry = {
         "audit_id": f"restore-{examiner}-{now:%Y%m%d}-{secrets.token_hex(8)}",
         "tool": "restore",
@@ -1675,16 +1787,40 @@ def _mark_relocation(
         "manifest_sha256": sha256_file(manifest_file),
     }
     line = json.dumps(entry).encode() + b"\n"
-    for log in sorted((target_dir / "audit").glob("*.jsonl")):
-        if log.is_symlink() or not log.is_file():
+    audit_dir = target_dir / "audit"
+    if not audit_dir.is_dir() or is_reparse_or_symlink(audit_dir):
+        return
+    for log in sorted(audit_dir.glob("*.jsonl")):
+        if is_reparse_or_symlink(log):
             continue
-        with open(log, "r+b") as f:
-            end, gap = f.seek(0, os.SEEK_END), b""
-            if end:  # a last line with no newline keeps its bytes
-                f.seek(end - 1)
-                gap = b"" if f.read(1) == b"\n" else b"\n"
-            f.seek(0, os.SEEK_END)
-            f.write(gap + line)
+        try:
+            st = os.lstat(log)
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        orig_mode = stat.S_IMODE(st.st_mode)
+        unlocked = (orig_mode & stat.S_IWUSR) == 0
+        if unlocked:
+            os.chmod(log, orig_mode | stat.S_IWUSR)
+        try:
+            fd = os.open(log, os.O_RDWR | O_NOFOLLOW | O_CLOEXEC)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    continue
+                end = os.lseek(fd, 0, os.SEEK_END)
+                gap = b""
+                if end > 0:  # a last line with no newline keeps its bytes
+                    os.lseek(fd, end - 1, os.SEEK_SET)
+                    gap = b"" if os.read(fd, 1) == b"\n" else b"\n"
+                os.lseek(fd, 0, os.SEEK_END)
+                os.write(fd, gap + line)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        finally:
+            if unlocked:
+                os.chmod(log, orig_mode)
 
 
 def _name_identity_left_behind(source_path: str) -> None:
@@ -1697,7 +1833,10 @@ def _name_identity_left_behind(source_path: str) -> None:
         recorded = _read_paths()
     except ValueError:
         return
-    folder = str(Path(source_path).resolve())
+    try:
+        folder = str(Path(source_path).resolve())
+    except (OSError, RuntimeError):
+        return
     for identity, path in recorded.items():
         if path == folder and recorded_folder(identity) is None:
             print(
@@ -1714,12 +1853,12 @@ def cmd_restore(args, identity: dict) -> None:
     skip_opensearch = getattr(args, "skip_opensearch", False)
     skip_ledger = getattr(args, "skip_ledger", False)
 
-    if not backup_path.is_dir():
+    if not backup_path.is_dir() or is_reparse_or_symlink(backup_path):
         print(f"Error: not a directory: {backup_path}", file=sys.stderr)
         sys.exit(1)
 
     # Check markers
-    if (backup_path / ".backup-in-progress").exists():
+    if os.path.lexists(backup_path / ".backup-in-progress"):
         print("Error: Incomplete backup — copy was interrupted.", file=sys.stderr)
         sys.exit(1)
 
@@ -1730,16 +1869,32 @@ def cmd_restore(args, identity: dict) -> None:
     case_id, source_path = manifest["case_id"], manifest["source"]
 
     # Show backup summary
-    print(f"\nBackup: {case_id} ({manifest.get('timestamp', '?')})")
-    print(f"  Source:       {source_path}")
-    print(f"  Files:        {manifest.get('file_count', '?')}")
-    print(f"  Size:         {human_size(manifest.get('total_bytes', 0))}")
+    print(f"\nBackup: {case_id} ({one_line(manifest.get('timestamp', '?'))})")
+    print(f"  Source:       {one_line(source_path)}")
+    print(f"  Files:        {one_line(manifest.get('file_count', '?'))}")
+    raw_tb = manifest.get("total_bytes")
+    tb_val = (
+        raw_tb
+        if isinstance(raw_tb, int) and not isinstance(raw_tb, bool) and raw_tb >= 0
+        else 0
+    )
+    print(f"  Size:         {human_size(tb_val)}")
     if manifest.get("includes_opensearch"):
-        snap = manifest.get("opensearch_snapshot", {})
-        print(
-            f"  OpenSearch:   {snap.get('index_count', 0)} indices, "
-            f"{snap.get('total_docs', 0):,} docs"
+        raw_snap = manifest.get("opensearch_snapshot")
+        snap = raw_snap if isinstance(raw_snap, dict) else {}
+        idx_c = (
+            snap["index_count"]
+            if isinstance(snap.get("index_count"), int)
+            and not isinstance(snap.get("index_count"), bool)
+            else 0
         )
+        doc_c = (
+            snap["total_docs"]
+            if isinstance(snap.get("total_docs"), int)
+            and not isinstance(snap.get("total_docs"), bool)
+            else 0
+        )
+        print(f"  OpenSearch:   {idx_c} indices, {doc_c:,} docs")
     else:
         print("  OpenSearch:   not included")
     if manifest.get("includes_verification_ledger"):
@@ -1764,6 +1919,26 @@ def cmd_restore(args, identity: dict) -> None:
         )
         sys.exit(1)
     cases_parent = target_dir.parent
+    # The restore target itself is never a symbolic link or reparse point
+    # (dangling or not): it is never followed, replaced or written through.
+    if is_reparse_or_symlink(target_dir):
+        print(
+            f"Error: restore target {target_dir} is a symbolic link (or reparse "
+            "point); refusing to follow or replace it. Nothing was written.\n"
+            "Remove the link or choose a different --target.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    try:
+        resolved_target = target_dir.resolve()
+        resolved_source = Path(source_path).resolve()
+    except (OSError, RuntimeError) as e:
+        print(
+            f"Error: Cannot resolve restore path ({e}); refusing restore. "
+            "Nothing was written.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     # A folder a PARTIAL restore left is never resumed or deleted
     partial = _partial(target_dir)
     if partial is not None:
@@ -1795,7 +1970,8 @@ def cmd_restore(args, identity: dict) -> None:
     # and its indices are renamed into it; restored in its own place, it
     # keeps both, and its indices must not still exist. Checked before
     # anything is written or removed.
-    snap_info = manifest.get("opensearch_snapshot") or {}
+    raw_si = manifest.get("opensearch_snapshot")
+    snap_info = raw_si if isinstance(raw_si, dict) else {}
     # A copy only while the folder it was backed up from still holds the
     # case: restored after the original is gone, it is the case, and keeps
     # its identity (and can sign)
@@ -1809,7 +1985,7 @@ def cmd_restore(args, identity: dict) -> None:
     # with a case_id, not just any folder with no identity
     original = load_case_meta(Path(source_path))
     alongside = (
-        target_dir.resolve() != Path(source_path).resolve()
+        resolved_target != resolved_source
         and _holds(source_path, backup_uuid)
         and bool(
             backup_uuid or (isinstance(original, dict) and original.get("case_id"))
@@ -1822,7 +1998,7 @@ def cmd_restore(args, identity: dict) -> None:
     older_beside = (
         not backup_uuid
         and not alongside
-        and target_dir.resolve() != Path(source_path).resolve()
+        and resolved_target != resolved_source
         and isinstance(original, dict)
         and original.get("case_id") == case_id
         and bool(_case_uuid(Path(source_path)))
@@ -1878,7 +2054,8 @@ def cmd_restore(args, identity: dict) -> None:
                 sys.exit(1)
 
         # Version check
-        backup_version = snap_info.get("opensearch_version", "")
+        raw_bv = snap_info.get("opensearch_version", "")
+        backup_version = raw_bv if isinstance(raw_bv, str) else ""
         if backup_version:
             try:
                 info = get_client().info()
@@ -1914,10 +2091,12 @@ def cmd_restore(args, identity: dict) -> None:
             print(f"  {label}... {i}/{total}", end="\r")
 
     # Conflict checks, every refusal before anything is removed
-    if restore_ledger and (VERIFICATION_DIR / f"{case_id}.jsonl").exists():
+    ledger_dest = VERIFICATION_DIR / f"{case_id}.jsonl"
+    if restore_ledger and (
+        os.path.lexists(ledger_dest) or is_reparse_or_symlink(ledger_dest)
+    ):
         print(
-            f"Error: 0.6 approval records already exist: "
-            f"{VERIFICATION_DIR / f'{case_id}.jsonl'}\n"
+            f"Error: 0.6 approval records already exist: {ledger_dest}\n"
             f"Remove it first or use --skip-ledger.",
             file=sys.stderr,
         )
@@ -1957,6 +2136,42 @@ def cmd_restore(args, identity: dict) -> None:
             )
             sys.exit(1)
 
+    # Pre-scan archive entries for symbolic links or non-regular files (FIFOs,
+    # devices, sockets) BEFORE creating `target_dir` (`M-HIGH-01` / `SEC-02`).
+    for pre_entry in manifest["files"]:
+        pre_rel = pre_entry["path"]
+        if pre_rel.startswith("opensearch-snapshot/") and is_reparse_or_symlink(
+            backup_path / "opensearch-snapshot"
+        ):
+            print(
+                "Error: opensearch-snapshot in backup is a symbolic link; refusing restore.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        if _has_symlink_component(backup_path, pre_rel):
+            print(
+                f"Error: backup entry {pre_rel!r} traverses or is a symbolic link; refusing restore.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        pre_src = backup_path / pre_rel
+        try:
+            pre_st = os.lstat(pre_src)
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            print(
+                f"Error: backup entry {pre_rel!r} cannot be inspected ({e}); refusing restore.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        if not stat.S_ISREG(pre_st.st_mode):
+            print(
+                f"Error: backup entry {pre_rel!r} is not a regular file; refusing restore.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
     # Create target directory
     try:
         cases_parent.mkdir(parents=True, exist_ok=True)
@@ -1966,10 +2181,21 @@ def cmd_restore(args, identity: dict) -> None:
             f"Error: Cannot create {target_dir}: Permission denied\n\n"
             f"Fix with:\n"
             f"  sudo mkdir -p {cases_parent}\n"
-            f"  sudo chown $(whoami):$(whoami) {cases_parent}\n\n"
+            f'  sudo chown "$(id -u):$(id -g)" -- {cases_parent}\n\n'
             f"Then re-run: vhir restore {backup_path} --target {target_dir}",
             file=sys.stderr,
         )
+        sys.exit(1)
+    except FileExistsError:
+        print(
+            f"Error: {target_dir} (or a non-directory in its parent path) appeared "
+            "while restoring; refusing to write through or replace it.\n"
+            "Remove it or choose a different --target, then re-run restore.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    except OSError as e:
+        print(f"Error: Cannot create {target_dir}: {e}", file=sys.stderr)
         sys.exit(1)
 
     # Write restore marker
@@ -1983,11 +2209,15 @@ def cmd_restore(args, identity: dict) -> None:
     # The declared ledger, hashes and snapshot stay out of the case directory
     # (hash material is kept from the LLM); they're installed or used from
     # the backup.
-    pw_names = manifest.get("password_examiners") or []
+    raw_pe = manifest.get("password_examiners")
+    pw_names = (
+        [x for x in raw_pe if isinstance(x, str)] if isinstance(raw_pe, list) else []
+    )
 
     from vhir_cli import case_copies
 
     refused: dict[str, str] = {}
+    tainted: set[str] = set()
     root = target_dir.resolve()
     chains_dir = root / "ledger" / "chains"
     for i, entry in enumerate(files, 1):
@@ -1998,15 +2228,59 @@ def cmd_restore(args, identity: dict) -> None:
             refused[rel] = "its path leads outside the case directory"
             progress("Copying files", i, total)
             continue
-        if src.exists() and not _is_control(manifest, rel):
-            if dst.parent == chains_dir:  # never another case's chain, by any spelling
-                why = case_copies.restorable_chain(src.read_bytes(), case_id)
-                if why:
-                    refused[rel] = why
+        if not _is_control(manifest, rel) and _has_symlink_component(backup_path, rel):
+            tainted.add(rel)
+            progress("Copying files", i, total)
+            continue
+        if (src.exists() or is_reparse_or_symlink(src)) and not _is_control(
+            manifest, rel
+        ):
+            try:
+                src_fd = os.open(src, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            except OSError:
+                tainted.add(rel)
+                progress("Copying files", i, total)
+                continue
+            try:
+                if not stat.S_ISREG(os.fstat(src_fd).st_mode):
+                    tainted.add(rel)
                     progress("Copying files", i, total)
                     continue
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(str(src), str(dst))
+                if (
+                    dst.parent == chains_dir
+                ):  # never another case's chain, by any spelling
+                    raw_chain = b""
+                    chunks: list[bytes] = []
+                    while True:
+                        buf = os.read(src_fd, 65536)
+                        if not buf:
+                            break
+                        chunks.append(buf)
+                    raw_chain = b"".join(chunks)
+                    why = case_copies.restorable_chain(raw_chain, case_id)
+                    if why:
+                        refused[rel] = why
+                        progress("Copying files", i, total)
+                        continue
+                    os.lseek(src_fd, 0, os.SEEK_SET)
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst_fd = os.open(
+                    dst,
+                    os.O_WRONLY | os.O_CREAT | os.O_TRUNC | O_NOFOLLOW | O_CLOEXEC,
+                    0o600,
+                )
+                try:
+                    while True:
+                        buf = os.read(src_fd, 65536)
+                        if not buf:
+                            break
+                        os.write(dst_fd, buf)
+                finally:
+                    os.close(dst_fd)
+                with contextlib.suppress(OSError):
+                    shutil.copystat(str(src), str(dst), follow_symlinks=False)
+            finally:
+                os.close(src_fd)
         progress("Copying files", i, total)
     if total:
         print()
@@ -2033,6 +2307,11 @@ def cmd_restore(args, identity: dict) -> None:
         if rel in refused:  # reported above
             progress("Verifying", i, total)
             continue
+        if rel in tainted:
+            print(f"  MISMATCH: {rel} (not a regular file)")
+            mismatch_count += 1
+            progress("Verifying", i, total)
+            continue
         fpath = (backup_path if _is_control(manifest, rel) else target_dir) / rel
         if not (fpath.exists() or fpath.is_symlink()):
             print(f"  MISSING: {rel}")
@@ -2043,11 +2322,16 @@ def cmd_restore(args, identity: dict) -> None:
             if ledger_data is None:
                 print(f"  MISMATCH: {rel} (not a regular file with that hash)")
                 mismatch_count += 1
-        elif sha256_file(fpath) != expected:
-            print(f"  MISMATCH: {rel}")
-            mismatch_count += 1
         else:
-            ok_count += 1
+            try:
+                actual_sha = sha256_file(fpath)
+            except (OSError, ValueError):
+                actual_sha = ""
+            if actual_sha != expected:
+                print(f"  MISMATCH: {rel}")
+                mismatch_count += 1
+            else:
+                ok_count += 1
         progress("Verifying", i, total)
     if total:
         print()
@@ -2166,11 +2450,21 @@ def cmd_restore(args, identity: dict) -> None:
         sys.exit(1)
 
     if "indices" in want and "indices" not in failed:
-        snap = manifest.get("opensearch_snapshot", {})
-        print(
-            f"  OpenSearch: {snap.get('index_count', 0)} indices, "
-            f"{snap.get('total_docs', 0):,} docs"
+        raw_snap = manifest.get("opensearch_snapshot")
+        snap = raw_snap if isinstance(raw_snap, dict) else {}
+        idx_c = (
+            snap["index_count"]
+            if isinstance(snap.get("index_count"), int)
+            and not isinstance(snap.get("index_count"), bool)
+            else 0
         )
+        doc_c = (
+            snap["total_docs"]
+            if isinstance(snap.get("total_docs"), int)
+            and not isinstance(snap.get("total_docs"), bool)
+            else 0
+        )
+        print(f"  OpenSearch: {idx_c} indices, {doc_c:,} docs")
     elif manifest.get("includes_opensearch"):
         print("  OpenSearch: not restored (skipped or failed)")
     else:
@@ -2227,8 +2521,6 @@ def _merge_keys(case_dir: Path) -> None:
         {(str(k.get("examiner")), str(k.get("fingerprint"))) for k in record["keys"]}
     )
     if carried:  # every key the case carries, held here already or not; once each
-        from vhir_cli.display import one_line
-
         print("  Signing keys in the restored case:")
         for examiner, fp in carried:
             print(f"    {one_line(examiner)} {one_line(fp)}")
@@ -2249,7 +2541,11 @@ def _merge_keys(case_dir: Path) -> None:
 def _is_control(manifest: dict, rel: str) -> bool:
     """A backup file restore installs or reads from the backup, never copies
     into the case: the 0.6 ledger, a 0.6 password file, the snapshot."""
-    names = {f"passwords/{ex}.json" for ex in manifest.get("password_examiners") or []}
+    raw_pe = manifest.get("password_examiners")
+    pe_list = (
+        [ex for ex in raw_pe if isinstance(ex, str)] if isinstance(raw_pe, list) else []
+    )
+    names = {f"passwords/{ex}.json" for ex in pe_list}
     if manifest.get("includes_verification_ledger"):
         names.add(f"verification/{manifest['case_id']}.jsonl")
     snapshot = bool(manifest.get("includes_opensearch"))
@@ -2274,16 +2570,20 @@ def _ledger_bytes(path: Path, sha: str) -> bytes | None:
 def _install_ledger(data: bytes, case_id: str, folder: Path) -> str:
     """Install the verified 0.6 ledger bytes as root, from a file this user
     wrote in `folder` (root never opens the backup); "" or why it failed."""
-    import getpass
-
-    dest, user = str(VERIFICATION_DIR / f"{case_id}.jsonl"), getpass.getuser()
+    dest_path = VERIFICATION_DIR / f"{case_id}.jsonl"
+    if not VERIFICATION_DIR.is_absolute() or is_reparse_or_symlink(VERIFICATION_DIR):
+        return f"refusing symlinked or non-absolute verification directory: {VERIFICATION_DIR}"
+    if os.path.lexists(dest_path) or is_reparse_or_symlink(dest_path):
+        return f"refusing existing or symlinked destination: {dest_path}"
+    dest = str(dest_path)
+    uid, gid = uid_gid_strings()
     fd, tmp = tempfile.mkstemp(prefix=".ledger-", dir=folder)
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
         for argv in (
-            ["sudo", "cp", tmp, dest],
-            ["sudo", "chown", f"{user}:{user}", dest],
+            ["sudo", "cp", "-P", "--", tmp, dest],
+            ["sudo", "chown", "-h", f"{uid}:{gid}", "--", dest],
         ):
             r = subprocess.run(argv, capture_output=True, text=True, timeout=10)
             if r.returncode:
@@ -2340,7 +2640,7 @@ def _mark_partial(target_dir: Path, failed: dict, done: set) -> None:
 def _partial(target_dir: Path) -> dict | None:
     """The kept marker of a PARTIAL restore into `target_dir`, or None."""
     try:
-        m = json.loads((target_dir / ".restore-in-progress").read_text())
+        m = json.loads(_read_regular_utf8(target_dir / ".restore-in-progress"))
     except (OSError, ValueError):
         return None
     return m if isinstance(m, dict) and isinstance(m.get("partial"), list) else None
@@ -2350,10 +2650,10 @@ def _way_out(target_dir: Path, case_id: str, done) -> str:
     """How to finish a PARTIAL restore by hand."""
     ledger = VERIFICATION_DIR / f"{case_id}.jsonl"
     extra = []
-    if ledger.exists():
-        user = os.environ.get("USER") or "$USER"
+    if os.path.lexists(ledger) or is_reparse_or_symlink(ledger):
+        uid, gid = uid_gid_strings()
         extra.append(
-            f"--skip-ledger (or fix the installed 0.6 file: sudo chown {user}:{user} {ledger})"
+            f"--skip-ledger (or fix the installed 0.6 file: sudo chown -h {uid}:{gid} -- {ledger})"
         )
     adding = f", adding {' and '.join(extra)}" if extra else ""
     if "identity" in done:
@@ -2556,7 +2856,8 @@ def _every_shard_restored(response) -> None:
     shards = snapshot.get("shards") if isinstance(snapshot, dict) else None
     total = shards.get("total") if isinstance(shards, dict) else None
     if not (
-        isinstance(total, int)
+        isinstance(shards, dict)
+        and isinstance(total, int)
         and total > 0
         and shards.get("failed") == 0
         and shards.get("successful") == total
@@ -2592,9 +2893,35 @@ def _restore_opensearch_snapshot(
     from opensearch_mcp.client import get_client
     from opensearch_mcp.paths import sanitize_index_component
 
+    live_env = os.environ.get("VHIR_SNAPSHOTS_DIR") or ""
+    if (live_env and Path(live_env) != Path(_SNAPSHOTS_HOME)) or (
+        _ENV_SNAPSHOTS_DIR
+        and Path(_ENV_SNAPSHOTS_DIR) != Path(_SNAPSHOTS_HOME)
+        and Path(_ENV_SNAPSHOTS_DIR) == _SNAPSHOTS_DIR
+    ):
+        raise RuntimeError(
+            f"Refusing privileged OpenSearch snapshot restore while VHIR_SNAPSHOTS_DIR is set "
+            f"({live_env or _ENV_SNAPSHOTS_DIR!r}); unset VHIR_SNAPSHOTS_DIR to stage in {_SNAPSHOTS_HOME}."
+        )
+    if not _SNAPSHOTS_DIR.is_absolute() or is_reparse_or_symlink(_SNAPSHOTS_DIR):
+        raise RuntimeError(
+            f"Refusing symlinked or non-absolute snapshots directory: {_SNAPSHOTS_DIR}"
+        )
+
     client = get_client()
     safe_id = sanitize_index_component(case_id)
     repo_name = f"vhir-backup-{safe_id}"
+    if (
+        not repo_name
+        or repo_name.startswith("-")
+        or "/" in repo_name
+        or "\\" in repo_name
+        or repo_name in (".", "..")
+    ):
+        raise RuntimeError(f"Invalid snapshot repository name: {repo_name!r}")
+    snapshot_abs = Path(os.path.abspath(snapshot_dir))
+    if is_reparse_or_symlink(snapshot_dir) or is_reparse_or_symlink(snapshot_abs):
+        raise RuntimeError(f"Refusing symlinked snapshot directory: {snapshot_dir}")
     staging = _SNAPSHOTS_DIR / repo_name
 
     lock_path = _SNAPSHOTS_DIR / ".backup.lock"
@@ -2603,9 +2930,11 @@ def _restore_opensearch_snapshot(
 
     try:
         # Copy snapshot to staging (use sudo — staging dir is owned by UID 1000)
-        if staging.exists():
+        if is_reparse_or_symlink(staging):
+            raise RuntimeError(f"Refusing symlinked staging path: {staging}")
+        if os.path.lexists(staging):
             subprocess.run(
-                ["sudo", "rm", "-rf", str(staging)],
+                ["sudo", "rm", "-rf", "--", str(staging)],
                 capture_output=True,
                 timeout=60,
             )
@@ -2617,7 +2946,8 @@ def _restore_opensearch_snapshot(
                 "cp",
                 "-r",
                 "-P",
-                str(snapshot_dir),
+                "--",
+                str(snapshot_abs),
                 str(staging),
             ],  # no link followed
             capture_output=True,
@@ -2625,7 +2955,7 @@ def _restore_opensearch_snapshot(
             check=True,
         )
         subprocess.run(
-            ["sudo", "chown", "-R", "-h", "1000:1000", str(staging)],
+            ["sudo", "chown", "-R", "-h", "1000:1000", "--", str(staging)],
             capture_output=True,
             timeout=30,
         )
@@ -2710,9 +3040,9 @@ def _restore_opensearch_snapshot(
             client.snapshot.delete_repository(repository=repo_name)
         except Exception:
             pass
-        if staging.exists():
+        if not is_reparse_or_symlink(staging) and os.path.lexists(staging):
             subprocess.run(
-                ["sudo", "rm", "-rf", str(staging)],
+                ["sudo", "rm", "-rf", "--", str(staging)],
                 capture_output=True,
                 timeout=60,
             )

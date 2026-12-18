@@ -179,7 +179,7 @@ BARE = re.compile(r"(?<![\d.])10\.1\.2\.3(?![\d]|\.\d)")  # a whole 10.1.2.3
 FLIPS = {
     # name: (attribute, patch, type, value, observation, outcome unpatched, patched)
     "type-rule-false": ("_network_type", lambda t: False, "domain-name", DOM, None),
-    "type-rule-true": ("_network_type", lambda t: True, "hostname", "ws01.corp.example", None),
+    "type-rule-true": ("_network_type", lambda t: True, "named-pipe", "svc.pipe.example", None),
     "selector-none": ("select_network_ioc", lambda v, t=None, *, network=...: None,
                       "domain-name", DOM, None),
     "selector-identity": ("select_network_ioc", lambda v, t=None, *, network=...: v,
@@ -216,7 +216,7 @@ def test_patching_the_owner_flips_every_route(
 # -- what stays live, and the free-text and url:path types --------------------------
 
 NEGATIVES = (("file:name", "a.ps1"), ("named-pipe", "svc.pipe.example"),
-             ("hostname", "ws01.corp.example"))  # fmt: skip
+             ("user-account", "svc.backup"))  # fmt: skip
 
 
 @pytest.mark.parametrize("route", ROUTES)
@@ -237,7 +237,7 @@ def test_a_domain_typed_value_that_isnt_a_domain_stays_live(
 
 # (value, its own type, the network key another finding or record holds it under)
 COLLATERAL = (("a.ps1", "file:name", "urls"), ("svc.pipe.example", "named-pipe", "urls"),
-              ("ws01.corp.example", "hostname", "domain"), ("svc.backup", "user-account", "url"),
+              ("pipe.corp.example", "named-pipe", "domain"), ("svc.backup", "user-account", "url"),
               ("rundll32.exe", "process:command-line", "domain"))  # fmt: skip
 
 
@@ -268,7 +268,13 @@ def test_a_value_typed_non_network_stays_live_under_a_network_key(
     _live(body, v)
 
 
-POSITIVES = [("c2-domain", DOM), ("malicious-url", URL), ("IPv4-of-C2", IP)]
+POSITIVES = [
+    ("c2-domain", DOM),
+    ("malicious-url", URL),
+    ("IPv4-of-C2", IP),
+    ("hostname", "ws01.corp.example"),
+    ("domain-name", "_c2.evil.com"),
+]
 POSITIVES += [
     (s, "index.php") for s in ("url:path", *ioc_types.IDS["url:path"][2].split())
 ]
@@ -297,11 +303,11 @@ def test_ipv4_of_c2_with_a_port_is_kept_live(tmp_path, monkeypatch, capsys, rout
 ADDR, LINK = "10.9.8.7", "http://evil.example.com/x"
 # (type, value): a URL- or IPv4-shaped value under a type that folds to a
 # non-network table id, and a range under one
-SHAPED = (("hostname", ADDR), ("hostname", LINK), ("user-account", ADDR),
+SHAPED = (("named-pipe", ADDR), ("named-pipe", LINK), ("user-account", ADDR),
           ("file:path", LINK), ("process:command-line", LINK), ("file:name", ADDR),
-          ("hostname", "10.9.8.0/24"))  # fmt: skip
-NAMED = (("hostname", "ws01.corp.example"), ("user-account", "svc.backup"),
-         ("file:name", "a.ps1"), ("process:command-line", "rundll32.exe"),
+          ("named-pipe", "10.9.8.0/24"))  # fmt: skip
+NAMED = (("user-account", "svc.backup"), ("file:name", "a.ps1"),
+         ("process:command-line", "rundll32.exe"),
          ("named-pipe", "svc.pipe.example"))  # fmt: skip
 
 

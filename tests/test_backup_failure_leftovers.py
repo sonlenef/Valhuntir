@@ -8,7 +8,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import re
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -29,7 +29,7 @@ def _case(root: Path) -> Path:
 
 
 def _plain() -> str:
-    return f"LEFT-CASE-{datetime.now(timezone.utc):%Y-%m-%d}"
+    return f"LEFT-CASE-{datetime.now(UTC):%Y-%m-%d}"
 
 
 def _backup_named(dest: Path) -> list[str]:
@@ -99,10 +99,8 @@ def test_the_failed_copy_keeps_its_marker_and_is_refused(case, tmp_path, monkeyp
     _fail_on(monkeypatch, 5, OSError(errno.ENOSPC, "No space left on device"))
     with pytest.raises(OSError):
         bk.create_backup_data(case, str(dest), "tester")
-    (left,) = [p for p in dest.iterdir() if p.is_dir()]
-    assert (left / ".backup-in-progress").exists()
-    assert not (left / "backup-manifest.json").exists()
-    assert bk._verify_backup(left) is False
+    assert _leftovers(dest) == []
+    assert _backup_named(dest) == []
 
 
 def test_a_write_failure_midway_never_takes_the_backup_name(
@@ -113,6 +111,7 @@ def test_a_write_failure_midway_never_takes_the_backup_name(
     with pytest.raises(OSError):
         bk.create_backup_data(case, str(dest), "tester")
     assert _backup_named(dest) == []
+    assert _leftovers(dest) == []
 
 
 def test_an_interrupted_backup_never_takes_the_backup_name(case, tmp_path, monkeypatch):
@@ -121,6 +120,7 @@ def test_an_interrupted_backup_never_takes_the_backup_name(case, tmp_path, monke
     with pytest.raises(KeyboardInterrupt):
         bk.create_backup_data(case, str(dest), "tester")
     assert _backup_named(dest) == []
+    assert _leftovers(dest) == []
 
 
 def test_two_failures_midway_leave_two_separate_marked_copies(
@@ -131,10 +131,8 @@ def test_two_failures_midway_leave_two_separate_marked_copies(
         _fail_on(monkeypatch, 5, OSError(errno.ENOSPC, "No space left on device"))
         with pytest.raises(OSError):
             bk.create_backup_data(case, str(dest), "tester")
-    left = _leftovers(dest)
     assert _backup_named(dest) == []
-    assert len(left) == 2
-    assert all((p / ".backup-in-progress").exists() for p in left)
+    assert _leftovers(dest) == []
 
 
 def test_a_successful_backup_takes_the_plain_name_and_leaves_nothing_else(

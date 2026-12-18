@@ -87,49 +87,106 @@ def _calls(hook_lines: list[dict]) -> int:
     return len(calls) + sum(len(w) for w in waiting.values())
 
 
+_MAX_SCAN_BYTES = 2 * 1024 * 1024  # Cap startup scan on multi-MB audit logs
+_CACHE: dict[
+    str, tuple[tuple[int, int, int, int, int | None], tuple[int, int, str | None]]
+] = {}
+
+
+def _iter_recent_lines(log: Path):
+    """Yield lines from regular file ``log`` without following symlinks or blocking on FIFOs."""
+    import os
+    import stat
+
+    from vhir_cli._platform import (
+        O_CLOEXEC,
+        O_NOFOLLOW,
+        O_NONBLOCK,
+        is_reparse_or_symlink,
+    )
+
+    if is_reparse_or_symlink(log):
+        return
+    flags = os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+    fd = os.open(log, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return
+        size = st.st_size
+        if size == 0:
+            return
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            if size > _MAX_SCAN_BYTES:
+                fh.seek(size - _MAX_SCAN_BYTES)
+                raw = fh.read()
+                nl = raw.find(b"\n")
+                raw = raw[nl + 1 :] if nl >= 0 else b""
+            else:
+                raw = fh.read()
+    finally:
+        os.close(fd)
+    yield from raw.decode("utf-8", errors="replace").splitlines()
+
+
 def _counts(home: Path | None = None) -> tuple[int, int, str | None]:
     """(tool calls the hook's lines are of, servers' lines made with no case
     active, the last case activation's UTC time or None when no case is
     active), since that activation. Unreadable files count as none."""
+    import os
+    import stat
+
     home = Path.home() if home is None else home
     log = home / LOG
     try:
-        if log.stat().st_size == 0:
+        st = os.lstat(log)
+        if not stat.S_ISREG(st.st_mode) or st.st_size == 0:
             return 0, 0, None
     except OSError:
         return 0, 0, None
     since = None
+    activated_ns: int | None = None
     try:
-        activated = (home / ".vhir" / "active_case").stat().st_mtime
+        act_st = (home / ".vhir" / "active_case").stat()
+        activated = act_st.st_mtime
+        activated_ns = act_st.st_mtime_ns
     except OSError:
         activated = None
     if activated is not None:
-        if log.stat().st_mtime < activated:
+        if st.st_mtime < activated:
             return 0, 0, None  # nothing written since
-        since = datetime.datetime.fromtimestamp(
-            int(activated), datetime.timezone.utc
-        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+        since = datetime.datetime.fromtimestamp(int(activated), datetime.UTC).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+    cache_key = str(log)
+    stat_sig = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, activated_ns)
+    cached = _CACHE.get(cache_key)
+    if cached is not None and cached[0] == stat_sig:
+        return cached[1]
     hook_lines: list[dict] = []
     servers = 0
     try:
-        with open(log, encoding="utf-8", errors="replace") as f:
-            for line in f:
-                try:
-                    entry = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(entry, dict):
-                    continue
-                ts = entry.get("ts")
-                if since is not None and not (isinstance(ts, str) and ts >= since):
-                    continue
-                if is_hook_line(entry):
-                    hook_lines.append(entry)
-                elif _is_server_line(entry):
-                    servers += 1
+        for line in _iter_recent_lines(log):
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            ts = entry.get("ts")
+            if since is not None and not (isinstance(ts, str) and ts >= since):
+                continue
+            if is_hook_line(entry):
+                hook_lines.append(entry)
+            elif _is_server_line(entry):
+                servers += 1
     except OSError:
         return 0, 0, None
-    return _calls(hook_lines), servers, since
+    ans = (_calls(hook_lines), servers, since)
+    if len(_CACHE) > 32:
+        _CACHE.clear()
+    _CACHE[cache_key] = (stat_sig, ans)
+    return ans
 
 
 def unrecorded(home: Path | None = None) -> tuple[int, str | None]:

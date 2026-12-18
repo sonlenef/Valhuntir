@@ -12,11 +12,8 @@ import hashlib
 import io
 import json
 import os
-import pickle
-import select
-import signal
 from argparse import Namespace
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 
@@ -28,49 +25,16 @@ POSIX = pytest.mark.skipif(
     not hasattr(os, "mkfifo") or os.geteuid() == 0, reason="posix"
 )
 MIB = 1 << 20
-TODAY = datetime.now(timezone.utc).strftime("%Y%m%d")
+TODAY = datetime.now(UTC).strftime("%Y%m%d")
 SHA = hashlib.sha256(b"output").hexdigest()
 
 
 def _in_child(fn, timeout):
-    """("ok", fn()) or ("raised", text), from a forked child, with the child's
-    peak memory growth in MiB; ("blocked",) if it didn't end within `timeout`."""
-    r, w = os.pipe()
-    pid = os.fork()
-    if pid == 0:
-        os.close(r)
-        try:
-            with open("/proc/self/clear_refs", "w") as f:
-                f.write("5")  # the peak starts from here
-            before = _hwm()
-            try:
-                out = ("ok", fn())
-            except BaseException as e:  # noqa: BLE001 - reported to the parent
-                out = ("raised", f"{type(e).__name__}: {e}"[:2000])
-            out = (*out, (_hwm() - before) >> 10)
-        except BaseException as e:  # noqa: BLE001
-            out = ("raised", repr(e)[:2000], 0)
-        os.write(w, pickle.dumps(out))
-        os._exit(0)
-    os.close(w)
-    try:
-        ready, _, _ = select.select([r], [], [], timeout)
-        if not ready:
-            os.kill(pid, signal.SIGKILL)
-            return ("blocked", "", 0)
-        data = b""
-        while chunk := os.read(r, 65536):
-            data += chunk
-        return pickle.loads(data)
-    finally:
-        os.close(r)
-        os.waitpid(pid, 0)
+    """("ok", fn()) or ("raised", text), from an isolated child process, with the
+    child's peak memory growth in MiB; ("blocked",) if it didn't end within `timeout`."""
+    from ._child_exec import run_in_child_hwm
 
-
-def _hwm() -> int:
-    """This process's peak resident memory, KiB."""
-    with open("/proc/self/status") as f:
-        return next(int(x.split()[1]) for x in f if x.startswith("VmHWM:"))
+    return run_in_child_hwm(fn, timeout=timeout)
 
 
 def _said(fn):

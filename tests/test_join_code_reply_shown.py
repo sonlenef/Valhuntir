@@ -15,8 +15,6 @@ from __future__ import annotations
 import argparse
 import io
 import string
-import sys
-import types
 import urllib.error
 import urllib.request
 
@@ -157,23 +155,22 @@ def _gateway_steps(monkeypatch, gateway_url="https://192.0.2.1:4508"):
 
 
 def _requests(monkeypatch, status, body):
-    class Resp:
-        status_code = status
-        text = body if isinstance(body, str) else str(body)
+    import json
 
-        def json(self):
-            if isinstance(body, str):
-                raise ValueError("no JSON")
-            return body
-
-    class ConnectionError(Exception):  # noqa: A001 - requests' own name
-        pass
-
-    fake = types.SimpleNamespace(
-        post=lambda *a, **k: Resp(),
-        exceptions=types.SimpleNamespace(ConnectionError=ConnectionError),
+    raw = (
+        body.encode("utf-8")
+        if isinstance(body, str)
+        else json.dumps(body).encode("utf-8")
     )
-    monkeypatch.setitem(sys.modules, "requests", fake)
+
+    def _open(req, **kw):
+        if status >= 400:
+            raise urllib.error.HTTPError(
+                req.full_url, status, "refused", {}, io.BytesIO(raw)
+            )
+        return io.BytesIO(raw)
+
+    monkeypatch.setattr(urllib.request, "urlopen", _open)
 
 
 @pytest.mark.parametrize(

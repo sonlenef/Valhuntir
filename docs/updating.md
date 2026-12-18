@@ -26,7 +26,7 @@ vhir update              # Pull, reinstall, redeploy the client controls, restar
 
 `--check` fetches each repo and shows how many commits it is behind. It does not pull, reinstall or restart anything, but like a full update it first updates `uv` itself (`uv self update`).
 
-`--cpu` and `--gpu` choose the PyTorch build that knowledge search uses. Without either, the update keeps the build already installed (CPU if there is none). On a terminal it may ask once, when no choice has been recorded.
+`--cpu` and `--gpu` choose the PyTorch build that knowledge search uses. Without either, the update keeps the build already installed, or auto-detects an NVIDIA GPU via `nvidia-smi -L` when no choice is recorded yet (defaulting to CPU when none is found) without prompting.
 
 The update pulls sift-mcp, vhir and, if it is installed, opensearch-mcp. It then reinstalls the packages, redeploys the forensic controls, restarts the gateway and runs a connectivity check. It needs the SIFT install that `setup-sift.sh` made (`~/.vhir/manifest.json`), and it updates only this machine.
 

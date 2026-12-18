@@ -720,10 +720,15 @@ class TestDetectConstraintChangedPackages:
         assert "pycti" in changed
 
 
-def test_locked_install_is_not_cut_off_by_a_timeout(manifest_dir):
-    """The first locked install can download gigabytes; uv's own network timeouts end a stall."""
+def test_locked_install_is_not_cut_off_by_a_short_timeout(manifest_dir, capsys):
+    """The first locked install can download gigabytes, so it gets a generous
+    900-second (15-minute) ceiling (`M-MED-26` / `REL-05`) and handles
+    `TimeoutExpired` cleanly via `human_steps`."""
+    import subprocess as sp
+
     tmp_path, _ = manifest_dir
     locked = []
+    raise_timeout = [False]
 
     def mock_run(cmd, **kwargs):
         result = MagicMock(returncode=0, stdout="0", stderr="")
@@ -733,6 +738,8 @@ def test_locked_install_is_not_cut_off_by_a_timeout(manifest_dir):
             result.stdout = "main"
         elif cmd[:3] == ["uv", "pip", "install"] and "-c" in cmd:
             locked.append(kwargs)
+            if raise_timeout[0]:
+                raise sp.TimeoutExpired(cmd, kwargs.get("timeout") or 900)
         return result
 
     with (
@@ -742,8 +749,14 @@ def test_locked_install_is_not_cut_off_by_a_timeout(manifest_dir):
         patch("vhir_cli.commands.setup._run_connectivity_test"),
     ):
         cmd_update(_make_args(no_restart=True), {})
+        assert len(locked) == 1 and locked[0].get("timeout") == 900
 
-    assert len(locked) == 1 and locked[0].get("timeout") is None
+        capsys.readouterr()
+        raise_timeout[0] = True
+        with pytest.raises(SystemExit) as exc:
+            cmd_update(_make_args(no_restart=True), {})
+        assert exc.value.code == 1
+        assert "timed out after 900 seconds" in capsys.readouterr().err
 
 
 def test_a_key_the_redeploy_records_survives_the_manifest_update(manifest_dir):
@@ -780,3 +793,236 @@ def test_a_key_the_redeploy_records_survives_the_manifest_update(manifest_dir):
         saved = json.loads(manifest_path.read_text())
         assert saved["codex_profile_sha256"] == digest
         assert saved["updated_at"] and saved["git"]  # Step 6's own keys too
+
+
+def test_ensure_bwrap_profile_disables_ubuntu_stock_restrict_and_setup_warns_missing_linger(
+    tmp_path, monkeypatch, capsys
+):
+    """Ubuntu 25.04+/26.04 stock `bwrap-userns-restrict` is disabled via
+    `apparmor.d/disable/` before loading `zz-vhir-bwrap`, and `setup test` warns
+    when `vhir-gateway.service` exists without systemd user linger."""
+    import shutil
+    import types
+    import urllib.error
+
+    from vhir_cli.commands import setup as setup_cmd
+    from vhir_cli.commands import update as upd_mod
+
+    apparmor_d = tmp_path / "apparmor.d"
+    apparmor_d.mkdir()
+    (apparmor_d / "bwrap-userns-restrict").write_text(
+        "profile bwrap /usr/bin/bwrap {}\n", encoding="utf-8"
+    )
+    target_profile = apparmor_d / "zz-vhir-bwrap"
+    monkeypatch.setattr(upd_mod, "_BWRAP_PROFILE_PATH", target_profile)
+    monkeypatch.setattr("sys.platform", "linux")
+    monkeypatch.setattr(shutil, "which", lambda exe, *_a, **_k: f"/usr/bin/{exe}")
+
+    probe_results = iter([False, True])
+    monkeypatch.setattr(upd_mod, "_bwrap_probe_ok", lambda **_k: next(probe_results))
+    monkeypatch.setattr(upd_mod, "_may_ask", lambda *_a, **_k: True)
+    monkeypatch.setattr(upd_mod, "_confirm", lambda *_a, **_k: True)
+    sudo_cmds: list[list[str]] = []
+
+    def fake_run(cmd, **kw):
+        if cmd[:2] == ["sysctl", "-n"]:
+            return types.SimpleNamespace(returncode=0, stdout="1\n", stderr="")
+        sudo_cmds.append(list(cmd))
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", fake_run)
+    upd_mod._ensure_bwrap_profile(["claude-code"])
+    assert any("disable" in " ".join(c) for c in sudo_cmds)
+    assert any(c[:3] == ["sudo", "apparmor_parser", "-R"] for c in sudo_cmds)
+    assert any(c[:3] == ["sudo", "apparmor_parser", "-rTW"] for c in sudo_cmds)
+    assert "sandbox working" in capsys.readouterr().out
+
+    # `vhir setup test` warns when vhir-gateway.service exists and linger is off
+    monkeypatch.setenv("HOME", str(tmp_path))
+    svc = tmp_path / ".config" / "systemd" / "user" / "vhir-gateway.service"
+    svc.parent.mkdir(parents=True)
+    svc.write_text("[Unit]\nDescription=vhir-gateway\n", encoding="utf-8")
+    empty_linger = tmp_path / "no_linger"
+    empty_linger.mkdir()
+    monkeypatch.setattr(upd_mod, "_LINGER_DIR", empty_linger)
+    monkeypatch.setattr(
+        "urllib.request.urlopen",
+        lambda *_a, **_k: (_ for _ in ()).throw(urllib.error.URLError("down")),
+    )
+    monkeypatch.setattr("time.sleep", lambda *_a: None)
+    setup_cmd._run_connectivity_test()
+    assert "Systemd user linger is not enabled" in capsys.readouterr().out
+
+
+def test_inprocess_negative_boundaries_for_rfc3161_cases_config_backup_and_gateway(
+    tmp_path, monkeypatch, capsys
+):
+    """Exercise negative validation boundaries across `rfc3161`, `cases`,
+    `commands/config`, `commands/backup`, and `gateway` in-process."""
+    import argparse
+    import base64
+
+    from vhir_cli import case_io, cases, gateway, keys, rfc3161
+    from vhir_cli.commands import backup as backup_mod
+    from vhir_cli.commands import config as config_mod
+
+    # 1. rfc3161.verify_head_anchor_receipt malformed field types
+    for bad_receipt in (
+        {"domain": "vhir-ledger-anchor-v1", "mode": 123},
+        {"domain": "vhir-ledger-anchor-v1", "case_id": 123},
+        {"domain": "vhir-ledger-anchor-v1", "case_uuid": 123},
+        {"domain": "vhir-ledger-anchor-v1", "heads": "not-a-list"},
+        {"domain": "vhir-ledger-anchor-v1", "heads": [{"chain_id": "", "seq": 0}]},
+        {"domain": "vhir-ledger-anchor-v1", "rfc3161_timestamps": ["not-a-dict"]},
+        {
+            "domain": "vhir-ledger-anchor-v1",
+            "rfc3161_timestamps": [{"timestamp_resp_b64": ""}],
+        },
+        {
+            "domain": "vhir-ledger-anchor-v1",
+            "rfc3161_timestamps": [{"timestamp_resp_b64": "%%%bad%%%"}],
+        },
+        {
+            "domain": "vhir-ledger-anchor-v1",
+            "rfc3161_timestamps": [
+                {
+                    "timestamp_resp_b64": base64.b64encode(b"0").decode("ascii"),
+                    "chain_id": "c1",
+                    "head_seq": True,
+                    "head_hash": "ab",
+                }
+            ],
+        },
+        {
+            "domain": "vhir-ledger-anchor-v1",
+            "rfc3161_timestamps": [
+                {
+                    "timestamp_resp_b64": base64.b64encode(b"0").decode("ascii"),
+                    "chain_id": "c1",
+                    "head_seq": 1,
+                    "head_hash": "ab",
+                    "nonce": True,
+                }
+            ],
+        },
+    ):
+        with pytest.raises(rfc3161.TimestampError):
+            rfc3161.verify_head_anchor_receipt(bad_receipt)
+
+    # rfc3161.verify_case_anchors_log non-dict JSON, mismatched case_id/uuid, and post-anchor notice
+    cdir = tmp_path / "anchor_case"
+    (cdir / "ledger").mkdir(parents=True)
+    (cdir / "CASE.yaml").write_text(
+        "case_id: INC-ANC\ncase_uuid: 11111111-1111-4111-8111-111111111111\n",
+        encoding="utf-8",
+    )
+    (cdir / "ledger" / "anchors.jsonl").write_text(
+        "[1, 2, 3]\n"
+        + json.dumps(
+            {
+                "domain": "vhir-ledger-anchor-v1",
+                "mode": "offline-head-receipt",
+                "case_id": "WRONG-ID",
+                "heads": [{"chain_id": "c1", "seq": 1, "hash": "aa" * 32}],
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "domain": "vhir-ledger-anchor-v1",
+                "mode": "offline-head-receipt",
+                "case_id": "INC-ANC",
+                "case_uuid": "22222222-2222-4222-8222-222222222222",
+                "heads": [{"chain_id": "c1", "seq": 1, "hash": "aa" * 32}],
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "domain": "vhir-ledger-anchor-v1",
+                "mode": "offline-head-receipt",
+                "case_id": "INC-ANC",
+                "case_uuid": "11111111-1111-4111-8111-111111111111",
+                "heads": [{"chain_id": "c1", "seq": 1, "hash": "aa" * 32}],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    notices, failures = rfc3161.verify_case_anchors_log(
+        cdir,
+        case_id="INC-ANC",
+        case_uuid="11111111-1111-4111-8111-111111111111",
+        chain_hashes={"c1": {1: "aa" * 32, 2: "bb" * 32}},
+    )
+    assert len(failures) == 3
+    assert any("after latest anchored seq 1" in n for n in notices)
+
+    # 2. cases._read_case_yaml_strict & case_status error paths
+    missing_meta = tmp_path / "no_case" / "CASE.yaml"
+    with pytest.raises(case_io.CaseError):
+        cases._read_case_yaml_strict(missing_meta)
+    bad_case = tmp_path / "bad_case"
+    bad_case.mkdir()
+    for bad_bytes in (b"\xff\xfe", b":::bad: [yaml\n", b"- list-not-dict\n"):
+        (bad_case / "CASE.yaml").write_bytes(bad_bytes)
+        with pytest.raises(case_io.CaseError):
+            cases._read_case_yaml_strict(bad_case / "CASE.yaml")
+    empty_dir = tmp_path / "empty_case_dir"
+    empty_dir.mkdir()
+    monkeypatch.setenv("VHIR_CASE_DIR", str(empty_dir))
+    with pytest.raises(SystemExit) as exc_st:
+        cases.case_status(argparse.Namespace(case=None), {"examiner": "alice"})
+    assert exc_st.value.code == 1
+
+    # 3. commands/config.py KeysFileInvalid & non-UTF-8 config.yaml
+    monkeypatch.setenv("HOME", str(tmp_path))
+    cfg_file = tmp_path / ".vhir" / "config.yaml"
+    cfg_file.parent.mkdir(parents=True, exist_ok=True)
+    cfg_file.write_bytes(b"\xff\xfe\xfd")
+    with pytest.raises(SystemExit):
+        config_mod.cmd_config(
+            argparse.Namespace(
+                show=True,
+                examiner=None,
+                setup_password=False,
+                reset_password=False,
+                forgot_password=False,
+                upgrade_key=False,
+                confirm_key=False,
+            ),
+            {"examiner": "alice", "examiner_source": "env"},
+        )
+    with pytest.raises(SystemExit):
+        config_mod.cmd_config(
+            argparse.Namespace(
+                show=False,
+                examiner="bob",
+                setup_password=False,
+                reset_password=False,
+                forgot_password=False,
+                upgrade_key=False,
+                confirm_key=False,
+            ),
+            {"examiner": "alice", "examiner_source": "env"},
+        )
+    with pytest.raises(SystemExit):
+        config_mod._credential(
+            lambda *_a, **_k: (_ for _ in ()).throw(
+                keys.KeysFileInvalid("corrupt keys.json")
+            ),
+            "alice",
+            cfg_file,
+        )
+
+    # 4. backup._install_ledger symlinked VERIFICATION_DIR & gateway.remote_pinned_opener bad ca_cert
+    sym_vdir = tmp_path / "sym_verification"
+    sym_vdir.symlink_to(tmp_path)
+    monkeypatch.setattr(backup_mod, "VERIFICATION_DIR", sym_vdir)
+    assert "symlinked" in backup_mod._install_ledger(b"{}\n", "INC-1", tmp_path)
+
+    with pytest.raises(gateway.GatewayCertError):
+        gateway.remote_pinned_opener(
+            "ab" * 32, ca_cert=str(tmp_path / "missing_ca.pem")
+        )
+    capsys.readouterr()

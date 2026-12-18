@@ -24,13 +24,16 @@ import threading
 import time
 from pathlib import Path
 
+from vhir_cli._platform import O_NONBLOCK
 from vhir_cli.case_io import (
     CaseError,
     CaseFileNotRegular,
     open_log,
 )
 from vhir_cli.display import one_line
+from vhir_cli.evidence_registry import registered_entry_for
 from vhir_cli.provenance_view import roots_of
+from vhir_cli.rfc3161 import jcs_canonicalize
 
 # A root bigger than this whose stat fields don't vouch for it is hashed in
 # the background where the caller can't wait (the portal): until then it is
@@ -60,15 +63,11 @@ _failed_hashes: dict[
 
 def check_item(
     case_dir, item: dict, kind: str, *, client=None, background=False, note=None,
-    trail: PlanTrail | None = None,
+    trail: PlanTrail | None = None, full_hash: bool = False,
 ) -> dict:  # fmt: skip
     """``{result, items}`` (and ``detail`` when nothing applies) for approving
-    ``item`` (``kind``: finding, timeline or ioc). ``client``: an OpenSearch
-    client for DOC, else the installed one, if any. ``background``: a root
-    over the inline limit is hashed in a background thread (and is not yet
-    verified meanwhile) rather than now; ``note(path, size)`` is called
-    before a root that size is hashed now. ``trail``: the plan's one read of
-    the audit trail (`PlanTrail`), else the trail is read for this item."""
+    ``item`` (``kind``: finding, timeline or ioc). ``full_hash``: bypass cached
+    stat fields and re-hash every root end-to-end (`M-MED-46` / `CV-03`)."""
     case_dir = Path(case_dir)
     imported = item.get("imported_from")
     if isinstance(imported, dict):
@@ -81,17 +80,22 @@ def check_item(
             ),
             "items": [],
         }
-    if kind != "finding" or item.get("provenance_schema") != 2:
+    if kind not in ("finding", "timeline") or item.get("provenance_schema") != 2:
         return {"result": "not-applicable", "items": []}
 
-    artifacts = [a for a in item.get("artifacts") or [] if isinstance(a, dict)]
+    raw_arts = item.get("artifacts")
+    artifacts = [
+        a
+        for a in (raw_arts if isinstance(raw_arts, list) else [])
+        if isinstance(a, dict)
+    ]
     found: list[dict] = []
     roots: dict[tuple[str, str], dict] = {}
     for a in artifacts:
         for root in roots_of(a):
             roots[(str(root["path"]), str(root.get("sha256") or ""))] = root
     for key in sorted(roots):
-        found.append(_root(case_dir, roots[key], background, note))
+        found.append(_root(case_dir, roots[key], background, note, full_hash=full_hash))
 
     links = _links(artifacts)
     entries = _entries(links)
@@ -118,12 +122,14 @@ def check_item(
 
 
 def _links(artifacts: list[dict]) -> list[dict]:
-    return [
-        link
-        for a in artifacts
-        for link in a.get("provenance_chain") or []
-        if isinstance(link, dict)
-    ]
+    out: list[dict] = []
+    for a in artifacts:
+        if not isinstance(a, dict):
+            continue
+        raw = a.get("provenance_chain")
+        if isinstance(raw, list):
+            out.extend(link for link in raw if isinstance(link, dict))
+    return out
 
 
 def _entries(links: list[dict]) -> list[tuple[str, str]]:
@@ -140,26 +146,23 @@ def _entries(links: list[dict]) -> list[tuple[str, str]]:
 def chained_ids(item: dict, kind: str) -> set[str]:
     """The audit ids `check_item` looks up for `item`: none when it has
     nothing to check."""
-    if isinstance(item.get("imported_from"), dict):
+    if not isinstance(item, dict) or isinstance(item.get("imported_from"), dict):
         return set()
-    if kind != "finding" or item.get("provenance_schema") != 2:
+    if kind not in ("finding", "timeline") or item.get("provenance_schema") != 2:
         return set()
-    artifacts = [a for a in item.get("artifacts") or [] if isinstance(a, dict)]
+    raw_arts = item.get("artifacts")
+    artifacts = [
+        a
+        for a in (raw_arts if isinstance(raw_arts, list) else [])
+        if isinstance(a, dict)
+    ]
     return {audit_id for audit_id, _ in _entries(_links(artifacts))}
 
 
 class PlanTrail:
-    """The audit trail read once for every item in a plan: the first item
-    that needs it reads it for the ids all of `items` ((item, kind) pairs)
-    chain, and each later one uses that read. Lines are counted per id as a
-    read for that item alone counts them, with one difference: a line over
-    SKIM_FROM has its values read as far as the plan's longest id needs, so
-    one invalid only past the item's own limit is skipped, as json.loads
-    skips it. An item whose ids weren't among them (it was edited since)
-    gets a read of its own; one with no ids never reads the trail, as
-    before."""
+    """The audit trail read once for every item in a plan."""
 
-    def __init__(self, case_dir, items):
+    def __init__(self, case_dir: Path | str, items: list[tuple[dict, str]]) -> None:
         self.case_dir = Path(case_dir)
         self.ids: set[str] = set().union(*(chained_ids(i, k) for i, k in items))
         self.read: dict[str, tuple[str, int]] | None = None
@@ -175,19 +178,21 @@ class PlanTrail:
         return self.read
 
 
+def _check_items_list(checks: dict | None) -> list[dict]:
+    raw = checks.get("items") if isinstance(checks, dict) else None
+    return [i for i in (raw if isinstance(raw, list) else []) if isinstance(i, dict)]
+
+
 def failed_items(checks: dict | None) -> list[dict]:
-    return [i for i in (checks or {}).get("items", []) if i.get("status") == "failed"]
+    return [i for i in _check_items_list(checks) if i.get("status") == "failed"]
 
 
 def failed_sha256(checks: dict | None) -> str:
-    """The SHA-256 of a result's failed items, as canonical JSON: what an
-    override reason is given for. The portal page computes the same: a lone
-    surrogate, a byte that isn't UTF-8, is its JSON escape there."""
-    text = json.dumps(
-        failed_items(checks), sort_keys=True, separators=(",", ":"), ensure_ascii=False
-    )
-    text = _LONE.sub(lambda m: f"\\u{ord(m.group()):04x}", text)
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+    """The SHA-256 of a result's failed items, as RFC 8785 (JCS) canonical JSON:
+    what an override reason is given for. The portal page computes the same: a
+    lone surrogate is emitted as its `\\uXXXX` JSON escape."""
+    raw = jcs_canonicalize(failed_items(checks), allow_lone_surrogates=True)
+    return hashlib.sha256(raw).hexdigest()
 
 
 _LONE = re.compile(r"[\ud800-\udfff]")
@@ -196,8 +201,8 @@ _LONE = re.compile(r"[\ud800-\udfff]")
 def failed_codes(checks: dict | None) -> list[str]:
     """The codes of a result's failed items, in order."""
     return [
-        i.get("code", "")
-        for i in (checks or {}).get("items", [])
+        str(i.get("code") or "")
+        for i in _check_items_list(checks)
         if i.get("status") == "failed"
     ]
 
@@ -217,7 +222,7 @@ def _failed(check: str, code: str, subject: str, detail: str) -> dict:
 def file_sha256(path) -> str:
     """The SHA-256 of a regular file, read in full now (never a cached hash).
     Anything that isn't a regular file is refused unread (ValueError)."""
-    fd = os.open(str(path), os.O_RDONLY | os.O_NONBLOCK)
+    fd = os.open(str(path), os.O_RDONLY | O_NONBLOCK)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ValueError(f"{path} is not a regular file")
@@ -238,19 +243,72 @@ def _registry(case_dir: Path) -> list[dict]:
     except (OSError, ValueError):
         return []
     files = registry.get("files") if isinstance(registry, dict) else registry
-    return [e for e in files or [] if isinstance(e, dict)]
+    return [
+        e for e in (files if isinstance(files, list) else []) if isinstance(e, dict)
+    ]
 
 
 def _stat_key(st) -> list[int]:
     return [st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_dev, st.st_ino]
 
 
+def _cache_hmac_key(create: bool = False) -> bytes | None:
+    """Return the box-local `0o600` HMAC secret protecting `evidence-verified.json`
+    against unprivileged case-dir tampering (`M-MED-15` / `LEDG-08`)."""
+    import secrets
+
+    from vhir_cli import keys
+    from vhir_cli.atomic_io import atomic_write_bytes
+
+    secret_path = keys.KEYS_DIR / ".cache-hmac"
+    try:
+        if secret_path.is_file():
+            raw = secret_path.read_bytes()
+            if len(raw) >= 32:
+                return raw[:32]
+        if create and keys.KEYS_DIR.is_dir():
+            fresh = secrets.token_bytes(32)
+            atomic_write_bytes(secret_path, fresh, mode=0o600)
+            return fresh
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _entry_mac(secret: bytes, real: str, sha: str, key: list[int]) -> str:
+    import hmac
+
+    msg = json.dumps([real, sha, key], separators=(",", ":")).encode("utf-8")
+    return hmac.new(secret, msg, hashlib.sha256).hexdigest()
+
+
 def _verified(case_dir: Path) -> dict:
+    import hmac
+
     try:
         seen = json.loads((case_dir / VERIFIED).read_text())
     except (OSError, ValueError):
         return {}
-    return seen if isinstance(seen, dict) else {}
+    if not isinstance(seen, dict):
+        return {}
+    secret = _cache_hmac_key(create=False)
+    if secret is None:
+        return seen
+    valid: dict[str, dict] = {}
+    for real, rec in seen.items():
+        if not isinstance(rec, dict):
+            continue
+        mac = rec.get("hmac")
+        sha = rec.get("sha256")
+        st_list = rec.get("stat")
+        if (
+            isinstance(mac, str)
+            and isinstance(sha, str)
+            and isinstance(st_list, list)
+            and hmac.compare_digest(mac, _entry_mac(secret, str(real), sha, st_list))
+        ):
+            valid[real] = rec
+    return valid
 
 
 def _record(case_dir: Path, real: str, sha: str, key: list[int]) -> None:
@@ -259,7 +317,11 @@ def _record(case_dir: Path, real: str, sha: str, key: list[int]) -> None:
 
     with _lock:
         seen = _verified(case_dir)
-        seen[real] = {"sha256": sha, "stat": key}
+        secret = _cache_hmac_key(create=True)
+        entry: dict[str, object] = {"sha256": sha, "stat": key}
+        if secret is not None:
+            entry["hmac"] = _entry_mac(secret, real, sha, key)
+        seen[real] = entry
         try:
             _atomic_write(
                 case_dir / VERIFIED, json.dumps(seen, indent=1, sort_keys=True)
@@ -297,14 +359,12 @@ def _hash_later(case_dir: Path, real: str, key: list[int]) -> None:
     threading.Thread(target=run, name="approval-root-hash", daemon=True).start()
 
 
-def _root(case_dir: Path, root: dict, background=False, note=None) -> dict:
+def _root(
+    case_dir: Path, root: dict, background=False, note=None, *, full_hash: bool = False
+) -> dict:
     """ROOT for one root: still registered with the root's hash, and the file
-    unchanged. Its registered stat fields, or those of its last full hash
-    here, vouch for it when they're equal; else it is hashed in full, once:
-    in the background above the inline limit when ``background``. Only a
-    hash that differs is a change."""
-    from vhir_cli.commands.evidence import registered_entry_for
-
+    unchanged. When `full_hash=True`, stat caches are bypassed and full SHA-256
+    re-hashing is forced (`M-MED-46` / `CV-03`)."""
     path, sha = str(root["path"]), str(root.get("sha256") or "")
     real = os.path.realpath(path)
     folder = next(
@@ -340,12 +400,12 @@ def _root(case_dir: Path, root: dict, background=False, note=None) -> dict:
     except OSError:
         return _failed("ROOT", "ROOT_CHANGED", path, "missing")
     current = _stat_key(st)
-    if [entry.get(k) for k in _STAT_KEYS] == current:
+    if not full_hash and [entry.get(k) for k in _STAT_KEYS] == current:
         return _ok("ROOT", path, "unchanged (stat fields equal)")
-    seen = _verified(case_dir).get(real)
+    seen = None if full_hash else _verified(case_dir).get(real)
     if isinstance(seen, dict) and seen.get("stat") == current:
         now = str(seen.get("sha256"))
-    elif background and st.st_size > INLINE_LIMIT:
+    elif background and not full_hash and st.st_size > INLINE_LIMIT:
         with _lock:
             failure = _failed_hashes.get(real)
             stale = failure and (
@@ -394,12 +454,7 @@ class AuditUnreadable(CaseError):
 def audit_lines(case_dir, wanted=None) -> dict[str, tuple[str, int]]:
     """Each audit id in the case's trail (only those in `wanted`, when given)
     with the SHA-256 of the first line that carries it, as written, without
-    its newline, and how many lines carry it: an id on a million lines holds
-    one hash and a count, not a million hashes. Lines are counted as json.loads counts them, line by line; a line
-    longer than SKIM_FROM is never held, and is read by `_Skim` instead. A
-    folder that can't be listed, or a log that can't be read as a regular
-    file, raises AuditUnreadable naming each one; a missing folder is an empty
-    trail. A log's size is not capped: memory doesn't grow with it."""
+    its newline, and how many lines carry it."""
     audit = Path(case_dir) / "audit"
     unread: list[str] = []
     try:
@@ -408,8 +463,6 @@ def audit_lines(case_dir, wanted=None) -> dict[str, tuple[str, int]]:
         names = []
     except OSError as e:
         names, unread = [], [f"audit/ ({e.strerror or type(e).__name__})"]
-    # the longest an id's string can be as written: a character escaped as a
-    # surrogate pair (😀) is 12
     cap = 12 * max(map(len, wanted), default=0) if wanted is not None else SKIM_FROM
     by_id: dict[str, tuple[str, int]] = {}
     for name in names:
@@ -419,7 +472,7 @@ def audit_lines(case_dir, wanted=None) -> dict[str, tuple[str, int]]:
                     if wanted is None or audit_id in wanted:
                         first, n = by_id.get(audit_id, (sha, 0))
                         by_id[audit_id] = (first, n + 1)
-        except CaseFileNotRegular as e:  # what it is, in words
+        except CaseFileNotRegular as e:
             unread.append(f"audit/{name} ({e.why})")
         except OSError as e:
             unread.append(f"audit/{name} ({e.strerror or type(e).__name__})")
@@ -429,14 +482,12 @@ def audit_lines(case_dir, wanted=None) -> dict[str, tuple[str, int]]:
 
 
 _CHUNK = 1 << 20
-_SEP = re.compile(rb"\r\n|\r|\n")  # where bytes.splitlines() splits
+_SEP = re.compile(rb"\r\n|\r|\n")
 
 
 def _scan(f, cap: int):
     """(audit_id, SHA-256) of each line of `f` that json.loads reads as an
-    object whose audit_id is a string, the lines split as bytes.splitlines()
-    splits the whole file. A line within SKIM_FROM is parsed whole; a longer
-    one is fed to `_Skim` as it is read."""
+    object whose audit_id is a string."""
     part = bytearray()
     skim: _Skim | None = None
     carry = b""
@@ -444,7 +495,7 @@ def _scan(f, cap: int):
         chunk = f.read(_CHUNK)
         data = carry + chunk if carry else chunk
         carry = b""
-        if chunk and data.endswith(b"\r"):  # it may be the \r of a \r\n
+        if chunk and data.endswith(b"\r"):
             data, carry = data[:-1], b"\r"
         at = 0
         for m in _SEP.finditer(data):
@@ -454,7 +505,7 @@ def _scan(f, cap: int):
             part.clear()
             skim, at = None, m.end()
         skim = _add(part, skim, data[at:], cap)
-        if not chunk:  # the last line, if the file doesn't end with a newline
+        if not chunk:
             found = None if not part and skim is None else _line(bytes(part), cap) if skim is None else skim.end()  # fmt: skip
             if found:
                 yield found
@@ -462,9 +513,6 @@ def _scan(f, cap: int):
 
 
 def _add(part: bytearray, skim, piece: bytes, cap: int):
-    """`piece` added to the line being read: held while the line is within
-    SKIM_FROM, else fed to its `_Skim` (made, from what was held, when the line
-    grows past it)."""
     if skim is not None:
         skim.feed(piece)
         return skim
@@ -481,7 +529,7 @@ def _add(part: bytearray, skim, piece: bytes, cap: int):
 def _line(line: bytes, cap: int):
     try:
         entry = json.loads(line)
-    except RecursionError:  # nested deeper than this Python parses: skimmed
+    except RecursionError:
         skim = _Skim(cap)
         skim.feed(line)
         return skim.end()
@@ -492,43 +540,34 @@ def _line(line: bytes, cap: int):
     return None
 
 
-_STR = re.compile(r'[^"\\]*(?:\\[\s\S][^"\\]*)*')  # a string's text up to its end
-_TOP = re.compile(r'[{}\[\]",:]')  # what matters in the top-level object
-_DEEP = re.compile(r'[{}\[\]"]')  # what matters below it
-# below the top level: everything up to the next bracket, whole strings
-# included, in one step (a string a piece cuts off is left to _DEEP)
+_STR = re.compile(r'[^"\\]*(?:\\[\s\S][^"\\]*)*')
+_TOP = re.compile(r'[{}\[\]",:]')
+_DEEP = re.compile(r'[{}\[\]"]')
 _DEEP_RUN = re.compile(r'(?:[^"{}\[\]]+|"[^"\\]*(?:\\[\s\S][^"\\]*)*")*')
-_NOT_WS = re.compile(r"[^ \t\n\r]")  # json's whitespace
-_KEY_CAP = 48  # "audit_id" with every character escaped as \uXXXX
-_NOT_STR = object()  # an audit_id whose value isn't a string
-_TOO_LONG = object()  # a string longer than any wanted id can be
+_NOT_WS = re.compile(r"[^ \t\n\r]")
+_KEY_CAP = 48
+_NOT_STR = object()
+_TOO_LONG = object()
 
 
 class _Skim:
     """A line too long to parse whole, read in pieces: its SHA-256, and its
-    top-level audit_id as json.loads would give it. It is decoded as json.loads
-    decodes bytes (the encoding found from the first bytes, surrogates passed);
-    strings are stepped over, and only top-level keys, and the value of an
-    audit_id key, are kept and decoded, each up to its cap. The last audit_id
-    decides, as json.loads keeps the last. A line that doesn't decode, isn't an
-    object, has a string or bracket left open at its end, or has more than
-    whitespace after its object, is not counted, as json.loads skips it; a key
-    or an audit_id value that doesn't decode is the same. What isn't checked
-    (commas, literals, numbers, which bracket closes which) counts it."""
+    top-level audit_id as json.loads would give it."""
 
     def __init__(self, cap: int):
         self.sha = hashlib.sha256()
         self.cap = cap
         self.head = b""
-        self.dec = None
-        self.state = "before"  # before the object, in it, after it, or dropped
+        self.dec: codecs.IncrementalDecoder | None = None
+        self.state = "before"
         self.depth = 0
-        self.kind: str | None = None  # in a string: "key", "value" or "skip"
+        self.stack: list[str] = []
+        self.kind: str | None = None
         self.raw: list[str] = []
         self.rawlen = 0
-        self.esc = False  # a piece ended in a string's backslash
+        self.esc = False
         self.want_key = self.after_colon = self.key_audit = False
-        self.found: object = None  # no audit_id yet
+        self.found: object = None
 
     def feed(self, data: bytes) -> None:
         if self.state == "dropped":
@@ -551,7 +590,7 @@ class _Skim:
         if self.state == "dropped":
             return None
         try:
-            if self.dec is None:  # under 4 bytes in all
+            if self.dec is None:
                 self._text(
                     self.head.decode(json.detect_encoding(self.head), "surrogatepass")
                 )
@@ -571,7 +610,6 @@ class _Skim:
         self.rawlen += len(text)
 
     def _closed(self) -> None:
-        """A key or audit_id value has ended: decoded, as json.loads would."""
         kind, raw, n = self.kind, "".join(self.raw), self.rawlen
         self.kind, self.raw, self.rawlen = None, [], 0
         if kind == "skip":
@@ -584,7 +622,7 @@ class _Skim:
             return
         try:
             text = json.loads(f'"{raw}"')
-        except ValueError:  # json.loads would refuse the line
+        except ValueError:
             self.state = "dropped"
             return
         if kind == "key":
@@ -595,16 +633,18 @@ class _Skim:
     def _text(self, t: str) -> None:
         i, n = 0, len(t)
         while i < n and self.state != "dropped":
-            if self.kind is not None:  # in a string
+            if self.kind is not None:
                 if self.esc:
                     self._keep(t[i])
                     self.esc, i = False, i + 1
                     continue
-                j = _STR.match(t, i).end()
+                m_str = _STR.match(t, i)
+                assert m_str is not None
+                j = m_str.end()
                 self._keep(t[i:j])
                 if j == n:
                     return
-                if t[j] == "\\":  # the piece ends inside an escape
+                if t[j] == "\\":
                     self._keep("\\")
                     self.esc, i = True, j + 1
                     continue
@@ -618,13 +658,14 @@ class _Skim:
                 if t[m.start()] != "{":
                     self.state = "dropped"
                     return
+                self.stack.append("}")
                 self.state, self.depth, self.want_key, i = "in", 1, True, m.end()
                 continue
             if self.state == "after":
                 if _NOT_WS.search(t, i):
                     self.state = "dropped"
                 return
-            if self.after_colon and self.key_audit:  # an audit_id's value
+            if self.after_colon and self.key_audit:
                 m = _NOT_WS.search(t, i)
                 if m is None:
                     return
@@ -634,7 +675,9 @@ class _Skim:
                     continue
                 self.found, i = _NOT_STR, m.start()
             if self.depth > 1:
-                i = _DEEP_RUN.match(t, i).end()
+                m_deep = _DEEP_RUN.match(t, i)
+                assert m_deep is not None
+                i = m_deep.end()
             m = (_TOP if self.depth == 1 else _DEEP).search(t, i)
             if m is None:
                 return
@@ -643,15 +686,20 @@ class _Skim:
                 self.kind = "key" if self.depth == 1 and self.want_key else "skip"
                 self.want_key = self.after_colon = False
             elif c in "{[":
+                self.stack.append("}" if c == "{" else "]")
                 self.depth += 1
                 self.want_key = self.after_colon = False
             elif c in "}]":
+                if not self.stack or self.stack[-1] != c:
+                    self.state = "dropped"
+                    return
+                self.stack.pop()
                 self.depth -= 1
                 if self.depth == 0:
                     self.state = "after"
             elif c == ",":
                 self.want_key, self.after_colon = True, False
-            else:  # ":"
+            else:
                 self.after_colon = True
 
 

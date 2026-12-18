@@ -222,7 +222,8 @@ class TestExecLargeOutput:
         self, case_dir, identity, monkeypatch, capsys, tmp_path, script
     ):
         """The grandchild keeps stdout and stderr open after its parent is gone:
-        the run still ends at the timeout, and is audited as timed out."""
+        the run still ends at the timeout, kills the whole process group, and is
+        audited as timed out."""
         monkeypatch.setenv("VHIR_CASE_DIR", str(case_dir))
         monkeypatch.setattr(execute, "_TIMEOUT_SECONDS", 0.5)
         pidfile = tmp_path / "grandchild.pid"
@@ -232,10 +233,22 @@ class TestExecLargeOutput:
             with patch("vhir_cli.approval_auth.open", return_value=_mock_tty()):
                 cmd_exec(args, identity)
             elapsed = time.monotonic() - start
-            os.kill(int(pidfile.read_text()), 0)  # still holding the pipes
+            gpid = int(pidfile.read_text())
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(gpid, 0)
+                    time.sleep(0.05)
+                except ProcessLookupError:
+                    break
+            with pytest.raises(ProcessLookupError):
+                os.kill(gpid, 0)
         finally:
             if pidfile.exists():
-                os.kill(int(pidfile.read_text()), signal.SIGKILL)
+                try:
+                    os.kill(int(pidfile.read_text()), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
         assert elapsed < 4, elapsed
         assert "Command timed out (0.5s)" in capsys.readouterr().err
         entry = self._entry(case_dir)

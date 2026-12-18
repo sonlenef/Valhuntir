@@ -20,6 +20,7 @@ _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 # Format (bidi overrides, zero-width), surrogate, and line or paragraph
 # separator characters: they reorder or break what the line shows
 _UNSAFE_CATEGORIES = frozenset({"Cf", "Cs", "Zl", "Zp"})
+_COMBINING_CATEGORIES = frozenset({"Mn", "Me"})
 
 # The levels of nesting ioc_text shows; deeper, it shows "..."
 IOC_DEPTH = 8
@@ -28,15 +29,40 @@ IOC_DEPTH = 8
 MULTI_LINE = frozenset({"observation", "interpretation", "description", "context"})
 
 
-def one_line(text) -> str:
-    """Text for one terminal line, its control characters shown as "?", so it
-    can't move the cursor or hide another line."""
-    text = _CONTROL.sub("?", str(text).expandtabs())  # a TAB keeps its column
-    if text.isascii():
-        return text
-    return "".join(
-        "?" if unicodedata.category(ch) in _UNSAFE_CATEGORIES else ch for ch in text
+def cap_combining(text: str, limit: int = 3) -> str:
+    """Cap consecutive Unicode combining marks (`Mn`/`Me`) to at most `limit`
+    per base character so Zalgo strings cannot overflow onto adjacent terminal
+    rows while legitimate multi-mark scripts (e.g. 2-mark Vietnamese NFD) stay
+    intact."""
+    s = str(text)
+    if s.isascii():
+        return s
+    if limit < 0:
+        limit = 0
+    out: list[str] = []
+    marks = 0
+    for ch in s:
+        if unicodedata.category(ch) in _COMBINING_CATEGORIES:
+            marks += 1
+            if marks <= limit:
+                out.append(ch)
+        else:
+            marks = 0
+            out.append(ch)
+    return "".join(out)
+
+
+def one_line(text: object) -> str:
+    """Text for one terminal line, its control characters shown as "?" and
+    excess combining-mark stacks capped, so it can't move the cursor, overflow
+    vertically, or hide another line."""
+    s = _CONTROL.sub("?", str(text).expandtabs())  # a TAB keeps its column
+    if s.isascii():
+        return s
+    sanitized = "".join(
+        "?" if unicodedata.category(ch) in _UNSAFE_CATEGORIES else ch for ch in s
     )
+    return cap_combining(sanitized, limit=3)
 
 
 def lines(text, indent: str) -> str:

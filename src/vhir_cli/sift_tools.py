@@ -83,6 +83,10 @@ def _interpreter(script: str) -> list[str] | None:
     return words[:1]
 
 
+def _root_cwd() -> str:
+    return os.path.abspath(os.sep)
+
+
 def _is_volatility(cmd: list[str]) -> bool:
     """Does it print Volatility 3's banner? Run bare, as the ingest checks it."""
     try:
@@ -91,7 +95,7 @@ def _is_volatility(cmd: list[str]) -> bool:
             capture_output=True,
             text=True,
             timeout=10,
-            cwd="/",
+            cwd=_root_cwd(),
             env={**os.environ, "PATH": _search_path()},
         )
     except (OSError, subprocess.SubprocessError):
@@ -128,6 +132,10 @@ def volatility_problem() -> str | None:
     None too when it can't be found or its version can't be read: this reports
     only what it measured.
     """
+    import sys
+
+    if sys.platform == "win32":
+        return None
     interp = _volatility_interpreter()
     if interp is None:
         return None
@@ -137,7 +145,7 @@ def volatility_problem() -> str | None:
             capture_output=True,
             text=True,
             timeout=30,
-            cwd="/",
+            cwd=_root_cwd(),
             env={**os.environ, "PATH": _search_path()},
         )
     except (OSError, subprocess.SubprocessError):
@@ -188,6 +196,10 @@ def installer() -> str:
 
 
 def hayabusa_missing() -> bool:
+    import sys
+
+    if sys.platform == "win32":
+        return False
     return _which("hayabusa") is None
 
 
@@ -201,6 +213,10 @@ PLASO_CHOICE = (
 
 
 def plaso_missing() -> bool:
+    import sys
+
+    if sys.platform == "win32":
+        return False
     return _which("log2timeline.py") is None
 
 
@@ -212,6 +228,10 @@ def warning() -> str | None:
 
 def warning_parts() -> tuple[str, str] | None:
     """The warning as (what's wrong, the step that fixes it), or None."""
+    import sys
+
+    if sys.platform == "win32":
+        return None
     return parts_for(volatility_problem(), hayabusa_missing(), plaso_missing())
 
 

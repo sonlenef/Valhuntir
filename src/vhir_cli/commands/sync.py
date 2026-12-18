@@ -6,10 +6,10 @@ Export findings/timeline as JSON, merge incoming data with last-write-wins.
 from __future__ import annotations
 
 import json
-import os
 import sys
 from pathlib import Path
 
+from vhir_cli.atomic_io import atomic_write_text
 from vhir_cli.case_io import (
     bundle_too_deep,
     export_bundle,
@@ -19,18 +19,83 @@ from vhir_cli.case_io import (
 
 
 def cmd_export(args, identity: dict) -> None:
-    """Export findings + timeline as JSON bundle."""
+    """Export case data as a collaboration bundle, CASE/UCO 1.5.0 JSON-LD, or STIX 2.1 bundle."""
     case_dir = get_case_dir(getattr(args, "case", None))
-    output_file = Path(getattr(args, "file", ""))
+    raw_out = (
+        getattr(args, "file", None)
+        or getattr(args, "output", None)
+        or getattr(args, "out", None)
+        or getattr(args, "path", None)
+        or ""
+    )
+    output_file = Path(raw_out) if raw_out else Path("")
     since = getattr(args, "since", "") or ""
+    fmt = str(getattr(args, "format", None) or "bundle").strip().lower()
+    include_verifier = bool(getattr(args, "include_verifier", False))
+    verifier_dest = getattr(args, "verifier", None) or getattr(
+        args, "write_verifier", None
+    )
 
-    if not output_file.name:
-        print("--file is required for export", file=sys.stderr)
+    if not raw_out or not output_file.name:
+        print("--file (or output path) is required for export", file=sys.stderr)
         sys.exit(1)
+
+    if fmt not in ("bundle", "json", "case-uco", "stix21"):
+        print(
+            f"Error: unsupported export format {fmt!r} (expected bundle, case-uco, or stix21)",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+    if fmt in ("case-uco", "stix21"):
+        from vhir_cli.exporters import (
+            ExportersWithheldError,
+            export_case_uco,
+            export_stix21,
+        )
+
+        try:
+            if fmt == "case-uco":
+                payload = export_case_uco(case_dir)
+            else:
+                tlp = str(getattr(args, "tlp", None) or "amber+strict")
+                include_priv = bool(getattr(args, "include_private", False))
+                payload = export_stix21(case_dir, tlp=tlp, include_private=include_priv)
+        except ExportersWithheldError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(2)
+        except (ValueError, TypeError) as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
+        except OSError as e:
+            print(f"Failed to read case data for export: {e}", file=sys.stderr)
+            sys.exit(1)
+
+        try:
+            atomic_write_text(
+                output_file,
+                json.dumps(payload, indent=2, default=str) + "\n",
+                mode=0o600,
+            )
+            if include_verifier or verifier_dest:
+                from vhir_cli.standalone_verifier import write_standalone_verifier
+
+                vpath = (
+                    Path(verifier_dest)
+                    if verifier_dest
+                    else (output_file.parent / "vhir-verify.py")
+                )
+                write_standalone_verifier(vpath, mode=0o755)
+        except (OSError, TypeError, ValueError) as e:
+            print(f"Failed to write export to {output_file}: {e}", file=sys.stderr)
+            sys.exit(1)
+
+        print(f"Exported ({fmt}) to {output_file}")
+        return
 
     try:
         bundle = export_bundle(case_dir, since=since)
-    except ValueError as e:
+    except (ValueError, TypeError) as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
     except OSError as e:
@@ -38,11 +103,21 @@ def cmd_export(args, identity: dict) -> None:
         sys.exit(1)
 
     try:
-        with open(output_file, "w") as f:
-            json.dump(bundle, f, indent=2, default=str)
-            f.flush()
-            os.fsync(f.fileno())
-    except (OSError, TypeError) as e:
+        atomic_write_text(
+            output_file,
+            json.dumps(bundle, indent=2, default=str) + "\n",
+            mode=0o600,
+        )
+        if include_verifier or verifier_dest:
+            from vhir_cli.standalone_verifier import write_standalone_verifier
+
+            vpath = (
+                Path(verifier_dest)
+                if verifier_dest
+                else (output_file.parent / "vhir-verify.py")
+            )
+            write_standalone_verifier(vpath, mode=0o755)
+    except (OSError, TypeError, ValueError) as e:
         print(f"Failed to write export bundle to {output_file}: {e}", file=sys.stderr)
         sys.exit(1)
 

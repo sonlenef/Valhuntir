@@ -19,7 +19,6 @@ from __future__ import annotations
 import os
 import re
 import subprocess
-import sys
 import time
 import urllib.request
 from types import SimpleNamespace
@@ -112,26 +111,40 @@ def _join_code(
         prompts.append(prompt)
         return answer
 
-    def refused(*a, **kw):
+    def urlopen_router(req_or_url, *a, **kw):
+        url = (
+            req_or_url.full_url if hasattr(req_or_url, "full_url") else str(req_or_url)
+        )
+        if url.endswith("/api/v1/setup/join-code"):
+            import io
+
+            requests.posts.append((url, health_stand_in.current().now))
+            return io.BytesIO(b'{"code": "EXAMPLE-0000"}')
         raise ConnectionRefusedError("refused")
 
     real_open = os.open
 
     def os_open(path, *a, **kw):
-        if write_fails and str(path) == str(gw):
-            raise PermissionError(13, "Permission denied", str(path))
+        p_str = str(path)
+        if write_fails and (
+            p_str == str(gw)
+            or (
+                os.path.dirname(p_str) == str(gw.parent)
+                and os.path.basename(p_str).startswith(f".{gw.name}.")
+            )
+        ):
+            raise PermissionError(13, "Permission denied", str(gw))
         return real_open(path, *a, **kw)
 
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("VHIR_STATIC_IP_SETTLED", "1")
     monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
-    monkeypatch.setitem(sys.modules, "requests", requests)
     monkeypatch.setattr(join, "_get_local_gateway_token", lambda: TOKEN)
     monkeypatch.setattr(join, "_find_ca_cert", lambda: None)
     monkeypatch.setattr(join, "_post_join_code_setup", lambda *a: done.append(a))
     monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr("builtins.input", ask)
-    monkeypatch.setattr(urllib.request, "urlopen", refused)
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen_router)
     monkeypatch.setattr(time, "sleep", slept.append)
     monkeypatch.setattr(os, "open", os_open)
     rc = None

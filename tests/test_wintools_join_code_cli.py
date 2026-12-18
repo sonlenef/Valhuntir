@@ -123,7 +123,7 @@ def test_a_box_on_vhirs_own_share_needs_no_extra_group(home, monkeypatch):
 def _cert(folder: Path, san=None) -> tuple[str, str]:
     key = ec.generate_private_key(ec.SECP256R1())
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "stand-in")])
-    now = datetime.datetime.now(datetime.timezone.utc)
+    now = datetime.datetime.now(datetime.UTC)
     cert = (
         x509.CertificateBuilder()
         .subject_name(name)
@@ -465,12 +465,17 @@ def test_the_join_code_printout_gives_the_unattended_form_and_the_client_step(
     assert samba == ["ABCD-EFGH"]
 
 
-# The download and run steps, as printed before script running was turned on
+# The download, SHA-256 verification, and run steps, as printed after ExecutionPolicy
 INSTALL_STEPS = (
-    "cd $env:TEMP; Invoke-WebRequest "
-    "https://github.com/AppliedIR/wintools-mcp/archive/refs/heads/main.zip "
-    "-OutFile wintools.zip; if ($?) { Expand-Archive wintools.zip -DestinationPath . "
-    "-Force; if ($?) { .\\wintools-mcp-main\\scripts\\setup-windows.ps1 -JoinCode "
+    "$d = Join-Path $env:TEMP ('vhir-wt-' + [guid]::NewGuid().ToString('N')); "
+    "New-Item -ItemType Directory -Path $d | Out-Null; cd $d; "
+    "Invoke-WebRequest "
+    "https://github.com/AppliedIR/wintools-mcp/archive/refs/tags/v0.6.6.3.zip "
+    "-OutFile wintools.zip; "
+    "if ($? -and (Get-FileHash wintools.zip -Algorithm SHA256).Hash -ieq "
+    "'bd54b05b4997d8294680fd66c5409283c64a16dfc256728ce73ed0a0283098b2') { "
+    "Expand-Archive wintools.zip -DestinationPath . "
+    "-Force; if ($?) { .\\wintools-mcp-0.6.6.3\\scripts\\setup-windows.ps1 -JoinCode "
     "ABCD-EFGH -GatewayHost 192.0.2.5 -GatewayPort 4508 } }"
 )
 PROCESS_BYPASS = "Set-ExecutionPolicy -Scope Process Bypass -Force; "
@@ -488,7 +493,7 @@ def test_the_windows_line_first_allows_scripts_for_its_own_window_only(
         join, "_get_local_gateway_url", lambda: "https://127.0.0.1:4508"
     )
     join._post_join_code_setup({"code": "ABCD-EFGH", "expires_hours": 2}, "192.0.2.5")
-    line = next(x for x in capsys.readouterr().out.splitlines() if "main.zip" in x)
+    line = next(x for x in capsys.readouterr().out.splitlines() if "wintools.zip" in x)
     assert line.startswith("  " + PROCESS_BYPASS)
     assert line[len("  " + PROCESS_BYPASS) :] == INSTALL_STEPS
     assert line.count("ExecutionPolicy") == 1
@@ -497,19 +502,22 @@ def test_the_windows_line_first_allows_scripts_for_its_own_window_only(
 def test_the_windows_line_runs_each_step_only_when_the_one_before_worked(
     home, monkeypatch, capsys
 ):
-    """A failed download keeps an older wintools.zip, and expanding that would
-    run the old installer: each step waits on the one before."""
+    """A failed or tampered download never expands or executes an unverified
+    installer: each step waits on the one before (including SHA-256 verification)."""
     monkeypatch.setattr(join, "_setup_samba_share", lambda code: "192.0.2.20")
     monkeypatch.setattr(join, "_setup_firewall", lambda ip: None)
     monkeypatch.setattr(
         join, "_get_local_gateway_url", lambda: "https://127.0.0.1:4508"
     )
     join._post_join_code_setup({"code": "ABCD-EFGH", "expires_hours": 2}, "192.0.2.5")
-    line = next(x for x in capsys.readouterr().out.splitlines() if "main.zip" in x)
-    download, expand, run = line.split("if ($?) {")
+    line = next(x for x in capsys.readouterr().out.splitlines() if "wintools.zip" in x)
+    download, after_hash = line.split(
+        f"if ($? -and (Get-FileHash wintools.zip -Algorithm SHA256).Hash -ieq '{join.WINTOOLS_ZIP_SHA256}') {{"
+    )
+    expand, run = after_hash.split("if ($?) {")
     assert "Invoke-WebRequest" in download and "Expand-Archive" not in download
     assert "Expand-Archive" in expand and "setup-windows.ps1" not in expand
-    assert run.strip().startswith(".\\wintools-mcp-main\\scripts\\setup-windows.ps1")
+    assert run.strip().startswith(".\\wintools-mcp-0.6.6.3\\scripts\\setup-windows.ps1")
     assert line.endswith("} }")
 
 
@@ -524,7 +532,7 @@ def _windows_line(monkeypatch, capsys) -> str:
     monkeypatch.setattr(join, "_setup_samba_share", lambda code: "192.0.2.20")
     monkeypatch.setattr(join, "_setup_firewall", lambda ip: None)
     join._post_join_code_setup({"code": "ABCD-EFGH", "expires_hours": 2}, "192.0.2.5")
-    return next(x for x in capsys.readouterr().out.splitlines() if "main.zip" in x)
+    return next(x for x in capsys.readouterr().out.splitlines() if "wintools.zip" in x)
 
 
 def test_a_tls_gateway_puts_its_certificate_fingerprint_in_the_windows_line(

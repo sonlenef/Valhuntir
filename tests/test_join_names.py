@@ -9,33 +9,50 @@ earlier tokens; both commands say so.
 
 from __future__ import annotations
 
-import sys
+import io
+import json
+import urllib.error
+import urllib.request
 from argparse import Namespace
-from unittest.mock import MagicMock, patch
 
 import pytest
 
 import vhir_cli.commands.join as J
 
 
-def _requests(status=200, data=None):
-    mod = MagicMock()
-    resp = MagicMock(status_code=status)
-    resp.json.return_value = data or {}
-    mod.post.return_value = resp
-    mod.exceptions.ConnectionError = ConnectionError
-    mod.exceptions.SSLError = type("SSLError", (Exception,), {})
-    return mod
+def _urlopen_mock(status=200, data=None):
+    sent: list[dict] = []
+    payload = json.dumps(data or {}).encode("utf-8")
+
+    def _open(req, **kw):
+        sent.append(json.loads(req.data.decode("utf-8")))
+        if status >= 400:
+            raise urllib.error.HTTPError(
+                req.full_url, status, "err", {}, io.BytesIO(payload)
+            )
+        return io.BytesIO(payload)
+
+    _open.sent = sent  # type: ignore[attr-defined]
+    return _open
 
 
 def _join(monkeypatch, data, **args):
-    mod = _requests(200, data)
+    mock_open = _urlopen_mock(200, data)
     monkeypatch.setattr(J, "_find_ca_cert", lambda: None)
     monkeypatch.setattr(J, "_write_config", lambda *a, **k: None)
-    with patch.dict(sys.modules, {"requests": mod}):
-        J.cmd_join(Namespace(sift="10.0.0.5", code="ABCD-EFGH", wintools=False,
-                             ca_cert=None, skip_setup=True, **args), {})  # fmt: skip
-    return mod.post.call_args.kwargs["json"]
+    monkeypatch.setattr(urllib.request, "urlopen", mock_open)
+    J.cmd_join(
+        Namespace(
+            sift="10.0.0.5",
+            code="ABCD-EFGH",
+            wintools=False,
+            ca_cert=None,
+            skip_setup=True,
+            **args,
+        ),
+        {},
+    )
+    return mock_open.sent[0]
 
 
 OK = {"gateway_url": "https://10.0.0.5:4508", "backends": [], "gateway_token": "t",
@@ -62,18 +79,30 @@ def test_a_bound_join_says_the_earlier_token_is_gone(monkeypatch, capsys):
 
 
 def test_a_refused_name_prints_the_gateway_s_reason(monkeypatch, capsys):
-    mod = _requests(409, {"code": "NAME_IN_USE", "error": "steve is already in use. …"})
+    mock_open = _urlopen_mock(
+        409, {"code": "NAME_IN_USE", "error": "steve is already in use. …"}
+    )
     monkeypatch.setattr(J, "_find_ca_cert", lambda: None)
-    with patch.dict(sys.modules, {"requests": mod}), pytest.raises(SystemExit):
-        J.cmd_join(Namespace(sift="10.0.0.5", code="C", wintools=False, ca_cert=None,
-                             skip_setup=True, name=None), {})  # fmt: skip
+    monkeypatch.setattr(urllib.request, "urlopen", mock_open)
+    with pytest.raises(SystemExit):
+        J.cmd_join(
+            Namespace(
+                sift="10.0.0.5",
+                code="C",
+                wintools=False,
+                ca_cert=None,
+                skip_setup=True,
+                name=None,
+            ),
+            {},
+        )
     assert "Join failed: steve is already in use." in capsys.readouterr().err
 
 
 def _mint(monkeypatch, data, **args):
     """Run `vhir setup join-code`; returns (the body posted, the Samba and
     firewall setup calls made)."""
-    mod = _requests(200, data)
+    mock_open = _urlopen_mock(200, data)
     setup: list = []
     for name, value in (("_ensure_static_ip", lambda: "10.0.0.5"),
                         ("_ensure_remote_binding", lambda: None),
@@ -82,9 +111,9 @@ def _mint(monkeypatch, data, **args):
                         ("_setup_samba_share", lambda code: setup.append(code)),
                         ("_setup_firewall", lambda ip: setup.append(ip))):  # fmt: skip
         monkeypatch.setattr(J, name, value)
-    with patch.dict(sys.modules, {"requests": mod}):
-        J.cmd_setup_join_code(Namespace(expires=2, **args), {})
-    return mod.post.call_args.kwargs["json"], setup
+    monkeypatch.setattr(urllib.request, "urlopen", mock_open)
+    J.cmd_setup_join_code(Namespace(expires=2, **args), {})
+    return mock_open.sent[0], setup
 
 
 def test_a_join_code_can_be_bound_to_a_name(monkeypatch, capsys):

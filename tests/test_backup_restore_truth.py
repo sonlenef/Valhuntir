@@ -19,7 +19,6 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
-import multiprocessing as mp
 import shutil
 import subprocess
 import sys
@@ -279,9 +278,18 @@ def test_roots_snapshot_copy_follows_no_link(box, monkeypatch):
         return real_run(argv, *a, **k)
 
     monkeypatch.setattr(B.subprocess, "run", run)
-    assert restore(bk, box.tmp / "cases" / CASE) == 0
+    # 1. cmd_restore refuses nested symlinks inside opensearch-snapshot/ up front (BUG-C4-02)
+    assert restore(bk, box.tmp / "cases" / CASE) == 1
+    assert box.sudo == [] and not (box.tmp / "cases" / CASE).exists()
+    # 2. Defense-in-depth: _restore_opensearch_snapshot itself still copies links as links (-P) and chowns with -h
+    RESTORE(
+        CASE,
+        bk / "opensearch-snapshot",
+        case_uuid=UUID,
+        target=box.tmp / "cases" / CASE,
+    )
     (chown,) = [a for a in box.sudo if a[1] == "chown"]
-    assert copied == [True]  # cp -r copies a link as a link
+    assert copied == [True]  # cp -r -P copies a link as a link
     assert "-h" in chown  # and the ownership change mustn't follow it
 
 
@@ -665,36 +673,70 @@ def _take(lock, barrier, out):
         barrier.wait(10)
 
 
+_RACE_SUBPROCESS = """\
+from __future__ import annotations
+import json
+import multiprocessing as mp
+import sys
+from pathlib import Path
+from tests import test_backup_restore_truth as T
+
+lock = Path(sys.argv[1])
+start = json.loads(sys.argv[2])
+trials = int(sys.argv[3])
+take = getattr(T, sys.argv[4])
+wait = float(sys.argv[5])
+
+ctx, wrong = mp.get_context("fork"), []
+for _ in range(trials):
+    lock.unlink(missing_ok=True)
+    if start is not None:
+        lock.write_text(start)
+    barrier, out = ctx.Barrier(2), ctx.Queue()
+    ps = [ctx.Process(target=take, args=(lock, barrier, out)) for _ in range(2)]
+    killed = 0
+    try:
+        for p in ps:
+            p.start()
+        got = sorted(out.get(timeout=wait) for _ in ps)
+        for p in ps:
+            p.join(wait)
+    finally:
+        for p in ps:
+            if p.is_alive():
+                p.kill()
+                p.join()
+                killed += 1
+    if got != ["refused", "took"]:
+        wrong.append(" / ".join(got))
+    if killed:
+        wrong.append("a taker had to be killed")
+print(json.dumps(wrong))
+"""
+
+
 def _race(
     lock: Path, start: str | None, trials: int, take=_take, wait: float = 30
 ) -> list[str]:
     """What went wrong across the trials of two processes taking the lock at
     once: both took it, one crashed, or one had to be killed."""
-    ctx, wrong = mp.get_context("fork"), []
-    for _ in range(trials):
-        lock.unlink(missing_ok=True)
-        if start is not None:
-            lock.write_text(start)
-        barrier, out = ctx.Barrier(2), ctx.Queue()
-        ps = [ctx.Process(target=take, args=(lock, barrier, out)) for _ in range(2)]
-        killed = 0
-        try:
-            for p in ps:
-                p.start()
-            got = sorted(out.get(timeout=wait) for _ in ps)
-            for p in ps:
-                p.join(wait)
-        finally:  # a stuck taker fails the test; left alive, it would hold the run open at exit
-            for p in ps:
-                if p.is_alive():
-                    p.kill()
-                    p.join()
-                    killed += 1
-        if got != ["refused", "took"]:
-            wrong.append(" / ".join(got))
-        if killed:
-            wrong.append("a taker had to be killed")
-    return wrong
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            _RACE_SUBPROCESS,
+            str(lock),
+            json.dumps(start),
+            str(trials),
+            take.__name__,
+            str(wait),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=max(60.0, trials * 0.5 + wait + 15.0),
+    )
+    return json.loads(proc.stdout)
 
 
 def _dead_pid() -> str:

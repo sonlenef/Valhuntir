@@ -142,19 +142,33 @@ def unbracket(value: str) -> str:
     return "".join(out)
 
 
-_HXXP = re.compile(r"(h)(xx)(p)", re.IGNORECASE)
+_DOT_RE = re.compile(r"(?<=[\w-])[\[({](?:\.|dot)[\])}](?=[\w-])", re.IGNORECASE)
+_AT_RE = re.compile(r"(?<=[\w.-])[\[({](?:@|at)[\])}](?=[\w.-])", re.IGNORECASE)
+_SCHEME_SEP_RE = re.compile(r"\[://\]|\[:\]//")
+_COLON_RE = re.compile(r"(?<=[\w])\[:\](?=[\w/])")
+_HXXP = re.compile(r"\b(h)(xx)(ps?)(?=://)", re.IGNORECASE)
 
 
 def _http(match: re.Match[str]) -> str:
-    """A matched hxxp as http, in its case: HXXP becomes HTTP."""
+    """A matched hxxp(s) scheme as http(s), in its case: HXXP becomes HTTP."""
     return f"{match[1]}{'TT' if match[2].isupper() else 'tt'}{match[3]}"
 
 
 def refang(value: str) -> str:
-    """Refang a defanged value as record_finding does before storing it and
-    joining it: hxxp becomes http wherever it is, in any letter case, then
-    unbracket."""
-    return unbracket(_HXXP.sub(_http, value))
+    """Refang a defanged IOC value as record_finding does before storing and
+    joining it: unbracket nested single-character marks first, undo boundary-
+    anchored dot/at/scheme substitutes, and unmask scheme-bounded hxxp(s)://
+    without altering hostnames or paths containing 'hxxp'."""
+    text = unbracket(value)
+    if "[" in text or "(" in text or "{" in text:
+        text = _DOT_RE.sub(".", text)
+        text = _AT_RE.sub("@", text)
+        if "[" in text:
+            text = _SCHEME_SEP_RE.sub("://", text)
+            text = _COLON_RE.sub(":", text)
+    if "://" in text:
+        return _HXXP.sub(_http, text)
+    return text
 
 
 def is_ipv4(value: str) -> bool:

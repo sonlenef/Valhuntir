@@ -64,10 +64,10 @@ def _functions(text, heads):
     return "".join(found)
 
 
-# What each join block prints on a join with no CA, as before the probe.
+# What each join block prints on an explicit --insecure join with no CA/pin.
 UNCHANGED = {
     "linux": (
-        "WARN Using insecure TLS (no CA cert). Use --ca-cert for production.\n"
+        "WARN TLS certificate verification disabled (--insecure). Use --ca-cert or --cert-sha256 in production.\n"
         "INFO Joining gateway at {url}...\n"
         "OK Joined gateway\n"
         "INFO Token: vhir_gw_0000...\n"
@@ -75,10 +75,13 @@ UNCHANGED = {
     ),
     "macos": (
         "INFO Joining gateway at {url}...\n"
-        "WARN Using insecure TLS (no CA cert found).\n"
+        "WARN TLS certificate verification disabled (--insecure). Use --ca-cert or --cert-sha256 in production.\n"
         "OK Joined gateway\n"
     ),
-    "windows": "[INFO] Joining gateway at {url}...\n[OK] Joined gateway\n",
+    "windows": (
+        "[WARN] TLS certificate verification disabled (-Insecure). Use -CaCert or -GatewayCertSha256 in production.\n"
+        "[INFO] Joining gateway at {url}...\n[OK] Joined gateway\n"
+    ),
 }
 CLIENTS = [
     "linux",
@@ -152,7 +155,7 @@ def _join(client, tmp_path, entered):
         block = _between(WIN, "# Join Gateway", 'Write-Ok "Credentials saved')
         body = (
             _functions(WIN, WIN_FUNCTIONS)
-            + f"$Sift = '{entered}'\n$Code = '{CODE}'\n"
+            + f"$Sift = '{entered}'\n$Code = '{CODE}'\n$Insecure = $true\n"
             + block
         )
         rc, out = _pwsh(home, body, tmp_path / "appdata")
@@ -169,6 +172,7 @@ def _join(client, tmp_path, entered):
             SIFT_URL=entered,
             JOIN_CODE=CODE,
             CA_CERT="",
+            INSECURE="true",
         )
     config = home / ".vhir" / "config.yaml"
     m = re.search(r'^gateway_url: "(.*)"', config.read_text("utf-8-sig"), re.M)

@@ -22,12 +22,20 @@ import json
 import os
 import shutil
 import sys
-from datetime import datetime, timezone
+import unicodedata
+from collections.abc import Callable, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from vhir_cli import __version__, approval_auth, keys, ledger, passphrase
+from vhir_cli._platform import IS_WINDOWS
 from vhir_cli.display import one_line
 from vhir_cli.identity import valid_name
+
+ACTIVE_SCHEMAS = ("schema3", "schema4")
 
 FINGERPRINT_NOTE = (
     "This fingerprint is printed on every report and export. Any copy that leaves "
@@ -51,13 +59,17 @@ def _stub_path(examiner: str) -> Path:
 
 
 def _is_stub(data: object) -> bool:
-    return isinstance(data, dict) and data.get("schema") == 3 and "moved_to" in data
+    return (
+        isinstance(data, dict)
+        and data.get("schema") in keys.SUPPORTED_SCHEMAS
+        and "moved_to" in data
+    )
 
 
-def _passwords_entry(examiner: str) -> tuple[bool, dict | None]:
+def _passwords_entry(examiner: str) -> tuple[bool, dict[str, Any] | None]:
     """(whether `passwords/{x}.json` exists, its 0.6 `hash`/`salt` entry or None)."""
     try:
-        data = json.loads(_stub_path(examiner).read_text())
+        data = json.loads(_stub_path(examiner).read_text(encoding="utf-8"))
     except FileNotFoundError:
         return False, None
     except (OSError, ValueError):
@@ -71,7 +83,7 @@ def _passwords_entry(examiner: str) -> tuple[bool, dict | None]:
     return True, data if legacy else None
 
 
-def _config_entry(examiner: str, config_path: Path) -> dict | None:
+def _config_entry(examiner: str, config_path: Path) -> dict[str, Any] | None:
     """A 0.6 entry in the old config.yaml location, read only as a 0.6 source."""
     section = approval_auth._load_config(config_path)
     section = section.get("passwords", section.get("pins", {}))
@@ -81,7 +93,7 @@ def _config_entry(examiner: str, config_path: Path) -> dict | None:
     return None
 
 
-def _legacy_entry(examiner: str, config_path: Path) -> dict | None:
+def _legacy_entry(examiner: str, config_path: Path) -> dict[str, Any] | None:
     """The 0.6 credential (`hash`/`salt`) for the examiner, or None."""
     exists, entry = _passwords_entry(examiner)
     if entry is not None or exists:
@@ -90,10 +102,10 @@ def _legacy_entry(examiner: str, config_path: Path) -> dict | None:
 
 
 def state(examiner: str, config_path: Path) -> str:
-    """ "legacy", "schema3" or "none"; a keys file that doesn't load raises
-    KeysFileInvalid. A 0.6 entry in `passwords/` is legacy whatever `keys/`
-    holds (a keys file beside it is never adopted). A valid `keys/` file
-    outranks a 0.6 entry left in config.yaml, which is then ignored."""
+    """`"legacy"`, `"schema3"`, `"schema4"` or `"none"`; a keys file that
+    doesn't load raises `KeysFileInvalid`. A 0.6 entry in `passwords/` is
+    legacy whatever `keys/` holds (a keys file beside it is never adopted).
+    A valid `keys/` file outranks a 0.6 entry left in config.yaml."""
     if not valid_name(examiner):
         raise CredentialError(f"Invalid examiner name: {examiner!r}")
     exists, entry = _passwords_entry(examiner)
@@ -101,35 +113,59 @@ def state(examiner: str, config_path: Path) -> str:
         return "legacy"
     data = keys.load(examiner)
     if data is not None and keys.active(data) is not None:
-        return "schema3"  # a file of only retired (restored) keys is no credential
+        return "schema4" if data.get("schema") == keys.SCHEMA_V4 else "schema3"
     if not exists and _config_entry(examiner, config_path) is not None:
         return "legacy"
     return "none"
 
 
-def _write_stub(examiner: str) -> None:
+def _write_stub(examiner: str, schema: int = keys.SCHEMA) -> None:
     approval_auth._save_password_entry(
         approval_auth._PASSWORDS_DIR,
         examiner,
-        {"schema": 3, "moved_to": str(keys.keys_path(examiner))},
+        {"schema": schema, "moved_to": str(keys.keys_path(examiner))},
     )
 
 
 def _now() -> str:
-    return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
 
 
 # --- Prompts --------------------------------------------------------------------------
 
 
-def _new_passphrase(examiner: str, current_checks=(), lead: str = "") -> str:
+def _prompt_or_cred_error(prompt: str, *, allow_no_terminal: bool = False) -> str:
+    """Read passphrase via `getpass_prompt`, converting `NoTerminal` into
+    `CredentialError` for direct `vhir enrol` / `vhir config` invocations while
+    letting `preflight`/`unlock` propagate `NoTerminal` to `approve`/`reject`."""
+    try:
+        return approval_auth.getpass_prompt(prompt)
+    except approval_auth.NoTerminal as e:
+        if allow_no_terminal:
+            raise
+        raise CredentialError(str(e)) from e
+
+
+def _new_passphrase(
+    examiner: str,
+    current_checks: Sequence[Callable[[str], bool]] = (),
+    lead: str = "",
+    *,
+    allow_no_terminal: bool = False,
+) -> str:
     """Prompt for a new passphrase twice, with up to three attempts on a rule
     rejection, a mismatch or (for a reset) the current passphrase."""
     if lead:
         print(lead)
     print(passphrase.RECOMMENDATION)
     for _ in range(3):
-        first = approval_auth.getpass_prompt("New passphrase: ")
+        first = unicodedata.normalize(
+            "NFC",
+            _prompt_or_cred_error(
+                "New passphrase: ",
+                allow_no_terminal=allow_no_terminal,
+            ),
+        )
         error, warnings = passphrase.check(first, examiner)
         if error:
             print(error, file=sys.stderr)
@@ -139,7 +175,14 @@ def _new_passphrase(examiner: str, current_checks=(), lead: str = "") -> str:
                 "Choose a passphrase different from the current one.", file=sys.stderr
             )
             continue
-        if approval_auth.getpass_prompt("Confirm new passphrase: ") != first:
+        confirm = unicodedata.normalize(
+            "NFC",
+            _prompt_or_cred_error(
+                "Confirm new passphrase: ",
+                allow_no_terminal=allow_no_terminal,
+            ),
+        )
+        if confirm != first:
             print("Passphrases do not match.", file=sys.stderr)
             continue
         for w in warnings:
@@ -148,17 +191,34 @@ def _new_passphrase(examiner: str, current_checks=(), lead: str = "") -> str:
     raise CredentialError("No passphrase was set.")
 
 
-def _print_new_key(data: dict) -> None:
-    print(f"Signing key fingerprint: {keys.key_fingerprint(keys.active(data))}")
+def _print_new_key(data: dict[str, Any]) -> None:
+    act = keys.active(data)
+    assert act is not None
+    print(f"Signing key fingerprint: {keys.key_fingerprint(act)}")
     print(FINGERPRINT_NOTE)
 
 
 # --- Ledger key scan ------------------------------------------------------------------
 
 
+def _safe_pub_fp(value: object) -> str | None:
+    """Return canonical `SHA256:...` fingerprint if `value` is a valid prime-order
+    Ed25519 public key in canonical Base64, else None."""
+    if not isinstance(value, str):
+        return None
+    try:
+        raw = keys.strict_unb64(value, expected_len=32)
+        keys.validate_ed25519_public_bytes(raw)
+        return keys.fingerprint(raw)
+    except ValueError:
+        return None
+
+
 def _ledger_keys(examiner: str) -> list[str]:
-    """Public keys this examiner signed with in the local ledgers."""
+    """Validated public keys this examiner signed with in the local ledgers,
+    deduplicated by canonical fingerprint."""
     found: list[str] = []
+    seen_fps: set[str] = set()
     try:
         chains = sorted(ledger.LEDGER_DIR.glob("*.jsonl"))
     except OSError:
@@ -167,24 +227,27 @@ def _ledger_keys(examiner: str) -> list[str]:
         for _, _, line in ledger.read_lines(path):
             if isinstance(line, dict) and line.get("examiner") == examiner:
                 pub = line.get("public_key")
-                if isinstance(pub, str) and pub not in found:
+                fp = _safe_pub_fp(pub)
+                if isinstance(pub, str) and fp is not None and fp not in seen_fps:
+                    seen_fps.add(fp)
                     found.append(pub)
     return found
 
 
 def _record_ledger_keys(
-    examiner: str, data: dict, held: list[str] | None = None
+    examiner: str, data: dict[str, Any], held: list[str] | None = None
 ) -> None:
     """Record each key this name signed with in local ledgers, other than the
     keys in `data` or `held`, as retired with keys.FOUND_IN_LEDGER: held here
     only once confirmed."""
-    held_fps = {keys.fingerprint(keys.unb64(p)) for p in held or []}
+    held_fps = {fp for p in (held or []) if (fp := _safe_pub_fp(p)) is not None}
     for pub in _ledger_keys(examiner):
-        if _is_public_key(pub) and keys.fingerprint(keys.unb64(pub)) not in held_fps:
+        fp = _safe_pub_fp(pub)
+        if fp is not None and fp not in held_fps:
             keys.add_retired(data, pub, keys.FOUND_IN_LEDGER)
 
 
-def _say_found_keys_wait(examiner: str, data: dict) -> None:
+def _say_found_keys_wait(examiner: str, data: dict[str, Any]) -> None:
     """When keys known only from this box's ledger wait for confirmation, say
     so, what that means for their approvals, and the command."""
     if any(keys.found_in_ledger(k) and not keys.held_here(k) for k in data["keys"]):
@@ -195,17 +258,26 @@ def _say_found_keys_wait(examiner: str, data: dict) -> None:
         )
 
 
-def _ledgers_signed_by(examiner: str, public_key: str) -> list[tuple[str, int, tuple]]:
-    """(case id, last seq signed with the key, head) for each local chain."""
-    out = []
+def _ledgers_signed_by(
+    examiner: str, public_key: str
+) -> list[tuple[str, int, tuple[int, str] | None]]:
+    """(case id, last seq signed with the key, head) for each local chain,
+    matched by canonical public-key fingerprint."""
+    target_fp = _safe_pub_fp(public_key)
+    if target_fp is None:
+        return []
+    out: list[tuple[str, int, tuple[int, str] | None]] = []
     for path in sorted(ledger.LEDGER_DIR.glob("*.jsonl")):
         lines = ledger.read_lines(path)
         mine = [
             p["seq"]
             for _, _, p in lines
-            if isinstance(p, dict) and isinstance(p.get("seq"), int)
-            and p.get("examiner") == examiner and p.get("public_key") == public_key
-        ]  # fmt: skip
+            if isinstance(p, dict)
+            and isinstance(p.get("seq"), int)
+            and not isinstance(p.get("seq"), bool)
+            and p.get("examiner") == examiner
+            and _safe_pub_fp(p.get("public_key")) == target_fp
+        ]
         if mine:
             out.append((path.stem, max(mine), ledger.head_of(lines)))
     return out
@@ -215,9 +287,11 @@ def _ledgers_signed_by(examiner: str, public_key: str) -> list[tuple[str, int, t
 
 
 def enrol(examiner: str, config_path: Path, *, by_name: bool = False) -> None:
-    """Set up a credential for an examiner who has none (an examiner who has one is refused).
-    Keys this name signed with in local ledgers are recorded as retired,
-    labelled "found in ledger, not confirmed": held here only once confirmed."""
+    """Set up a credential for an examiner who has none (an examiner who has one
+    is refused). Pre-existing retired entries from an unauthenticated keys file
+    never carry `confirmed_by`/`confirmed_at` and any reason that would imply
+    `held_here` is normalized to `"restored from a backup"` so explicit terminal
+    confirmation (`--confirm-key`) is always required."""
     current = state(examiner, config_path)
     if current != "none":
         flags = (
@@ -234,10 +308,17 @@ def enrol(examiner: str, config_path: Path, *, by_name: bool = False) -> None:
         )
     pw = _new_passphrase(examiner)
     data = keys.new_credential(examiner, pw)
-    for k in (keys.load(examiner) or {"keys": []})["keys"]:  # restored records kept
-        if keys.add_retired(data, k["public_key"], k.get("retired_reason") or "restored",
-                            k.get("superseded_by")):  # fmt: skip
-            _carry_confirmation(data["keys"][-1], k)
+    existing = keys.load(examiner) or {"keys": []}
+    for k in existing["keys"]:
+        reason = k.get("retired_reason")
+        if not isinstance(reason, str) or not keys.held_once_confirmed(k):
+            reason = "restored from a backup"
+        keys.add_retired(
+            data,
+            k["public_key"],
+            reason,
+            k.get("superseded_by"),
+        )
     _record_ledger_keys(examiner, data)
     keys.save(examiner, data)
     print(f"Passphrase and signing key set up for {examiner}.")
@@ -247,22 +328,26 @@ def enrol(examiner: str, config_path: Path, *, by_name: bool = False) -> None:
 
 def _found_keys(examiner: str) -> list[str]:
     """The public keys a keys file that won't be adopted holds (read, not
-    moved). Only a key that decodes to 32 bytes is kept (it is recorded as
+    moved). Only a valid canonical prime-order Ed25519 key is kept (recorded as
     retired); any other entry is named and left out."""
     path = keys.keys_path(examiner)
     try:
-        found = json.loads(path.read_text())
+        found = json.loads(path.read_text(encoding="utf-8"))
         pubs = [
             k.get("public_key") for k in found.get("keys", []) if isinstance(k, dict)
         ]
     except (OSError, ValueError, TypeError, AttributeError):
         pubs = []
-    kept = []
+    kept: list[str] = []
+    seen_fps: set[str] = set()
     for pub in dict.fromkeys(
         p for p in pubs if p is not None and not isinstance(p, (dict, list))
     ):
-        if _is_public_key(pub):
-            kept.append(pub)
+        fp = _safe_pub_fp(pub)
+        if isinstance(pub, str) and fp is not None:
+            if fp not in seen_fps:
+                seen_fps.add(fp)
+                kept.append(pub)
         else:
             print(
                 f"A public key in {path} isn't a valid key and was left out: "
@@ -272,50 +357,48 @@ def _found_keys(examiner: str) -> list[str]:
     return kept
 
 
-def _restore_records(examiner: str) -> dict[str, dict]:
+def _restore_records(examiner: str) -> dict[str, dict[str, Any]]:
     """The entries of the keys file on disk held only once confirmed (restored,
-    or found in this box's ledger), by public key (read raw, so a file that
-    doesn't load still gives them): a set-aside keeps their reason, never a
-    confirmation (the file set aside is untrusted)."""
+    or found in this box's ledger), keyed by canonical fingerprint (read raw, so
+    a file that doesn't load still gives them): a set-aside keeps their reason,
+    never a confirmation (the file set aside is untrusted)."""
     try:
-        found = json.loads(keys.keys_path(examiner).read_text())
+        found = json.loads(keys.keys_path(examiner).read_text(encoding="utf-8"))
         entries = [k for k in found.get("keys", []) if isinstance(k, dict)]
     except (OSError, ValueError, TypeError, AttributeError):
         return {}
-    return {
-        k["public_key"]: k
-        for k in entries
-        if isinstance(k.get("public_key"), str) and keys.held_once_confirmed(k)
-    }
+    out: dict[str, dict[str, Any]] = {}
+    for k in entries:
+        fp = _safe_pub_fp(k.get("public_key"))
+        if fp is not None and keys.held_once_confirmed(k):
+            out[fp] = k
+    return out
 
 
-def _carry_confirmation(entry: dict, was: dict) -> None:
-    """A restored key's confirmation goes with it into a new record."""
-    for f in ("confirmed_by", "confirmed_at"):
-        if isinstance(was.get(f), str) and was[f]:
-            entry[f] = was[f]
+def _is_public_key(value: object) -> bool:
+    return _safe_pub_fp(value) is not None
 
 
-def _is_public_key(value) -> bool:
-    try:
-        return isinstance(value, str) and len(keys.unb64(value)) == 32
-    except ValueError:  # not base64, or not ASCII
-        return False
-
-
-def _replace_credential(examiner: str, data: dict, retired: list[str], reason: str,
-                        what: str) -> None:  # fmt: skip
+def _replace_credential(
+    examiner: str,
+    data: dict[str, Any],
+    retired: list[str],
+    reason: str,
+    what: str,
+) -> None:
     """Write `data` as the credential in one step: the keys it replaces are
     recorded as retired, the file it replaces is kept byte-identical as
     `.untrusted-<UTC>` (a hard link, made first), then the new file replaces
-    it atomically and the 0.6 entry becomes a stub. An interruption before
-    the replace leaves everything as it was, including a file that doesn't
-    load, which is replaced only because its copy was just made."""
-    new_fp = keys.key_fingerprint(keys.active(data))
-    restored, waiting = _restore_records(examiner), []
+    it atomically and the 0.6 entry becomes a stub."""
+    act = keys.active(data)
+    assert act is not None
+    new_fp = keys.key_fingerprint(act)
+    restored = _restore_records(examiner)
+    waiting: list[str] = []
     for pub in retired:
-        if pub != keys.active(data)["public_key"]:
-            was = restored.get(pub)
+        pub_fp = _safe_pub_fp(pub)
+        if pub_fp is not None and pub_fp != new_fp:
+            was = restored.get(pub_fp)
             why = f"{was['retired_reason']}; {reason}" if was else reason
             if keys.add_retired(data, pub, why, superseded_by=new_fp):
                 waiting.append(keys.key_fingerprint(data["keys"][-1]))
@@ -329,7 +412,7 @@ def _replace_credential(examiner: str, data: dict, retired: list[str], reason: s
             shutil.copy2(path, target)
         print(f"{what} was set aside: {target}")
     keys.save(examiner, data, set_aside=target)
-    _write_stub(examiner)
+    _write_stub(examiner, schema=data["schema"])
     for fp in waiting:
         print(key_waits_line(examiner, fp, ", from the file set aside,"))
 
@@ -343,13 +426,21 @@ def key_waits_line(examiner: str, fp: str, origin: str = "") -> str:
     )
 
 
-def upgrade(examiner: str, config_path: Path, typed: str | None = None) -> bool:
-    """Make the 0.6 credential a schema-3 one. `typed`: the 0.6 password if
-    it was already typed. Returns True when a new passphrase was set."""
+def upgrade(
+    examiner: str,
+    config_path: Path,
+    typed: str | None = None,
+    *,
+    _from_preflight: bool = False,
+) -> bool:
+    """Upgrade a 0.6 credential to a signing credential. `typed`: the 0.6
+    passphrase if already typed. Returns True when a new passphrase was set."""
     current = state(examiner, config_path)
-    if current == "schema3":
+    if current in ACTIVE_SCHEMAS:
         print(f"{examiner} already has a signing key.")
-        _print_new_key(keys.load(examiner))
+        loaded = keys.load(examiner)
+        assert loaded is not None
+        _print_new_key(loaded)
         return False
     if current == "none":
         raise CredentialError(
@@ -357,49 +448,58 @@ def upgrade(examiner: str, config_path: Path, typed: str | None = None) -> bool:
         )
     if typed is None:
         approval_auth._check_lockout(examiner)
-        typed = approval_auth.getpass_prompt(f"Current passphrase for {examiner}: ")
+        typed = _prompt_or_cred_error(
+            f"Current passphrase for {examiner}: ",
+            allow_no_terminal=_from_preflight,
+        )
     reading = approval_auth.verify_password(config_path, examiner, typed)
     if reading is None:
         approval_auth._record_failure(examiner)  # nothing is moved
         raise CredentialError("Incorrect passphrase.")
     approval_auth._clear_failures(examiner)
-    new_pw = typed
+    new_pw = unicodedata.normalize("NFC", typed)
     changed = False
-    if len(typed) < passphrase.MIN_LENGTH:
+    if len(new_pw) < passphrase.MIN_LENGTH:
         new_pw = _new_passphrase(
             examiner,
             lead=(
                 f"Valhuntir {__version__} needs a passphrase of at least "
                 f"{passphrase.MIN_LENGTH} "
-                f"characters (yours is {len(typed)}); 15 or more is recommended. "
+                f"characters (yours is {len(new_pw)}); 15 or more is recommended. "
                 "Choose a new one now; nothing you've done in this command is lost."
             ),
+            allow_no_terminal=_from_preflight,
         )
         changed = True
-    elif len(typed) < passphrase.RECOMMENDED:
+    elif len(new_pw) < passphrase.RECOMMENDED:
         from vhir_cli import human_steps  # in update's flow, a step for the block
 
         human_steps.add(
-            f"Your passphrase is {len(typed)} characters; 15 or more is recommended. "
+            f"Your passphrase is {len(new_pw)} characters; 15 or more is recommended. "
             "You can change it later with `vhir config --reset-password`."
         )
     data = keys.new_credential(examiner, new_pw)
-    _replace_credential(examiner, data, _found_keys(examiner), "set aside at upgrade",
-                        "A signing-key file found beside your 0.6 passphrase")  # fmt: skip
+    _replace_credential(
+        examiner,
+        data,
+        _found_keys(examiner),
+        "set aside at upgrade",
+        "A signing-key file found beside your 0.6 passphrase",
+    )
     print(f"Signing key made for {examiner} (Valhuntir {__version__}).")
     _print_new_key(data)
     return changed
 
 
 def reset(examiner: str, config_path: Path) -> None:
-    """Change the passphrase. Schema 3: the same key re-wrapped (its public key
-    unchanged). Legacy: a key pair is made. None: as setup."""
+    """Change the passphrase. Schema 3/4: the same key re-wrapped in Schema 4
+    (its public key unchanged). Legacy: a key pair is made. None: as setup."""
     current = state(examiner, config_path)
     if current == "none":
         enrol(examiner, config_path)
         return
     approval_auth._check_lockout(examiner)
-    typed = approval_auth.getpass_prompt("Current passphrase: ")
+    typed = _prompt_or_cred_error("Current passphrase: ")
     if current == "legacy":
         if approval_auth.verify_password(config_path, examiner, typed) is None:
             approval_auth._record_failure(examiner)
@@ -409,42 +509,50 @@ def reset(examiner: str, config_path: Path) -> None:
         approval_auth._clear_failures(examiner)
         pw = _new_passphrase(examiner)
         data = keys.new_credential(examiner, pw)
-        _replace_credential(examiner, data, _found_keys(examiner), "set aside at upgrade",
-                            "A signing-key file found beside your 0.6 passphrase")  # fmt: skip
+        _replace_credential(
+            examiner,
+            data,
+            _found_keys(examiner),
+            "set aside at upgrade",
+            "A signing-key file found beside your 0.6 passphrase",
+        )
         print(f"Passphrase changed and signing key made for {examiner}.")
         _print_new_key(data)
         return
-    data = keys.load(examiner)
-    if not keys.check_password(data, typed):
+    loaded = keys.load(examiner)
+    assert loaded is not None
+    if not keys.check_password(loaded, typed):
         approval_auth._record_failure(examiner)
         raise CredentialError(
             "Incorrect passphrase. If you've forgotten it, run `vhir config --forgot-password`."
         )
     approval_auth._clear_failures(examiner)
     pw = _new_passphrase(examiner)
-    new = keys.rewrap(data, examiner, typed, pw)
+    new = keys.rewrap(loaded, examiner, typed, pw)
     keys.save(examiner, new)
+    act = keys.active(new)
+    assert act is not None
     print(f"Passphrase changed for {examiner}; the signing key is unchanged.")
-    print(f"Signing key fingerprint: {keys.key_fingerprint(keys.active(new))}")
+    print(f"Signing key fingerprint: {keys.key_fingerprint(act)}")
 
 
 def _tty_answer(what: str, prompt: str) -> str:
     """A line typed on the terminal (/dev/tty), never stdin; no terminal
     refuses with `what` named."""
     try:
-        tty = open("/dev/tty")
+        tty_file = open("/dev/tty")
     except OSError as e:
         raise CredentialError(f"{what} needs a terminal (/dev/tty).") from e
     try:
         sys.stderr.write(prompt)
         sys.stderr.flush()
-        return tty.readline().strip()
+        return tty_file.readline().strip()
     finally:
-        tty.close()
+        tty_file.close()
 
 
 def _confirm_new_key() -> None:
-    """`NEW KEY`, typed on the terminal, confirms a forgotten-password reset."""
+    """`NEW KEY`, typed on the terminal, confirms a forgotten-passphrase reset."""
     answer = _tty_answer(
         "A forgotten-passphrase reset",
         "This makes a new signing key; your old key is kept as retired. "
@@ -471,9 +579,13 @@ def forgot(examiner: str, config_path: Path) -> None:
         data = keys.new_credential(examiner, pw)
         found = _found_keys(examiner)  # these wait too, named as set aside
         _record_ledger_keys(examiner, data, held=found)
-        _replace_credential(examiner, data, found,
-                            "set aside: the keys file was invalid",
-                            "The keys file that couldn't be read")  # fmt: skip
+        _replace_credential(
+            examiner,
+            data,
+            found,
+            "set aside: the keys file was invalid",
+            "The keys file that couldn't be read",
+        )
         print(f"New signing key made for {examiner}.")
         _print_new_key(data)
         _say_found_keys_wait(examiner, data)
@@ -486,19 +598,28 @@ def forgot(examiner: str, config_path: Path) -> None:
 
         pw = _new_passphrase(examiner, current_checks=[same_as_0_6] if legacy else [])
         data = keys.new_credential(examiner, pw)
-        _replace_credential(examiner, data, _found_keys(examiner), "set aside at upgrade",
-                            "A signing-key file found beside your 0.6 passphrase")  # fmt: skip
+        _replace_credential(
+            examiner,
+            data,
+            _found_keys(examiner),
+            "set aside at upgrade",
+            "A signing-key file found beside your 0.6 passphrase",
+        )
         print(f"New signing key made for {examiner}.")
         _print_new_key(data)
         return
-    data = keys.load(examiner)
-    old = keys.active(data)
+    loaded = keys.load(examiner)
+    assert loaded is not None
+    old = keys.active(loaded)
+    assert old is not None
     pw = _new_passphrase(
-        examiner, current_checks=[lambda p: keys.check_password(data, p)]
+        examiner, current_checks=[lambda p: keys.check_password(loaded, p)]
     )
-    new = keys.replace_key(data, examiner, pw, "forgotten-passphrase reset")
+    new = keys.replace_key(loaded, examiner, pw, "forgotten-passphrase reset")
     keys.save(examiner, new)
-    old_fp, new_fp = keys.key_fingerprint(old), keys.key_fingerprint(keys.active(new))
+    new_act = keys.active(new)
+    assert new_act is not None
+    old_fp, new_fp = keys.key_fingerprint(old), keys.key_fingerprint(new_act)
     print(f"Old signing key (retired): {old_fp}")
     print(f"New signing key:           {new_fp}")
     print(FINGERPRINT_NOTE)
@@ -523,11 +644,11 @@ def merge_restored_keys(examiner: str, public_keys: list[str]) -> list[str]:
     if not valid_name(examiner):
         return []
     data = keys.load(examiner) or keys.public_only()
-    added = []
+    added: list[str] = []
     for pub in public_keys:
         try:
             if keys.add_retired(data, pub, "restored from a backup"):
-                added.append(keys.fingerprint(keys.unb64(pub)))
+                added.append(keys.fingerprint(keys.strict_unb64(pub, expected_len=32)))
         except (TypeError, ValueError):
             continue
     if added:
@@ -538,25 +659,25 @@ def merge_restored_keys(examiner: str, public_keys: list[str]) -> list[str]:
 def confirm_restored_key(examiner: str, config_path: Path) -> None:
     """`vhir config --confirm-key`: on a terminal only, the examiner confirms
     as their own a key restored from a backup, found only in this box's
-    ledger, or from a keys file set aside. It shows each such key's record (not its fingerprint), takes the
-    full fingerprint typed on the terminal, then their passphrase, and records
-    confirmed_by/confirmed_at on that entry: the key is then held here.
-    Anything else changes nothing."""
+    ledger, or from a keys file set aside."""
     try:
         current = state(examiner, config_path)
     except keys.KeysFileInvalid as e:
         raise CredentialError(
             f"The keys file doesn't load ({e}); nothing was changed."
         ) from e
-    if current != "schema3":
+    if current not in ACTIVE_SCHEMAS:
         raise CredentialError(
             "Confirming a key needs your own signing credential on this box "
             "(`vhir config --setup-password`, or `vhir config --upgrade-key` for a 0.6 "
             "passphrase). Nothing was changed."
         )
-    data = keys.load(examiner)
+    loaded = keys.load(examiner)
+    assert loaded is not None
     waiting = [
-        k for k in data["keys"] if keys.held_once_confirmed(k) and not keys.held_here(k)
+        k
+        for k in loaded["keys"]
+        if keys.held_once_confirmed(k) and not keys.held_here(k)
     ]
     if not waiting:
         raise CredentialError(
@@ -588,7 +709,7 @@ def confirm_restored_key(examiner: str, config_path: Path) -> None:
             "Nothing was changed."
         )
     approval_auth._check_lockout(examiner)
-    password = approval_auth.getpass_prompt("Your passphrase: ")
+    password = _prompt_or_cred_error("Your passphrase: ")
     path = keys.keys_path(examiner)
     try:  # read again: a reset or forgot meanwhile retires the passphrase typed
         raw = path.read_bytes()
@@ -600,8 +721,16 @@ def confirm_restored_key(examiner: str, config_path: Path) -> None:
     if not keys.check_password(data, password):
         approval_auth._record_failure(examiner)
         raise CredentialError("Incorrect passphrase. Nothing was changed.")
-    entry = next((k for k in data["keys"] if keys.key_fingerprint(k) == typed_fp
-                  and keys.held_once_confirmed(k) and not keys.held_here(k)), None)  # fmt: skip
+    entry = next(
+        (
+            k
+            for k in data["keys"]
+            if keys.key_fingerprint(k) == typed_fp
+            and keys.held_once_confirmed(k)
+            and not keys.held_here(k)
+        ),
+        None,
+    )
     try:  # once more: a write during the check must not be overwritten
         unchanged = path.read_bytes() == raw
     except OSError:
@@ -627,22 +756,22 @@ FINISH_UPDATE = (
 
 
 def signing_folders_problem() -> str:
-    """Why this user can't sign here, or "":
-    - FINISH_UPDATE when a signing folder (keys/, ledger/) is missing (a vhir
-      updated from 0.6 by one `vhir update` of the old code can lack them);
-    - when a folder, or a file in it, is root's or this user's but can't be
-      used, which one, and that `vhir update` gives it back;
-    - when it belongs to another account, the installer's refusal: one
-      examiner OS user per machine."""
+    """Why this user can't sign here, or ""."""
     for folder in (keys.KEYS_DIR, ledger.LEDGER_DIR):
         if not folder.is_dir():
             return FINISH_UPDATE
+    if IS_WINDOWS or not hasattr(os, "getuid"):
+        for folder in (keys.KEYS_DIR, ledger.LEDGER_DIR):
+            if not os.access(folder, os.W_OK | os.X_OK):
+                return not_writable_text(folder)
+        return ""
+    my_uid = os.getuid()
     for folder in (keys.KEYS_DIR, ledger.LEDGER_DIR):
         try:
             uid = folder.stat().st_uid
         except OSError:
             return FINISH_UPDATE
-        if uid not in (0, os.getuid()):
+        if uid not in (0, my_uid):
             return other_owner_text(folder)
         if uid == 0 or not os.access(folder, os.W_OK | os.X_OK):
             return not_writable_text(folder)
@@ -660,6 +789,8 @@ def signing_folders_problem() -> str:
 
 
 def _owner(path: Path) -> str:
+    if IS_WINDOWS:
+        return "another account"
     import pwd
 
     try:
@@ -689,7 +820,7 @@ def other_owner_text(folder: Path) -> str:
     )
 
 
-def on_signing_folders(path) -> bool:
+def on_signing_folders(path: str | bytes | os.PathLike[Any] | None) -> bool:
     """True for a path in (or of) the signing folders or their parent."""
     if not path:
         return False
@@ -707,8 +838,7 @@ def preflight(examiner: str, config_path: Path) -> bool:
     """The checks that can fail, run before any item is displayed: a credential
     exists, no lockout is active, the keys file loads. A 0.6 credential is
     upgraded here, with its own prompts. Returns True when a new passphrase
-    was set (the final prompt then says so). The signing folders come first:
-    without them nothing can be signed, or upgraded."""
+    was set (the final prompt then says so)."""
     folders = signing_folders_problem()
     if folders:
         raise CredentialError(folders)
@@ -724,15 +854,17 @@ def preflight(examiner: str, config_path: Path) -> bool:
         )
     approval_auth._check_lockout(examiner)
     if current == "legacy":
-        return upgrade(examiner, config_path)
+        return upgrade(examiner, config_path, _from_preflight=True)
     return False
 
 
-def unlock(examiner: str, prompt: str):
-    """The final prompt: retried in place for the attempts the lockout leaves.
-    Returns (private key, public key b64). KeyUnwrapFailed (not counted) and
-    AttemptsExhausted are for the caller, which saves the decisions unsigned."""
+def unlock(examiner: str, prompt: str) -> tuple[Ed25519PrivateKey, str]:
+    """The final prompt: retried in place for the attempts the lockout leaves
+    using a single KDF pass per attempt (`keys.unlock_active`).
+    Returns `(private_key, public_key_b64)`. `KeyUnwrapFailed` (not counted) and
+    `AttemptsExhausted` are for the caller, which saves the decisions unsigned."""
     data = keys.load(examiner)
+    assert data is not None
     while True:
         if (
             approval_auth._recent_failure_count(examiner)
@@ -740,7 +872,8 @@ def unlock(examiner: str, prompt: str):
         ):
             raise AttemptsExhausted()
         typed = approval_auth.getpass_prompt(prompt)
-        if not keys.check_password(data, typed):
+        ok, private = keys.unlock_active(data, examiner, typed)
+        if not ok or private is None:
             approval_auth._record_failure(examiner)
             left = (
                 approval_auth._MAX_PASSWORD_ATTEMPTS
@@ -751,9 +884,10 @@ def unlock(examiner: str, prompt: str):
                 file=sys.stderr,
             )
             continue
-        private = keys.open_key(data, examiner, typed)  # KeyUnwrapFailed: not counted
         approval_auth._clear_failures(examiner)
-        return private, keys.active(data)["public_key"]
+        act = keys.active(data)
+        assert act is not None
+        return private, act["public_key"]
 
 
 def retired_fingerprints(examiner: str) -> list[str]:
@@ -765,6 +899,7 @@ def retired_fingerprints(examiner: str) -> list[str]:
 
 
 __all__ = [
+    "ACTIVE_SCHEMAS",
     "AttemptsExhausted",
     "CredentialError",
     "FINGERPRINT_NOTE",

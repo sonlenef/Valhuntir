@@ -33,13 +33,13 @@ FILES = {
 }
 AGENT = "---\nname: finding-skeptic\n---\n\npart\n"
 
-# A curl that serves $GITHUB_RAW/sift-mcp/main/<rel> from $SERVE/<rel>
+# A curl that serves $GITHUB_RAW/sift-mcp/v0.6.6.3/<rel> from $SERVE/<rel>
 CURL = r"""#!/bin/bash
 out=; url=
 while [ $# -gt 0 ]; do
     case "$1" in -o) out=$2; shift 2 ;; -*) shift ;; *) url=$1; shift ;; esac
 done
-src="$SERVE/${url#*/sift-mcp/main/}"
+src="$SERVE/${url#*/sift-mcp/v0.6.6.3/}"
 [ -f "$src" ] || exit 22
 if [ -n "$out" ]; then cat "$src" > "$out"; else cat "$src"; fi
 """
@@ -48,6 +48,7 @@ PROLOGUE = (
     'info() { echo "INFO $*"; }; ok() { echo "OK $*"; }; warn() { echo "WARN $*"; }\n'
     f'GITHUB_RAW="{RAW}"; DEPLOY_DIR="$HOME/vhir"; ERRORS=0\n'
 )
+SYNTHETIC_SHA = 'sift_asset_sha256() { [ -f "$SERVE/$1" ] && sha256sum "$SERVE/$1" | awk \'{print tolower($1)}\'; }\n'
 
 
 def _serve(tmp_path, manifest_lines):
@@ -64,9 +65,16 @@ def _serve(tmp_path, manifest_lines):
 
 
 def _function(text):
-    start = text.index("fetch_skills() {")
-    start = text.rindex("\n", 0, start) + 1
-    return text[start : text.index("\n}\n", start) + 3]
+    parts = []
+    for fn_head in (
+        "sift_compute_sha256() {",
+        "fetch_sift_asset() {",
+        "fetch_skills() {",
+    ):
+        start = text.index(fn_head)
+        start = text.rindex("\n", 0, start) + 1
+        parts.append(text[start : text.index("\n}\n", start) + 3])
+    return SYNTHETIC_SHA + "".join(parts)
 
 
 def _block(text):
@@ -86,8 +94,10 @@ def _run_sh(tmp_path, script, serve):
     bin_.mkdir()
     (bin_ / "curl").write_text(CURL)
     (bin_ / "curl").chmod(0o755)
-    for tool in ("cat", "mkdir", "dirname"):
-        (bin_ / tool).symlink_to(shutil.which(tool))
+    for tool in ("cat", "mkdir", "dirname", "mktemp", "rm", "mv", "awk", "sha256sum"):
+        found = shutil.which(tool)
+        if found:
+            (bin_ / tool).symlink_to(found)
     run = home / "block.sh"
     run.write_text(PROLOGUE + _block(SCRIPTS[script]) + 'echo "ERRORS=$ERRORS"\n')
     p = subprocess.run(
@@ -137,8 +147,11 @@ def test_no_script_fetches_the_tool_reference_any_more(text):
 
 
 def _win_function():
-    start = WIN.index("function Fetch-Skills {")
-    return WIN[start : WIN.index("\n}\n", start) + 3]
+    parts = []
+    for head in ("function Invoke-VerifiedSiftFetch {", "function Fetch-Skills {"):
+        start = WIN.index(head)
+        parts.append(WIN[start : WIN.index("\n}\n", start) + 3])
+    return "\n".join(parts)
 
 
 @pytest.mark.skipif(not PWSH, reason="pwsh not installed")
@@ -157,12 +170,17 @@ def test_windows_fetches_every_listed_skill_and_refuses_a_path_outside(tmp_path)
         'function Write-Info($m) { Write-Host "INFO $m" }\n'
         'function Write-Ok($m) { Write-Host "OK $m" }\n'
         'function Write-Warn($m) { Write-Host "WARN $m" }\n'
+        "$siftAssetSha256 = @{}\n"
+        f"Get-ChildItem -LiteralPath '{serve}' -Recurse -File | ForEach-Object {{\n"
+        f"    $rel = $_.FullName.Substring('{serve}'.Length + 1).Replace('\\', '/')\n"
+        "    $siftAssetSha256[$rel] = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()\n"
+        "}\n"
         "function Invoke-WebRequest {\n"
-        "    param([string]$Uri, [string]$OutFile, [switch]$UseBasicParsing)\n"
-        f"    $src = Join-Path '{serve}' ($Uri -replace '^.*/sift-mcp/main/', '')\n"
+        "    param([string]$Uri, [string]$OutFile, [switch]$UseBasicParsing, [int]$TimeoutSec = 30)\n"
+        f"    $src = Join-Path '{serve}' ($Uri -replace '^.*/sift-mcp/v0\\.6\\.6\\.3/', '')\n"
         "    if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { throw 'not found' }\n"
         "    if ($OutFile) { Copy-Item -LiteralPath $src -Destination $OutFile; return }\n"
-        "    return @{ Content = [IO.File]::ReadAllText($src) }\n"
+        "    return @{ Content = [IO.File]::ReadAllBytes($src) }\n"
         "}\n"
         f"$githubRaw = '{RAW}'\n$deployDir = '{deploy}'\n$errors = 0\n"
     )

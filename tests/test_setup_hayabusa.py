@@ -155,10 +155,19 @@ def test_glibc_is_read_from_the_c_library(monkeypatch):
 
 
 def test_another_machine_is_refused_before_any_download(gh, capsys, monkeypatch):
-    monkeypatch.setattr(hayabusa, "_machine", lambda: "aarch64")
+    monkeypatch.setattr(hayabusa, "_machine", lambda: "riscv64")
     rc, out = _run(capsys)
-    assert rc == 1 and "aarch64" in out and "x86_64 build only" in out
+    assert rc == 1 and "riscv64" in out and "x86_64 and aarch64 builds only" in out
     assert gh.fetched == [] and not _link(gh.home).exists()
+
+
+def test_aarch64_machine_selects_arm64_linux_build(monkeypatch):
+    monkeypatch.setattr(hayabusa.sys, "platform", "linux")
+    monkeypatch.setattr(hayabusa, "_machine", lambda: "aarch64")
+    monkeypatch.setattr(hayabusa, "_glibc", lambda: (2, 39))
+    assert hayabusa._build() == "lin-aarch64-gnu"
+    monkeypatch.setattr(hayabusa, "_glibc", lambda: (2, 35))
+    assert hayabusa._build() == "lin-aarch64-musl"
 
 
 def test_a_download_with_another_digest_is_refused(gh, capsys):

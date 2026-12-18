@@ -190,11 +190,11 @@ def test_an_older_head_exits_0_and_lists_the_lines_after_it(case, steve):
     old = _approve(case, steve, f1)
     new = _approve(case, steve, f2)
     result = verify_case(case, expect_heads=[_head_arg(old)], expect_keys=[steve.pin()])
-    assert result.exit_code == 0 and not result.anchored
+    assert result.exit_code == 3 and not result.anchored
     assert "1 lines after your head" in "\n".join(result.after_head)
     assert "F-steve-002 approve by steve" in "\n".join(result.after_head)
     later = verify_case(case, expect_heads=[_head_arg(new)], expect_keys=[steve.pin()])
-    assert later.anchored
+    assert later.anchored and later.exit_code == 0
 
 
 def test_a_wrong_pin_is_key_not_pinned(case, steve):
@@ -316,7 +316,7 @@ def test_a_garbage_line_is_unparseable(case, steve):
 def test_every_body_carries_view_2_and_any_other_view_is_refused(case, steve, view):
     _three(case, steve)
     lines = _chain_lines()
-    assert all(json.loads(x)["view"] == 2 for x in lines)
+    assert all(json.loads(x)["view"] == 3 for x in lines)
     last = json.loads(lines[2])
     last["view"] = view
     _write_chain(lines[:2] + [json.dumps(last)])

@@ -164,7 +164,7 @@ def test_a_plan_reads_the_trail_once_and_each_item_gets_what_it_gets_alone(case,
 
 def test_a_plan_with_nothing_chained_never_reads_the_trail(case, reads):
     imported = {**item_of((A_ID, A)), "imported_from": {"case_id": "other"}}
-    items = [(item_of((A_ID, A)), "timeline"), (imported, "finding"),
+    items = [(item_of((A_ID, A)), "ioc"), (imported, "finding"),
              ({"provenance_schema": 1}, "finding"), ({"artifacts": "x"}, "finding")]  # fmt: skip
     trail = approval_checks.PlanTrail(case, items)
     for item, kind in items:

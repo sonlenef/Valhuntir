@@ -28,6 +28,8 @@ def registrant(entry: dict) -> str:
     at the terminal. Without it, a folder is the examiner's (the AI's have
     always recorded "mcp"); any other entry doesn't say who registered it:
     entries from before this release don't record who registered them."""
+    if not isinstance(entry, dict):
+        return "unknown"
     via = entry.get("registered_via")
     if via == "mcp":
         return "ai"
@@ -39,6 +41,8 @@ def registrant(entry: dict) -> str:
 def registered_by_text(entry: dict) -> str:
     """Who registered an evidence entry, as shown: "AI (for <examiner>)", the
     examiner, or "unknown (stored: <registered_by>)"."""
+    if not isinstance(entry, dict):
+        return "?"
     by = str(entry.get("registered_by") or "?")
     who = registrant(entry)
     if who == "ai":
@@ -50,6 +54,8 @@ def root_label(root: dict) -> str:
     """Who registered a root: its stored label, else AI-registered,
     examiner-registered or registrant unknown, or a folder with its file
     count."""
+    if not isinstance(root, dict):
+        return "registrant unknown"
     if root.get("label"):
         return str(root["label"])
     if root.get("kind") == "folder":
@@ -74,6 +80,8 @@ def _before_064(art: dict) -> bool:
 def roots_of(artifact: dict) -> list[dict]:
     """Every root an artifact's chain resolved to: ``provenance_roots``, else
     its one ``provenance_root``."""
+    if not isinstance(artifact, dict):
+        return []
     roots = artifact.get("provenance_roots")
     if not isinstance(roots, list) or not roots:
         roots = [artifact.get("provenance_root")]
@@ -81,7 +89,10 @@ def roots_of(artifact: dict) -> list[dict]:
 
 
 def _artifacts(finding: dict) -> list[dict]:
-    return [a for a in finding.get("artifacts") or [] if isinstance(a, dict)]
+    if not isinstance(finding, dict):
+        return []
+    raw = finding.get("artifacts")
+    return [a for a in (raw if isinstance(raw, list) else []) if isinstance(a, dict)]
 
 
 def grade(finding: dict, art: dict | None = None) -> tuple[str, str]:
@@ -179,6 +190,7 @@ def link_line(link: dict) -> str:
         return f"{head}: {start} -> {_file(link.get('to'))}"
     if _is_record(link):
         doc = link.get("document")
+        assert isinstance(doc, dict)
         # a returned record: the query's link names it, not a file; a record
         # with no content hash (recorded before 0.6.4) reads "(no hash)"
         return (
@@ -257,10 +269,18 @@ def finding_lines(finding: dict, indent: str = "  ") -> list[str]:
         lines.append(f"{indent}  [{n}] {_s(grade_label(finding, art))}")
         for root in roots_of(art):
             lines.append(f"{indent}      root: {root_line(root)}")
-        links = [x for x in art.get("provenance_chain") or [] if isinstance(x, dict)]
+        raw_chain = art.get("provenance_chain")
+        links = [
+            x
+            for x in (raw_chain if isinstance(raw_chain, list) else [])
+            if isinstance(x, dict)
+        ]
         for k, link in enumerate(_grouped_links(links), 1):
             lines.append(f"{indent}      {k}. {link_line(link)}")
-        for c in art.get("provenance_candidates") or []:  # what made it AMBIGUOUS
+        raw_cands = art.get("provenance_candidates")
+        for c in (
+            raw_cands if isinstance(raw_cands, list) else []
+        ):  # what made it AMBIGUOUS
             if isinstance(c, dict):
                 lines.append(f"{indent}      candidate: {candidate_line(c)}")
     return lines
@@ -284,7 +304,12 @@ def provenance_block(view: dict, findings_unreadable: bool = False) -> list[str]
     verified finding's provenance. With none, why: findings.json can't be
     read (`findings_unreadable`), or the case fails verification."""
     lines = ["PROVENANCE", "=" * 50]
-    findings = view.get("findings") or []
+    raw_findings = view.get("findings") if isinstance(view, dict) else None
+    findings = [
+        f
+        for f in (raw_findings if isinstance(raw_findings, list) else [])
+        if isinstance(f, dict)
+    ]
     for f in findings:
         lines.append(f"[{_s(f.get('id', '?'))}] {_s(f.get('title', ''))}")
         lines += finding_lines(f)

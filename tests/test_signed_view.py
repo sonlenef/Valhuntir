@@ -48,7 +48,7 @@ def test_view_1_s_exclusions_are_pinned():
 
 
 def test_view_1_signs_the_timeline_link_and_not_the_reattest_stamp():
-    signed = json.loads(signed_text(FINDING, "finding"))
+    signed = json.loads(signed_text(FINDING, "finding", view=1))
     assert signed == {
         "id": "F-steve-001",
         "title": "PsExec",
@@ -65,7 +65,7 @@ def test_an_ioc_s_derived_fields_aren_t_signed():
     ioc = {"id": "IOC-steve-001", "value": "1.2.3.4", "type": "ip", "tags": ["c2"],
            "confidence": "HIGH", "sightings": ["WKS01"], "source_findings": ["F-1"],
            "mitre_techniques": ["T1071"], "manually_reviewed": False}  # fmt: skip
-    for view in (0, 1):
+    for view in (0, 1, 2, 3):
         assert json.loads(signed_text(ioc, "ioc", view)) == {
             "id": "IOC-steve-001", "value": "1.2.3.4", "type": "ip", "tags": ["c2"],
             "manually_reviewed": False,
@@ -79,7 +79,18 @@ def test_view_2_signs_the_provenance_fields_and_is_pinned():
     }  # fmt: skip
     item = {**FINDING, "provenance": "MCP", "source_evidence": "/e/mem.7z",
             "provenance_warnings": ["w"], "examiner_modifications": {"a": 1}}  # fmt: skip
-    signed = json.loads(signed_text(item, "finding"))
+    signed = json.loads(signed_text(item, "finding", view=2))
     assert {"provenance", "source_evidence", "provenance_warnings",
             "examiner_modifications"} <= set(signed)  # fmt: skip
-    assert signed_text(item, "finding") == signed_text(item, "finding", view=2)
+
+
+def test_view_3_signs_examiner_notes_and_is_the_default():
+    assert VIEW_EXCLUDES[3] == VIEW_EXCLUDES[2] - {"examiner_notes"}
+    item = {
+        **FINDING,
+        "provenance": "MCP",
+        "examiner_notes": [{"note": "confirmed via MFT", "by": "steve"}],
+    }
+    signed = json.loads(signed_text(item, "finding"))
+    assert "examiner_notes" in signed
+    assert signed_text(item, "finding") == signed_text(item, "finding", view=3)

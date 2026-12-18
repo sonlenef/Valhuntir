@@ -39,9 +39,12 @@ def start(carried: list[str] | None = None) -> None:
 
 
 def _add_line(line: str) -> None:
+    steps = _steps
+    if steps is None:
+        return
     line = line.rstrip()
-    if line.strip() and line not in _steps:
-        _steps.append(line)
+    if line.strip() and line not in steps:
+        steps.append(line)
 
 
 def add(text: str, file=None) -> None:
@@ -57,6 +60,15 @@ def steps() -> list[str]:
     return list(_steps or [])
 
 
+def _safe_err(text: str, *, flush: bool = False) -> None:
+    try:
+        print(text, file=sys.stderr, flush=flush)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stderr, "encoding", None) or "ascii"
+        safe = text.encode(enc, errors="replace").decode(enc, errors="replace")
+        print(safe, file=sys.stderr, flush=flush)
+
+
 def _frame(lines) -> None:
     # In one file (`> f 2>&1`) the block then follows all that was written
     # before it. Best effort: a closed or broken stdout must not lose the block.
@@ -66,10 +78,10 @@ def _frame(lines) -> None:
             out.flush()
         except (OSError, ValueError):
             pass
-    print(OPEN, file=sys.stderr)
+    _safe_err(OPEN)
     for line in lines:
-        print(f"  {line}", file=sys.stderr)
-    print(CLOSE, file=sys.stderr, flush=True)
+        _safe_err(f"  {line}")
+    _safe_err(CLOSE, flush=True)
 
 
 def no_terminal_notice() -> None:

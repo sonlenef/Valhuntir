@@ -361,26 +361,33 @@ def _python_join(
     sift: str = SIFT,
     fail: tuple[str, str] | None = None,
 ):
-    """`vhir join --sift sift`, its POST a stand-in that answers `status` with
-    `body` (decoded as requests decodes it), or raises `fail` (the name of one
-    of requests' exceptions, and its text): as _vhir_join gives them."""
-    answer = types.SimpleNamespace(
-        status_code=status, json=lambda: json.loads(body), text=body
-    )
-    errors = types.SimpleNamespace(
-        SSLError=type("SSLError", (Exception,), {}),
-        ConnectionError=type("ConnectionError", (Exception,), {}),
-    )
+    """`vhir join --sift sift`, its POST a stand-in over stdlib urllib that
+    answers `status` with `body`, or raises `fail` (`SSLError` / `ConnectionError`):
+    as _vhir_join gives them."""
+    import ssl
+    import urllib.error
+    import urllib.request
+
     posted = []
 
-    def post(*a, **k):
-        posted.append(a)
+    def urlopen(req, **k):
+        posted.append(req)
         if fail:
-            raise getattr(errors, fail[0])(fail[1])
-        return answer
+            if fail[0] == "SSLError":
+                msg = fail[1]
+                cls = type(
+                    " _TestSSLError", (ssl.SSLError,), {"__str__": lambda _s: msg}
+                )
+                raise cls(msg)
+            raise ConnectionError(fail[1])
+        raw = body.encode("utf-8", "surrogateescape")
+        if status >= 400:
+            raise urllib.error.HTTPError(
+                getattr(req, "full_url", sift), status, "", {}, io.BytesIO(raw)
+            )
+        return io.BytesIO(raw)
 
-    requests = types.SimpleNamespace(post=post, exceptions=errors)
-    monkeypatch.setitem(sys.modules, "requests", requests)
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
     return _vhir_join(tmp_path, monkeypatch, sift, posted)
 
 

@@ -31,6 +31,8 @@ EVENTS = {
 
 @pytest.fixture
 def case(tmp_path, monkeypatch):
+    from .signing import sign_approved
+
     case_dir = tmp_path / "INC-1"
     (case_dir / "audit").mkdir(parents=True)
     (case_dir / "CASE.yaml").write_text(
@@ -43,10 +45,16 @@ def case(tmp_path, monkeypatch):
     save_timeline(
         case_dir,
         [
-            {"id": tid, "status": "DRAFT", "timestamp": given, "description": "event"}
+            {
+                "id": tid,
+                "status": "APPROVED",
+                "timestamp": given,
+                "description": "event",
+            }
             for tid, (given, _) in EVENTS.items()
         ],
     )
+    sign_approved(case_dir)
     return case_dir
 
 

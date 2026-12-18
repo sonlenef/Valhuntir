@@ -1,7 +1,7 @@
 """Migrate cases from old examiners/ directory structure to flat layout.
 
 Usage:
-  vhir case migrate [--case-dir <path>] [--examiner <name>] [--import-all]
+  vhir case migrate [--case <id>] [--examiner <name>] [--import-all]
 
 Detects the old examiners/ subdirectory structure and flattens it:
 - Re-IDs findings: F-001 → F-alice-001
@@ -17,38 +17,50 @@ With --import-all: re-IDs and merges all other examiners' data too.
 from __future__ import annotations
 
 import json
-import os
 import re
 import shutil
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import yaml
 
 from vhir_cli import ledger
+from vhir_cli._platform import is_reparse_or_symlink
+from vhir_cli.atomic_io import append_jsonl_line
 from vhir_cli.case_io import (
+    CaseError,
     _atomic_write,
+    _protected_write,
+    _validate_examiner,
     case_id_of,
     get_case_dir,
     get_examiner,
 )
+from vhir_cli.identity import valid_name
 
 
 def cmd_migrate(args, identity: dict) -> None:
     """Migrate a case from examiners/ structure to flat layout."""
     case_dir = get_case_dir(getattr(args, "case", None))
-    examiner = getattr(args, "examiner", None) or get_examiner(case_dir)
+    raw_examiner = getattr(args, "examiner", None)
+    if raw_examiner is not None:
+        examiner = str(raw_examiner).strip()
+        try:
+            _validate_examiner(examiner)
+        except CaseError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
+    else:
+        examiner = get_examiner(case_dir)
     import_all = getattr(args, "import_all", False)
 
     examiners_root = case_dir / "examiners"
-    if not examiners_root.is_dir():
+    if not examiners_root.is_dir() or is_reparse_or_symlink(examiners_root):
         print("No examiners/ directory found. Case may already be in flat layout.")
         return
     case_id = case_id_of(case_dir)
     if _has_signed_lines(case_dir, case_id):
-        # migrate re-ids items and sets their examiner: signed decisions
-        # would no longer match the items they were made on
         print(
             f"Case {case_id} has signed decisions; migrate would change the items they "
             "were made on. Nothing was changed.",
@@ -57,11 +69,14 @@ def cmd_migrate(args, identity: dict) -> None:
         sys.exit(1)
 
     exam_dir = examiners_root / examiner
-    if not exam_dir.is_dir():
+    if not exam_dir.is_dir() or is_reparse_or_symlink(exam_dir):
         available = [
             d.name
             for d in examiners_root.iterdir()
-            if d.is_dir() and not d.name.startswith(".")
+            if d.is_dir()
+            and not is_reparse_or_symlink(d)
+            and not d.name.startswith(".")
+            and valid_name(d.name)
         ]
         print(f"Examiner directory not found: {exam_dir}", file=sys.stderr)
         if available:
@@ -75,7 +90,18 @@ def cmd_migrate(args, identity: dict) -> None:
     examiners_to_process = [examiner]
     if import_all:
         for d in sorted(examiners_root.iterdir()):
-            if d.is_dir() and not d.name.startswith(".") and d.name != examiner:
+            if (
+                d.is_dir()
+                and not is_reparse_or_symlink(d)
+                and not d.name.startswith(".")
+                and d.name != examiner
+            ):
+                if not valid_name(d.name):
+                    print(
+                        f"  WARNING: skipping invalid examiner directory name {d.name!r}",
+                        file=sys.stderr,
+                    )
+                    continue
                 examiners_to_process.append(d.name)
         print(f"Import all: merging {len(examiners_to_process)} examiner(s)")
 
@@ -86,17 +112,16 @@ def cmd_migrate(args, identity: dict) -> None:
     all_todos = []
     all_actions = []
     all_approvals = []
-    id_map = {}  # old_id -> new_id for cross-reference updates
+    id_map: dict[str, str] = {}
 
     for exam in examiners_to_process:
         edir = examiners_root / exam
         print(f"\n  Processing {exam}...")
 
-        # Findings
         findings_file = edir / "findings.json"
-        if findings_file.exists():
+        if findings_file.exists() and not is_reparse_or_symlink(findings_file):
             try:
-                findings = json.loads(findings_file.read_text())
+                findings = json.loads(findings_file.read_text(encoding="utf-8"))
             except (json.JSONDecodeError, OSError) as e:
                 print(
                     f"    WARNING: could not read {findings_file}: {e}", file=sys.stderr
@@ -106,21 +131,20 @@ def cmd_migrate(args, identity: dict) -> None:
                 old_id = f.get("id", "")
                 new_id = _re_id(old_id, "F", exam)
                 id_map[old_id] = new_id
-                id_map[f"{exam}/{old_id}"] = new_id  # Also map scoped form
+                id_map[f"{exam}/{old_id}"] = new_id
                 f["id"] = new_id
                 f["examiner"] = exam
                 f.setdefault(
                     "modified_at",
-                    f.get("staged", datetime.now(timezone.utc).isoformat()),
+                    f.get("staged", datetime.now(UTC).isoformat()),
                 )
                 all_findings.append(f)
             print(f"    Findings: {len(findings)} (re-IDed)")
 
-        # Timeline
         timeline_file = edir / "timeline.json"
-        if timeline_file.exists():
+        if timeline_file.exists() and not is_reparse_or_symlink(timeline_file):
             try:
-                timeline = json.loads(timeline_file.read_text())
+                timeline = json.loads(timeline_file.read_text(encoding="utf-8"))
             except (json.JSONDecodeError, OSError) as e:
                 print(
                     f"    WARNING: could not read {timeline_file}: {e}", file=sys.stderr
@@ -135,16 +159,15 @@ def cmd_migrate(args, identity: dict) -> None:
                 t["examiner"] = exam
                 t.setdefault(
                     "modified_at",
-                    t.get("staged", datetime.now(timezone.utc).isoformat()),
+                    t.get("staged", datetime.now(UTC).isoformat()),
                 )
                 all_timeline.append(t)
             print(f"    Timeline: {len(timeline)} (re-IDed)")
 
-        # TODOs
         todos_file = edir / "todos.json"
-        if todos_file.exists():
+        if todos_file.exists() and not is_reparse_or_symlink(todos_file):
             try:
-                todos = json.loads(todos_file.read_text())
+                todos = json.loads(todos_file.read_text(encoding="utf-8"))
             except (json.JSONDecodeError, OSError) as e:
                 print(f"    WARNING: could not read {todos_file}: {e}", file=sys.stderr)
                 todos = []
@@ -155,40 +178,35 @@ def cmd_migrate(args, identity: dict) -> None:
                 id_map[f"{exam}/{old_id}"] = new_id
                 t["todo_id"] = new_id
                 t["examiner"] = exam
-                # Update related_findings references
                 t["related_findings"] = [
                     id_map.get(r, r) for r in t.get("related_findings", [])
                 ]
                 all_todos.append(t)
             print(f"    TODOs: {len(todos)} (re-IDed)")
 
-        # Actions
         actions_file = edir / "actions.jsonl"
-        if actions_file.exists():
-            with open(actions_file, encoding="utf-8") as f:
-                for line in f:
+        if actions_file.exists() and not is_reparse_or_symlink(actions_file):
+            with open(actions_file, encoding="utf-8") as f_act:
+                for line in f_act:
                     line = line.strip()
                     if not line:
                         continue
                     try:
                         entry = json.loads(line)
-                        # Update finding references in action entries
                         _re_id_refs(entry, id_map)
                         all_actions.append(entry)
                     except json.JSONDecodeError:
                         pass
 
-        # Approvals
         approvals_file = edir / "approvals.jsonl"
-        if approvals_file.exists():
-            with open(approvals_file, encoding="utf-8") as f:
-                for line in f:
+        if approvals_file.exists() and not is_reparse_or_symlink(approvals_file):
+            with open(approvals_file, encoding="utf-8") as f_app:
+                for line in f_app:
                     line = line.strip()
                     if not line:
                         continue
                     try:
                         entry = json.loads(line)
-                        # Update item_id reference
                         old_ref = entry.get("item_id", "")
                         entry["item_id"] = id_map.get(old_ref, old_ref)
                         all_approvals.append(entry)
@@ -202,8 +220,6 @@ def cmd_migrate(args, identity: dict) -> None:
         ]
     for t in all_timeline:
         if "related_findings" in t:
-            # A bare ref names the event's own examiner's item. The bare key
-            # holds the last examiner's, so try the scoped key first.
             exam = t["examiner"]
             t["related_findings"] = [
                 id_map.get(f"{exam}/{r}", id_map.get(r, r))
@@ -212,16 +228,18 @@ def cmd_migrate(args, identity: dict) -> None:
     for entry in all_actions:
         _re_id_refs(entry, id_map)
 
-    # --- Phase 3: Write flat files to case root ---
+    # --- Phase 3 & 4: Write flat files to case root under one case_lock span ---
     print("\nWriting flat case directory...")
 
-    # Under the case lock, as every writer of the case files: check for
-    # existing flat files (don't overwrite), then write them
-    with ledger.case_lock(case_id):
+    try:
+        lock: ledger.CaseLock | None = ledger.case_lock(case_id).acquire()
+    except ledger.LockDirMissing:
+        lock = None
+    try:
         for fname in ("findings.json", "timeline.json", "todos.json"):
             existing = case_dir / fname
             if existing.exists():
-                data = json.loads(existing.read_text())
+                data = json.loads(existing.read_text(encoding="utf-8"))
                 if data:
                     print(
                         f"  WARNING: {fname} already has data at case root. Skipping migration.",
@@ -229,81 +247,85 @@ def cmd_migrate(args, identity: dict) -> None:
                     )
                     sys.exit(1)
 
-        _atomic_write(
+        _protected_write(
             case_dir / "findings.json", json.dumps(all_findings, indent=2, default=str)
         )
-        _atomic_write(
+        _protected_write(
             case_dir / "timeline.json", json.dumps(all_timeline, indent=2, default=str)
         )
         _atomic_write(
             case_dir / "todos.json", json.dumps(all_todos, indent=2, default=str)
         )
 
-    # Merge actions
-    if all_actions:
-        with open(case_dir / "actions.jsonl", "a", encoding="utf-8") as f:
-            for entry in all_actions:
-                f.write(json.dumps(entry, default=str) + "\n")
-            f.flush()
-            os.fsync(f.fileno())
+        for entry in all_actions:
+            append_jsonl_line(
+                case_dir / "actions.jsonl",
+                json.dumps(entry, default=str),
+                mode=0o644,
+            )
 
-    # Merge approvals
-    if all_approvals:
-        with open(case_dir / "approvals.jsonl", "a", encoding="utf-8") as f:
-            for entry in all_approvals:
-                f.write(json.dumps(entry, default=str) + "\n")
-            f.flush()
-            os.fsync(f.fileno())
+        for entry in all_approvals:
+            append_jsonl_line(
+                case_dir / "approvals.jsonl",
+                json.dumps(entry, default=str),
+                mode=0o644,
+            )
 
-    # Merge audit directories
-    (case_dir / "audit").mkdir(exist_ok=True)
-    for exam in examiners_to_process:
-        audit_dir = examiners_root / exam / "audit"
-        if audit_dir.is_dir():
-            for jsonl_file in audit_dir.glob("*.jsonl"):
-                dest = case_dir / "audit" / jsonl_file.name
-                if dest.exists():
-                    # Append
-                    with open(dest, "a", encoding="utf-8") as f:
-                        f.write(jsonl_file.read_text())
-                else:
-                    shutil.copy2(jsonl_file, dest)
+        (case_dir / "audit").mkdir(exist_ok=True)
+        for exam in examiners_to_process:
+            audit_dir = examiners_root / exam / "audit"
+            if audit_dir.is_dir() and not is_reparse_or_symlink(audit_dir):
+                for jsonl_file in sorted(audit_dir.glob("*.jsonl")):
+                    if is_reparse_or_symlink(jsonl_file) or not jsonl_file.is_file():
+                        continue
+                    dest = case_dir / "audit" / jsonl_file.name
+                    if dest.exists():
+                        for ln in jsonl_file.read_text(encoding="utf-8").splitlines():
+                            if ln.strip():
+                                append_jsonl_line(dest, ln, mode=0o644)
+                    else:
+                        shutil.copy2(jsonl_file, dest)
 
-    # Copy evidence.json if it exists (merge from primary examiner)
-    evidence_file = examiners_root / examiner / "evidence.json"
-    if evidence_file.exists() and not (case_dir / "evidence.json").exists():
-        shutil.copy2(evidence_file, case_dir / "evidence.json")
+        evidence_file = examiners_root / examiner / "evidence.json"
+        if (
+            evidence_file.exists()
+            and not is_reparse_or_symlink(evidence_file)
+            and not (case_dir / "evidence.json").exists()
+        ):
+            shutil.copy2(evidence_file, case_dir / "evidence.json")
 
-    # Copy evidence_access.jsonl
-    access_file = examiners_root / examiner / "evidence_access.jsonl"
-    if access_file.exists():
-        with open(case_dir / "evidence_access.jsonl", "a", encoding="utf-8") as f:
-            f.write(access_file.read_text())
+        access_file = examiners_root / examiner / "evidence_access.jsonl"
+        if access_file.exists() and not is_reparse_or_symlink(access_file):
+            for ln in access_file.read_text(encoding="utf-8").splitlines():
+                if ln.strip():
+                    append_jsonl_line(
+                        case_dir / "evidence_access.jsonl", ln, mode=0o644
+                    )
 
-    # --- Phase 4: Update CASE.yaml ---
-    meta_file = case_dir / "CASE.yaml"
-    if meta_file.exists():
-        meta = yaml.safe_load(meta_file.read_text()) or {}
-        # Remove old multi-examiner fields
-        meta.pop("mode", None)
-        meta.pop("team", None)
-        meta.pop("created_by", None)
-        meta["migrated_at"] = datetime.now(timezone.utc).isoformat()
-        _atomic_write(meta_file, yaml.dump(meta, default_flow_style=False))
+        meta_file = case_dir / "CASE.yaml"
+        if meta_file.exists():
+            meta = yaml.safe_load(meta_file.read_text(encoding="utf-8")) or {}
+            meta.pop("mode", None)
+            meta.pop("team", None)
+            meta.pop("created_by", None)
+            meta["migrated_at"] = datetime.now(UTC).isoformat()
+            _atomic_write(meta_file, yaml.dump(meta, default_flow_style=False))
 
-    # Create extractions dir if missing (renamed from extracted)
-    (case_dir / "extractions").mkdir(exist_ok=True)
+        (case_dir / "extractions").mkdir(exist_ok=True)
 
-    # --- Phase 5: Backup old structure ---
-    backup_dir = case_dir / "examiners.bak"
-    if backup_dir.exists():
-        print(
-            f"  WARNING: {backup_dir} already exists. Not overwriting backup.",
-            file=sys.stderr,
-        )
-    else:
-        examiners_root.rename(backup_dir)
-        print("  Backed up examiners/ → examiners.bak/")
+        # --- Phase 5: Backup old structure ---
+        backup_dir = case_dir / "examiners.bak"
+        if backup_dir.exists():
+            print(
+                f"  WARNING: {backup_dir} already exists. Not overwriting backup.",
+                file=sys.stderr,
+            )
+        else:
+            examiners_root.rename(backup_dir)
+            print("  Backed up examiners/ → examiners.bak/")
+    finally:
+        if lock is not None:
+            lock.release()
 
     # --- Summary ---
     print("\nMigration complete:")

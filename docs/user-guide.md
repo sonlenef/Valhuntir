@@ -162,9 +162,9 @@ opensearch-ingest accesslog /path/to/apache/access.log --hostname WEB01 --case i
 
 Or ask the LLM to ingest evidence — it uses the ingest tools on opensearch-mcp. Just tell it what evidence to ingest and from which host.
 
-### 15 Parsers
+### 16 Parsers
 
-15 parser modules handle the forensic evidence spectrum. The table below groups related parsers — W3C covers IIS, HTTPERR, and Windows Firewall as separate parse paths; Prefetch and SRUM each have their own module.
+16 parser modules handle the forensic evidence spectrum. The table below groups related parsers — W3C covers IIS, HTTPERR, and Windows Firewall as separate parse paths; Prefetch and SRUM each have their own module, and Plaso parses `log2timeline` supertimelines.
 
 | Parser | Artifacts | Source |
 |--------|-----------|--------|
@@ -180,7 +180,8 @@ Or ask the LLM to ingest evidence — it uses the ingest tools on opensearch-mcp
 | WER | Windows Error Reporting | Crash report parser |
 | SSH | OpenSSH auth logs | Regex with timezone handling |
 | Transcripts | PowerShell transcripts | Header + command extraction |
-| Prefetch/SRUM | Execution + network usage | Plaso or wintools |
+| Prefetch/SRUM | Execution + network usage | wintools or Plaso fallback |
+| Plaso | Super timelines (`log2timeline` / `psort` exports) | Plaso parser |
 
 Every parser produces deterministic content-based document IDs (re-ingest = zero duplicates), full provenance (`host.name`, `vhir.source_file`, `vhir.ingest_audit_id`, `vhir.parse_method`, `pipeline_version`), and proper `@timestamp` with timezone handling.
 
@@ -188,7 +189,7 @@ Evtx records are ECS-aligned: the record header gives `event.provider`, `event.a
 
 ### Hayabusa Auto-Detection
 
-After EVTX ingest, opensearch-mcp checks if Hayabusa is installed and automatically runs it against the event logs. Hayabusa applies its own rule set, which comes with the Hayabusa install, not with Valhuntir: about 4,900 rule files in the Hayabusa rules folder on a SIFT install (measured with Hayabusa v3.9.0). It indexes the alerts into `case-*-hayabusa-*` indices. Ask the LLM to list detections or search for critical/high alerts.
+After EVTX ingest, opensearch-mcp checks if Hayabusa is installed and automatically runs it against the event logs. Hayabusa applies its own rule set, which comes with the Hayabusa install (`vhir setup hayabusa`), not with Valhuntir: over 4,900 rule files in the Hayabusa rules folder (compatible with Hayabusa v4.5.2). It indexes the alerts into `case-*-hayabusa-*` indices. Ask the LLM to list detections or search for critical/high alerts.
 
 ### Querying Indexed Evidence
 
@@ -209,7 +210,7 @@ Two post-ingest enrichment pipelines add context without consuming LLM tokens:
 
 **Triage baseline** (`idx_enrich_triage`): Checks indexed filenames and services against the Windows baseline database (via windows-triage-mcp). Stamps documents with `triage.verdict` (EXPECTED, SUSPICIOUS, UNKNOWN, EXPECTED_LOLBIN). Includes 14 registry persistence detection rules (IFEO, Winlogon, LSA, Print Monitors, etc.) that run as direct OpenSearch queries.
 
-**Threat intelligence** (`idx_enrich_intel`): Extracts unique external IPs, hashes, and domains from indexed data, looks them up in OpenCTI, and stamps matching documents with `threat_intel.verdict` and confidence. 200 unique IOCs checked in ~10 seconds vs. 100K inline lookups that would take 83 minutes.
+**Threat intelligence** (`idx_enrich_intel`): Extracts unique external IPs, hashes, and domains from indexed data, queries configured threat-intelligence platforms (OpenCTI, MISP) via `lookup_ioc`, and stamps matching documents with `threat_intel.iocs` outcomes (`MATCH`, `NO_MATCH`, `UNAVAILABLE`) and raw platform records without computing an automated verdict. 200 unique IOCs checked in ~10 seconds vs. 100K inline lookups that would take 83 minutes.
 
 Both enrichments are programmatic — zero LLM tokens consumed. After enrichment, ask the LLM to search for suspicious or malicious verdicts, or aggregate by triage verdict to see the distribution.
 
@@ -589,7 +590,7 @@ vhir audit log --tool run_command    # Filter by tool
 vhir audit summary                   # Counts per MCP and tool
 ```
 
-When Claude Code is the LLM client, a PostToolUse hook also records each Bash command to `audit/claude-code.jsonl` while a case is active (with no active case, it records nothing).
+When Claude Code or Codex is the LLM client, a PostToolUse hook also records each shell command to `audit/claude-code.jsonl` while a case is active (with no active case, it records calls to `~/.vhir/logs/no-case-audit.jsonl` and `vhir` displays a warning banner showing how many calls went there since the last case activation).
 
 The LLM can also write to the audit trail:
 - `log_reasoning()` — record analytical decisions at decision points (no approval needed)

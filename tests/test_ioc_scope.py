@@ -230,10 +230,34 @@ def test_an_address_record_with_no_named_type_is_tiered(t):
     assert scoped.routable == {"Unknown": ["not-an-address"]}
 
 
-def test_unparseable_address_value_stays_listed_as_is():
-    scoped = scope_iocs({"IPv4": ["10.0.0.1/8", "not-an-ip"]})
-    assert scoped.routable["IPv4"] == ["10.0.0.1/8", "not-an-ip"]
-    assert scoped.non_routable == {}
+def test_cidr_and_unparseable_address_values_are_kept_out_of_routable_blocklist():
+    scoped = scope_iocs({"IPv4": ["10.0.0.1/8", "185.220.101.0/24", "not-an-ip"]})
+    assert scoped.routable == {"IPv4": ["185.220.101.0/24"]}
+    assert scoped.non_routable == {
+        "IPv4": [("10.0.0.1/8", PRIVATE), ("not-an-ip", NOT_AN_ADDRESS)]
+    }
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("10.0.0.0/8", PRIVATE),
+        ("192.168.1.0/24", PRIVATE),
+        ("185.220.101.0/24", ROUTABLE),
+        ("[::1]:8080", LOOPBACK),
+        ("[fe80::1%eth0]:445", LINK_LOCAL),
+        ("[::ffff:10.0.0.1]:445", PRIVATE),
+        ("64:ff9b::10.0.0.1", PRIVATE),
+        ("64:ff9b::127.0.0.1", LOOPBACK),
+        ("64:ff9b::/96", "translation"),
+        ("012.0.0.1", PRIVATE),
+        ("0x0a000001", PRIVATE),
+        ("167772161", PRIVATE),
+        ("10(.)0(.)0(.)1", PRIVATE),
+    ],
+)
+def test_cidr_bracketed_ipv6_nat64_and_alt_ipv4_classifications(value, expected):
+    assert classify_address(value) == expected
 
 
 def test_text_only_group_tiers_only_what_parses_as_an_address():

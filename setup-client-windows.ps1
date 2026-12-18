@@ -27,9 +27,20 @@
 param(
     [string]$Sift,
     [string]$Code,
+    [string]$Client,
+    [string]$Examiner,
+    [string]$CaCert,
+    [Alias("CertSha256")]
+    [string]$GatewayCertSha256 = $env:VHIR_GATEWAY_CERT_SHA256,
+    [Alias("y")]
+    [switch]$Yes,
+    [switch]$Insecure,
     [switch]$Uninstall,
     [switch]$Help
 )
+
+$ErrorActionPreference = "Stop"
+$siftMcpTag = "v0.6.6.3"
 
 # =============================================================================
 # Helpers
@@ -153,6 +164,9 @@ function Set-UserFile {
         return $false
     }
     $new = [IO.File]::ReadAllBytes($tmp)
+    if ($new.Length -ge 3 -and $new[0] -eq 0xEF -and $new[1] -eq 0xBB -and $new[2] -eq 0xBF) {
+        if ($new.Length -eq 3) { $new = [byte[]]@() } else { $new = $new[3..($new.Length - 1)] }
+    }
     Remove-Item -LiteralPath $tmp -Force
     if ((Test-Path -LiteralPath $Path) -and
         (($new -join ',') -ne ([IO.File]::ReadAllBytes($Path) -join ','))) {
@@ -173,6 +187,7 @@ function Set-UserFile {
 
 function Prompt-YN {
     param([string]$Msg, [bool]$Default = $true)
+    if ($Yes) { return $Default }
     if ($Default) { $suffix = "[Y/n]" } else { $suffix = "[y/N]" }
     $answer = Read-Host "$Msg $suffix"
     if ([string]::IsNullOrWhiteSpace($answer)) { return $Default }
@@ -183,26 +198,117 @@ function Prompt-YN-Strict {
     param([string]$Msg)
     while ($true) {
         $answer = Read-Host "$Msg [y/n]"
+        if ($null -eq $answer) { return $false }
         if ($answer.Trim().ToLower() -eq "y") { return $true }
         if ($answer.Trim().ToLower() -eq "n") { return $false }
         Write-Host "    Please enter y or n."
     }
 }
 
+$siftAssetSha256 = @{
+    "AGENTS.md" = "3a0caf249ddaa7f5d4b942801fc518a8cf390e7d52f2ac052f92c55af3d16845"
+    "agents/finding-skeptic/claude.md" = "55da873bbfa0158093d8fc0ba0430aebd44a74e06909532d851da0e8fbeac344"
+    "agents/finding-skeptic/codex.toml" = "ab430ff1e08fdf7c861f98ce4ca03e6c6607fc8fa268c076e2eba33fb716814e"
+    "claude-code/full/CLAUDE.md" = "3ff03303d6530bb5bc3040e8e09d3276e98360e7e265c33b339f172d3be16bba"
+    "claude-code/full/FORENSIC_DISCIPLINE.md" = "9ec70d451fd5c9baa8aca3d75db7556f199d9a35dcabeac05f15afedfce3a4e7"
+    "claude-code/full/commands/welcome.md" = "3c05223b9858139b350d079080a1f9db784b95e09fb66ece3327f7597b1a0cc3"
+    "claude-code/full/hooks/case-dir-check.sh" = "c584e49679cee2ddaeedfc2b3a4d8b63025cf87dabd98a79d1a5f907e75e2c92"
+    "claude-code/shared/FORENSIC_TOOLS.md" = "fb660a592d719b58d7b1a2e8b1bf304f1e8dfd49b6a0aabb87f367741b1d62b1"
+    "claude-code/shared/hooks/case-data-guard.sh" = "6189be85b6808ac09edafcc97abb6fb9dab9ff62e12a45200152c41524a65d06"
+    "claude-code/shared/hooks/codex-skeptic-tools.sh" = "d84ad5ef7bfbb09e6e3a3faa825fcaa952e7701c814bc9790a615e178e0c1d05"
+    "claude-code/shared/hooks/codex-stdin-capture.sh" = "7e5cb1df244449eb9f3eebd94077d1a2d07a357c4fbe30349ae669dcc3c971eb"
+    "claude-code/shared/hooks/forensic-audit.sh" = "06dca3411e963eb8457c89e0634421f2670a8b2b2ce23d1a9092412ce0f17624"
+    "claude-code/shared/hooks/mcp-route.py" = "4c630c8b06d27bc6a3c8f63ebc120f8369f2f74a5e20bd64d89375cfd4b34f90"
+    "claude-code/shared/hooks/mcp-routes.tsv" = "48ee1b8b20e182fda2cb65fcfc462b2933c23a1a84c14d1aaa330ffb121a9fbc"
+    "codex/OVERLAY.md" = "51ffe2f80b014dcecdbc47b8f3866fe47f63bed2edbde71396835bcce7fda711"
+    "codex/REMOTE.md" = "db53fc4982ecc1a3f39cbe9afd5f8f2248922437ba9da8d377f2b342fca3ca12"
+    "codex/requirements.toml" = "06181c639ba07f8aad30afd33fa3de754ee0afff183e647b5e7476924bcd0add"
+    "skills/MANIFEST" = "ead17bac86b8dce4398051c8eecaacf59ca8170ebcd72153eaeddbd6c6fb9052"
+    "skills/README.md" = "7ac21610846184fc6ef3d4959c8ebb2ad8181f87f083eba8c45c3848f8b2ce00"
+    "skills/finding-skeptic/SKILL.md" = "a227d01d6a4f11075b904863e7707563714036607dcc2445bad8b2c684de3319"
+    "skills/vhir-ingest/SKILL.md" = "60ca4fd6d83770efb94d8e9cdcb7285efd24686a6ce96f516a1c5d3ecd96e01e"
+    "skills/vhir-malware-escalation/SKILL.md" = "461bd47ef6acb0a8d0e3571f9aeaffe4fcc5c161c190da91ca57ca649fdb7a34"
+    "skills/vhir-playbooks/SKILL.md" = "50ff5187b77b7913b5ab0887fefe5dfe6e03411687b93d749b7d070d050fb841"
+    "skills/vhir-playbooks/references/credential_access.md" = "f17ff6f57added06badfa7d8c73232b7306eb4378d18097feb05b1a416b4ca30"
+    "skills/vhir-playbooks/references/data_staging.md" = "0db9222d5d22fbbc08aaab780977184d9d32314463106bb0ea8c8975a7084df1"
+    "skills/vhir-playbooks/references/dns_anomaly.md" = "4d2087273429b81eab513d470b8857ede47bed182786835f6eca5edd01f84018"
+    "skills/vhir-playbooks/references/email_compromise.md" = "b658515ac4a95be97266b3cb14dd91c005d702325a2427103a097a1880ff274b"
+    "skills/vhir-playbooks/references/log_tampering.md" = "e52154ce9c96777d9d7f3f8379549692d82a42d95e905221ce3118d5b95fed3f"
+    "skills/vhir-playbooks/references/malware_analysis.md" = "1ab56571eaea6e56f0207f4665d65a8a17de008c5b11c5a0757095626b70ee35"
+    "skills/vhir-playbooks/references/powershell_anomaly.md" = "0ffd84c2d954f3b9d88532018a82db12a3f42feeca6f59ddbf2c7ac7a723d506"
+    "skills/vhir-playbooks/references/remote_access.md" = "8cbdffb480f4c5779bbd0ae41d0eadb66daca4bc5094cc46bafc03c3283a21f0"
+    "skills/vhir-playbooks/references/suspicious_autorun.md" = "a89616a8a0c09444547b7054e9ff54cc17971df5b7a41c2f3e011a02755280bc"
+    "skills/vhir-playbooks/references/suspicious_connection.md" = "00edb2ef0e822726ec4659ef76a0dbf5638684eeedd56406407e8d790e1bc058"
+    "skills/vhir-playbooks/references/suspicious_execution.md" = "41eaca8a5955d08ae2ce6b1cd23f68c2f8aefb960c382e0466876316df1c5393"
+    "skills/vhir-playbooks/references/timestomping.md" = "8fc234e6d657113611431b4baa063fe030fbc2c7909132176e7551876e613fea"
+    "skills/vhir-playbooks/references/unusual_logon.md" = "ff135383bd3dfc9e777d0c561c6cd669c5603a999ac78803c979f3d77f981ead"
+    "skills/vhir-playbooks/references/usb_activity.md" = "49f6c9683e5d58c14b6cace9aae9bab1a4642e8e21a3db6feccefad912745bf2"
+    "skills/vhir-report-writing/SKILL.md" = "b025e859845e90da13177589d0da042a14fdc0a9c052c0bf6c30e20f639b3c73"
+    "skills/vhir-start-case/SKILL.md" = "7ea51be5a167d47dc20cf4ad2a0aa43fb44df4e965af63ebc06a0351dfd4d17d"
+    "skills/vhir-tool-reference/SKILL.md" = "65369cbfe2270a784791fd751cebabcae6a161aeaf6fc3ce8a6787f5d969182c"
+    "skills/vhir-welcome/SKILL.md" = "6871f59659b938b6d4634848092cd362c68e8b3fe84a90c3bdac12b1b08e1307"
+}
+
+function Get-SiftAssetSha256 {
+    param([string]$Rel)
+    return $siftAssetSha256[$Rel]
+}
+
+function Invoke-VerifiedSiftFetch {
+    param([string]$Rel, [string]$OutFile, [switch]$NormalizeLf)
+    $expected = Get-SiftAssetSha256 $Rel
+    if (-not $expected) {
+        Write-Warn "Refused unpinned asset: $Rel"
+        return $null
+    }
+    $tag = if ($siftMcpTag) { $siftMcpTag } else { "v0.6.6.3" }
+    $uri = "$githubRaw/sift-mcp/$tag/$Rel"
+    $resp = Invoke-WebRequest -Uri $uri -UseBasicParsing -TimeoutSec 30
+    $raw = $resp.Content
+    if ($raw -is [string]) {
+        $bytes = ([System.Text.UTF8Encoding]::new($false)).GetBytes($raw)
+    } else {
+        $bytes = [byte[]]$raw
+    }
+    if ($expected -ne "SKIP") {
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $got = ([System.BitConverter]::ToString($sha.ComputeHash($bytes))).Replace("-", "").ToLowerInvariant()
+        } finally {
+            $sha.Dispose()
+        }
+        if ($got -cne $expected.ToLowerInvariant()) {
+            throw "SHA-256 mismatch for $Rel (expected $expected, got $got)"
+        }
+    }
+    $text = [System.Text.Encoding]::UTF8.GetString($bytes)
+    if ($NormalizeLf) { $text = $text -replace "`r`n", "`n" }
+    if ($OutFile) {
+        $parent = Split-Path $OutFile -Parent
+        if ($parent) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
+        if ($NormalizeLf) {
+            [IO.File]::WriteAllText($OutFile, $text, ([System.Text.UTF8Encoding]::new($false)))
+        } else {
+            [IO.File]::WriteAllBytes($OutFile, $bytes)
+        }
+    }
+    return $text
+}
+
 # Fetch every skill file skills/MANIFEST lists into $Dest. Each file is fetched
-# and replaced: an edit to a vhir skill is lost on re-run. Counts failures in
+# and verified against its pinned SHA-256 digest. Counts failures in
 # $script:errors.
 function Fetch-Skills {
     param([string]$Dest)
     Write-Info "Fetching skills..."
     try {
-        $manifest = (Invoke-WebRequest -Uri "$githubRaw/sift-mcp/main/skills/MANIFEST" -UseBasicParsing).Content
+        $manifest = Invoke-VerifiedSiftFetch -Rel "skills/MANIFEST"
+        if ($null -eq $manifest) { throw "unpinned" }
     } catch {
         Write-Warn "Could not fetch the skills list"
         $script:errors++
         return
     }
-    if ($manifest -is [byte[]]) { $manifest = [System.Text.Encoding]::UTF8.GetString($manifest) }
     $fetched = 0
     foreach ($rel in ($manifest -split "`r?`n")) {
         if (-not $rel -or $rel.StartsWith("#")) { continue }
@@ -211,10 +317,11 @@ function Fetch-Skills {
             $script:errors++
             continue
         }
-        $target = Join-Path $Dest ($rel -replace '/', '\')
-        New-Item -ItemType Directory -Force -Path (Split-Path $target -Parent) | Out-Null
+        $sep = [IO.Path]::DirectorySeparatorChar
+        $target = Join-Path $Dest ($rel -replace '/', $sep)
         try {
-            Invoke-WebRequest -Uri "$githubRaw/sift-mcp/main/skills/$rel" -OutFile $target -UseBasicParsing
+            $okText = Invoke-VerifiedSiftFetch -Rel "skills/$rel" -OutFile $target
+            if ($null -eq $okText) { throw "unpinned" }
             $fetched++
         } catch {
             Write-Warn "Could not fetch skills/$rel"
@@ -237,13 +344,19 @@ Write-Host "============================================================" -Foreg
 Write-Host ""
 
 if ($Help) {
-    Write-Host "Usage: .\setup-client-windows.ps1 -Sift URL -Code CODE"
+    Write-Host "Usage: .\setup-client-windows.ps1 -Sift URL -Code CODE [OPTIONS]"
     Write-Host ""
     Write-Host "Parameters:"
-    Write-Host "  -Sift URL     Gateway URL (required)"
-    Write-Host "  -Code CODE    Join code (required)"
-    Write-Host "  -Uninstall    Remove Valhuntir workspace"
-    Write-Host "  -Help         Show this help"
+    Write-Host "  -Sift URL                 Gateway URL (required)"
+    Write-Host "  -Code CODE                Join code (required)"
+    Write-Host "  -Client CLIENT            LLM client (claude-code, codex, librechat)"
+    Write-Host "  -Examiner NAME            Examiner identity"
+    Write-Host "  -CaCert PATH              CA certificate PEM for TLS verification"
+    Write-Host "  -GatewayCertSha256 HEX    Gateway leaf certificate DER SHA-256 pin"
+    Write-Host "  -Insecure                 Skip TLS certificate verification"
+    Write-Host "  -Yes                      Non-interactive defaults"
+    Write-Host "  -Uninstall                Remove Valhuntir workspace"
+    Write-Host "  -Help                     Show this help"
     exit 0
 }
 
@@ -279,6 +392,15 @@ if ($Uninstall) {
         Write-Host ""
     }
 
+    if ($env:OS -eq "Windows_NT") {
+        foreach ($evName in @("VHIR_EXAMINER", "CODEX_CA_CERTIFICATE", "NODE_EXTRA_CA_CERTS")) {
+            $curEv = [Environment]::GetEnvironmentVariable($evName, "User")
+            if ($curEv -and ($evName -eq "VHIR_EXAMINER" -or $curEv -like "*.vhir*")) {
+                [Environment]::SetEnvironmentVariable($evName, $null, "User")
+            }
+        }
+    }
+
     if (-not (Test-Path $deployDir)) {
         Write-Info "No Valhuntir workspace found at $deployDir."
         exit 0
@@ -298,20 +420,24 @@ if ($Uninstall) {
         $configYaml = Join-Path $HOME (Join-Path ".vhir" "config.yaml")  # 5.1: two paths
         if (Test-Path $configYaml) { Remove-Item -Path $configYaml -Force }
         Write-Ok "Removed $deployDir"
-    } else {
+    } elseif (Prompt-YN-Strict "  Remove Valhuntir config files only (preserving cases/)?") {
         Write-Host ""
         Write-Host "  Removing config files only (preserving cases/)..."
         $claudeDir = Join-Path $deployDir ".claude"
         $mcpJson = Join-Path $deployDir ".mcp.json"
         if (Test-Path $claudeDir) { Remove-Item -Path $claudeDir -Recurse -Force }
         if (Test-Path $mcpJson) { Remove-Item -Path $mcpJson -Force }
-        foreach ($f in @("CLAUDE.md", "AGENTS.md", "FORENSIC_DISCIPLINE.md", "TOOL_REFERENCE.md")) {
+        foreach ($f in @("CLAUDE.md", "AGENTS.md", "FORENSIC_DISCIPLINE.md", "TOOL_REFERENCE.md", "librechat_mcp.yaml", "vhir-mcp-config.json")) {
             $fp = Join-Path $deployDir $f
             if (Test-Path $fp) { Remove-Item -Path $fp -Force }
         }
         $configYaml = Join-Path $HOME (Join-Path ".vhir" "config.yaml")  # 5.1: two paths
-        if (Test-Path $configYaml) { Remove-Item -Path $configYaml -Force }
+        if ((Test-Path $configYaml) -and (Prompt-YN-Strict "  Remove $configYaml?")) {
+            Remove-Item -Path $configYaml -Force
+        }
         Write-Ok "Config files removed. $casesDir preserved."
+    } else {
+        Write-Info "Skipped workspace removal."
     }
 
     Write-Host ""
@@ -322,6 +448,17 @@ if ($Uninstall) {
 # =============================================================================
 # Validate
 # =============================================================================
+
+if ($Client) {
+    if ($Client -eq "open-webui") {
+        Write-Err "Open WebUI is no longer supported as of 0.6.6.2. Supported clients: Claude Code, Codex and LibreChat."
+        exit 1
+    }
+    if ($Client -notin @("claude-code", "codex", "librechat")) {
+        Write-Err "Other / manual client setup is no longer supported as of 0.6.6.2. Supported clients: Claude Code, Codex and LibreChat."
+        exit 1
+    }
+}
 
 if (-not $Sift) {
     Write-Err "Gateway URL is required: -Sift https://IP:4508"
@@ -340,6 +477,167 @@ if ($Sift -cne (Show-Text $Sift)) {
     exit 1
 }
 
+# Enforce TLS 1.2+ across PowerShell 5.1 and 7+
+try {
+    $proto = [Net.SecurityProtocolType]::Tls12
+    if ([Enum]::GetNames([Net.SecurityProtocolType]) -contains "Tls13") {
+        $proto = $proto -bor [Net.SecurityProtocolType]::Tls13
+    }
+    [Net.ServicePointManager]::SecurityProtocol = $proto
+} catch {}
+
+$caCertResolved = $null
+if ($CaCert) {
+    if (-not (Test-Path -LiteralPath $CaCert -PathType Leaf)) {
+        Write-Err "CA certificate file not found: $CaCert"
+        exit 1
+    }
+    $caCertResolved = (Resolve-Path -LiteralPath $CaCert).Path
+} else {
+    $defaultCa = Join-Path $HOME (Join-Path ".vhir" (Join-Path "tls" "ca-cert.pem"))
+    if (Test-Path -LiteralPath $defaultCa -PathType Leaf) {
+        $caCertResolved = $defaultCa
+    }
+}
+
+$normalizedPin = $null
+if ($GatewayCertSha256) {
+    $normalizedPin = (($GatewayCertSha256.Trim() -replace '^(?i)sha256:\s*', '') -replace ':', '').Trim().ToLowerInvariant()
+    if ($normalizedPin -notmatch '^[0-9a-f]{64}\z') {
+        Write-Err "Invalid -GatewayCertSha256 fingerprint (expected 64 hex characters): $GatewayCertSha256"
+        exit 1
+    }
+}
+
+# The gateway's certificate is checked on the join request's own connection
+# (a separate probe connection proves nothing about the next one). Compiled C#,
+# because a PowerShell scriptblock can't run as a .NET callback on a thread
+# pool thread (PowerShell 7's HttpClient).
+$script:VhirGatewayTlsSource = @'
+using System;
+using System.Net.Security;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+
+public static class VhirGatewayTls
+{
+    public static string Pin;
+    public static X509Certificate2Collection Anchors = new X509Certificate2Collection();
+    public static bool Insecure;
+    public static string Failure;
+
+    public static bool Check(X509Certificate cert, SslPolicyErrors errors)
+    {
+        if (Insecure) { return true; }
+        if (cert == null) { Failure = "the gateway presented no TLS certificate"; return false; }
+        byte[] der = cert.Export(X509ContentType.Cert);
+        string hex;
+        using (SHA256 sha = SHA256.Create())
+        {
+            hex = BitConverter.ToString(sha.ComputeHash(der)).Replace("-", "").ToLowerInvariant();
+        }
+        if (!String.IsNullOrEmpty(Pin))
+        {
+            if (String.Equals(hex, Pin, StringComparison.Ordinal)) { return true; }
+            Failure = "gateway TLS certificate SHA-256 mismatch (expected " + Pin + ", got " + hex + ")";
+            return false;
+        }
+        if (Anchors.Count > 0)
+        {
+            if ((errors & SslPolicyErrors.RemoteCertificateNameMismatch) != 0)
+            {
+                Failure = "gateway TLS certificate does not name this host";
+                return false;
+            }
+            X509Chain chain = new X509Chain();
+            chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+            chain.ChainPolicy.VerificationFlags = X509VerificationFlags.AllowUnknownCertificateAuthority;
+            chain.ChainPolicy.ExtraStore.AddRange(Anchors);
+            if (chain.Build(new X509Certificate2(der)) && chain.ChainElements.Count > 0)
+            {
+                string root = chain.ChainElements[chain.ChainElements.Count - 1].Certificate.Thumbprint;
+                foreach (X509Certificate2 anchor in Anchors)
+                {
+                    if (String.Equals(anchor.Thumbprint, root, StringComparison.OrdinalIgnoreCase)) { return true; }
+                }
+            }
+            Failure = "gateway TLS certificate is not signed by the given CA";
+            return false;
+        }
+        if (errors == SslPolicyErrors.None) { return true; }
+        Failure = "gateway TLS certificate is not trusted (" + errors + ")";
+        return false;
+    }
+
+    public static bool Legacy(object sender, X509Certificate cert, X509Chain chain, SslPolicyErrors errors)
+    {
+        return Check(cert, errors);
+    }
+
+    public static bool Http(object request, X509Certificate2 cert, X509Chain chain, SslPolicyErrors errors)
+    {
+        return Check(cert, errors);
+    }
+
+    public static RemoteCertificateValidationCallback LegacyCallback()
+    {
+        return new RemoteCertificateValidationCallback(Legacy);
+    }
+}
+'@
+
+function Initialize-GatewayTlsCheck {
+    param([string]$Pin, [string]$CaPemPath, [bool]$AllowAny)
+    if (-not ('VhirGatewayTls' -as [type])) {
+        Add-Type -TypeDefinition $script:VhirGatewayTlsSource -Language CSharp
+    }
+    [VhirGatewayTls]::Pin = $Pin
+    [VhirGatewayTls]::Insecure = $AllowAny
+    [VhirGatewayTls]::Failure = $null
+    [VhirGatewayTls]::Anchors.Clear()
+    if ($CaPemPath -and -not $Pin) {
+        $pemText = [IO.File]::ReadAllText($CaPemPath)
+        $found = [regex]::Matches($pemText, '-----BEGIN CERTIFICATE-----\s*([A-Za-z0-9+/=\r\n]+?)\s*-----END CERTIFICATE-----')
+        foreach ($m in $found) {
+            $caBytes = [Convert]::FromBase64String(($m.Groups[1].Value -replace '\s+', ''))
+            $caX509 = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2(,$caBytes)
+            [void][VhirGatewayTls]::Anchors.Add($caX509)
+        }
+        if ([VhirGatewayTls]::Anchors.Count -eq 0) { throw "Could not parse CA PEM at $CaPemPath" }
+    }
+}
+
+# POST the join over the checked connection: PowerShell 7 through HttpClient
+# with the callback (no proxy, no redirect, so the check covers the gateway
+# itself), PowerShell 5.1 through ServicePointManager with the same callback.
+function Invoke-CheckedJoin {
+    param([string]$Uri, [string]$JsonBody)
+    if ($PSVersionTable.PSVersion.Major -ge 6) {
+        $funcType = [Func[System.Net.Http.HttpRequestMessage, System.Security.Cryptography.X509Certificates.X509Certificate2, System.Security.Cryptography.X509Certificates.X509Chain, System.Net.Security.SslPolicyErrors, bool]]
+        $handler = New-Object System.Net.Http.HttpClientHandler
+        $handler.ServerCertificateCustomValidationCallback = [Delegate]::CreateDelegate($funcType, [VhirGatewayTls].GetMethod('Http'))
+        $handler.AllowAutoRedirect = $false
+        $handler.UseProxy = $false
+        $client = New-Object System.Net.Http.HttpClient($handler)
+        $client.Timeout = [TimeSpan]::FromSeconds(30)
+        try {
+            $content = New-Object System.Net.Http.StringContent($JsonBody, [System.Text.Encoding]::UTF8, "application/json")
+            $resp = $client.PostAsync($Uri, $content).GetAwaiter().GetResult()
+            $text = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+        } finally {
+            $client.Dispose()
+        }
+        if (-not $resp.IsSuccessStatusCode) {
+            $script:joinErrorText = $text
+            throw "The gateway answered HTTP $([int]$resp.StatusCode)"
+        }
+        return [pscustomobject]@{ Content = $text }
+    }
+    [System.Net.ServicePointManager]::ServerCertificateValidationCallback = [VhirGatewayTls]::LegacyCallback()
+    return Invoke-WebRequest -Uri $Uri -Method Post -ContentType "application/json" `
+        -Body $JsonBody -TimeoutSec 30 -UseBasicParsing -MaximumRedirection 0
+}
+
 # =============================================================================
 # Join Gateway
 # =============================================================================
@@ -352,7 +650,8 @@ if ($Code -notmatch '^[A-Za-z0-9_-]+$') {
 
 Write-Info "Joining gateway at $Sift..."
 
-$hostname = [System.Net.Dns]::GetHostName()
+$hostname = [System.Net.Dns]::GetHostName() -replace '[^A-Za-z0-9._-]', ''
+if (-not $hostname) { $hostname = "unknown" }
 $body = @{
     code = $Code
     machine_type = "examiner"
@@ -360,25 +659,31 @@ $body = @{
 } | ConvertTo-Json
 
 try {
-    # Allow self-signed certs
-    if ($PSVersionTable.PSVersion.Major -ge 6) {
-        $response = Invoke-WebRequest -Uri "$Sift/api/v1/setup/join" `
-            -Method Post -ContentType "application/json" -Body $body `
-            -SkipCertificateCheck -UseBasicParsing
+    $script:joinErrorText = $null
+    $useCustomVerified = $false
+    if ($Sift -like "https://*") {
+        if ($normalizedPin -or $caCertResolved) {
+            Initialize-GatewayTlsCheck -Pin $normalizedPin -CaPemPath $caCertResolved -AllowAny $false
+            $useCustomVerified = $true
+        } elseif ($Insecure) {
+            Write-Warn "TLS certificate verification disabled (-Insecure). Use -CaCert or -GatewayCertSha256 in production."
+            Initialize-GatewayTlsCheck -Pin $null -CaPemPath $null -AllowAny $true
+            $useCustomVerified = $true
+        }
+    }
+    if ($useCustomVerified) {
+        $response = Invoke-CheckedJoin -Uri "$Sift/api/v1/setup/join" -JsonBody $body
     } else {
-        # PowerShell 5.1: bypass cert validation
-        [System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
         $response = Invoke-WebRequest -Uri "$Sift/api/v1/setup/join" `
             -Method Post -ContentType "application/json" -Body $body `
-            -UseBasicParsing
+            -TimeoutSec 30 -UseBasicParsing
     }
 } catch {
     $failure = $_
-    # Invoke-WebRequest throws at a 4xx or 5xx reply: a body that is a JSON object
-    # with an "error" is the gateway's refusal. PowerShell 7 keeps the body in the
-    # error's details; 5.1 there too, or in the WebException's response.
     $text = $null
-    if ($failure.ErrorDetails -and $failure.ErrorDetails.Message) {
+    if ($script:joinErrorText) {
+        $text = $script:joinErrorText
+    } elseif ($failure.ErrorDetails -and $failure.ErrorDetails.Message) {
         $text = $failure.ErrorDetails.Message
     } elseif ($failure.Exception -is [System.Net.WebException] -and $failure.Exception.Response) {
         try {
@@ -397,6 +702,12 @@ try {
     }
     Write-Err "Failed to connect to gateway at $Sift"
     Write-Host "  $(Show-Text $failure.Exception.Message)" -ForegroundColor Red  # escaped
+    if (('VhirGatewayTls' -as [type]) -and [VhirGatewayTls]::Failure) {
+        Write-Host "  TLS: $(Show-Text ([VhirGatewayTls]::Failure))" -ForegroundColor Red
+    }
+    if ($Sift -like "https://*" -and -not $normalizedPin -and -not $caCertResolved -and -not $Insecure) {
+        Write-Host "  For a self-signed SIFT gateway certificate, pass -CaCert PATH or -GatewayCertSha256 HEX."
+    }
     exit 1
 } finally {
     [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $null
@@ -420,29 +731,32 @@ if (-not $json.gateway_token) {
     exit 1
 }
 
-$gatewayToken = $json.gateway_token
+$gatewayToken = "$($json.gateway_token)"
+if ($gatewayToken -cnotmatch '^[A-Za-z0-9_.:-]{1,256}\z') {
+    Write-Err "Could not extract a valid gateway token from response"
+    exit 1
+}
 $gatewayUrl = $json.gateway_url
 if ($null -eq $gatewayUrl -or ($gatewayUrl -is [string] -and $gatewayUrl -eq '')) {
     $gatewayUrl = $Sift
 }
-# as the Linux and macOS installers, which can't decode a JSON escape: an address
-# the reply gives (decoded) with a "\" or '"', a control character, what isn't a
-# character, or U+FFFD (what ConvertFrom-Json gives for a lone surrogate) isn't
-# used, nor one that isn't a string (a number, say), and the joined one is
 $gatewayUnread = $gatewayUrl -isnot [string] -or $gatewayUrl -cmatch '[\\"]' -or $gatewayUrl.Contains([char]0xFFFD) -or $gatewayUrl -cne (Show-Text $gatewayUrl)
 if ($gatewayUnread -and ($gatewayUrl -isnot [string] -or $gatewayUrl -cne $Sift)) {
     Write-Warn "The gateway's join reply gives its address as $(Show-Text $gatewayUrl), which this installer can't read. Using $Sift, the address you joined through."
     $gatewayUrl = $Sift
 }
+# Joined over HTTPS, the reply's address is never taken at another scheme: plain
+# HTTP would carry the gateway token in clear (as vhir join refuses it)
+if ($gatewayUrl -ne $Sift -and $Sift -like 'https://*' -and $gatewayUrl -notlike 'https://*') {
+    Write-Warn "Refusing the gateway's downgraded address $(Show-Text $gatewayUrl) from its join reply (not https, as the address you joined through is). Using $Sift, the address you joined through."
+    $gatewayUrl = $Sift
+}
 if ($gatewayUrl -ne $Sift) {
     $answers = $false
-    try { $u = [Uri]$gatewayUrl; $t = New-Object Net.Sockets.TcpClient; $answers = $t.ConnectAsync($u.Host, $u.Port).Wait(5000); $t.Close() } catch {}
+    try { $u = [Uri]$gatewayUrl; $t = New-Object Net.Sockets.TcpClient; $answers = $t.ConnectAsync($u.DnsSafeHost, $u.Port).Wait(5000); $t.Close() } catch {}
     if (-not $answers) { Write-Warn "The gateway reports its address as $gatewayUrl, which doesn't answer from here. Using $Sift, the address you joined through."; $gatewayUrl = $Sift }
 }
 $backends = $json.backends
-# A backend's name as every writer takes it from the gateway: sift-gateway checks
-# none, and each it ships (forensic-mcp, threatintel-mcp, ...) is one. Any other
-# name is skipped, said once, escaped, and written into no config.
 $backends = @(foreach ($b in @($backends)) {
     if ($b -is [string] -and $b -cmatch '^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\z') {
         $b
@@ -454,7 +768,27 @@ $backends = @(foreach ($b in @($backends)) {
 
 Write-Ok "Joined gateway"
 
-# Store token
+# Examiner identity
+$defaultExaminer = ($env:USERNAME, $env:USER | Where-Object { $_ } | Select-Object -First 1)
+if (-not $defaultExaminer) { $defaultExaminer = "examiner" }
+$defaultExaminer = (($defaultExaminer.ToLowerInvariant() -replace '[^a-z0-9-]', '-').Substring(0, [Math]::Min(20, $defaultExaminer.Length))).Trim('-')
+if (-not $defaultExaminer) { $defaultExaminer = "examiner" }
+if (-not $Examiner) {
+    if ($Yes) {
+        $Examiner = $defaultExaminer
+    } else {
+        $ansEx = Read-Host "  Examiner identity [$defaultExaminer]"
+        $Examiner = if ([string]::IsNullOrWhiteSpace($ansEx)) { $defaultExaminer } else { $ansEx }
+    }
+}
+$Examiner = (($Examiner.ToLowerInvariant() -replace '[^a-z0-9-]', '-').Substring(0, [Math]::Min(20, $Examiner.Length))).Trim('-')
+if (-not $Examiner) { $Examiner = "examiner" }
+$env:VHIR_EXAMINER = $Examiner
+if ($env:OS -eq "Windows_NT") {
+    try { [Environment]::SetEnvironmentVariable("VHIR_EXAMINER", $Examiner, "User") } catch {}
+}
+
+# Store token (UTF-8 without BOM)
 $vhirDir = Join-Path $HOME ".vhir"
 if (-not (Test-Path $vhirDir)) {
     New-Item -ItemType Directory -Path $vhirDir -Force | Out-Null
@@ -468,10 +802,8 @@ try { Protect-OwnerOnly $configFile } catch {
     Write-Err "Could not make $configFile only yours: $($_.Exception.Message). The token was NOT saved."
     exit 1
 }
-@"
-gateway_url: "$gatewayUrlYaml"
-gateway_token: "$gatewayToken"
-"@ | Set-Content -LiteralPath $configFile -Encoding UTF8
+$cfgYamlText = "gateway_url: `"$gatewayUrlYaml`"`ngateway_token: `"$gatewayToken`"`nexaminer: `"$Examiner`"`n"
+[IO.File]::WriteAllText($configFile, $cfgYamlText, ([System.Text.UTF8Encoding]::new($false)))
 
 Write-Ok "Credentials saved to $configFile"
 
@@ -519,23 +851,25 @@ $mcpConfig = @{ mcpServers = $mcpServers }
 
 # ---- Client Choice ----
 
-Write-Host ""
-Write-Host "  Which LLM client?"
-Write-Host "  1. Claude Code"
-Write-Host "  2. Codex"
-Write-Host "  3. LibreChat"
-Write-Host ""
-Write-Host "  (Claude Desktop isn't offered: its commands aren't audited. Use Claude Code"
-Write-Host "  on the SIFT workstation, or Claude Code or Codex here.)"
-Write-Host ""
-$clientType = $null
-while (-not $clientType) {  # an unknown answer is asked again
-    $clientChoice = Read-Host "  Choose [1]"
-    if (-not $clientChoice) { $clientChoice = "1" }
-    $clientType = switch ($clientChoice) {
-        "1" { "claude-code" }
-        "2" { "codex" }
-        "3" { "librechat" }
+$clientType = if ($Client) { $Client } elseif ($Yes) { "claude-code" } else { $null }
+if (-not $clientType) {
+    Write-Host ""
+    Write-Host "  Which LLM client?"
+    Write-Host "  1. Claude Code"
+    Write-Host "  2. Codex"
+    Write-Host "  3. LibreChat"
+    Write-Host ""
+    Write-Host "  (Claude Desktop isn't offered: its commands aren't audited. Use Claude Code"
+    Write-Host "  on the SIFT workstation, or Claude Code or Codex here.)"
+    Write-Host ""
+    while (-not $clientType) {  # an unknown answer is asked again
+        $clientChoice = Read-Host "  Choose [1]"
+        if (-not $clientChoice) { $clientChoice = "1" }
+        $clientType = switch ($clientChoice) {
+            "1" { "claude-code" }
+            "2" { "codex" }
+            "3" { "librechat" }
+        }
     }
 }
 
@@ -927,7 +1261,8 @@ switch ($clientType) {
             Write-Warn "Could not make $configPath only yours: $($_.Exception.Message). NOT written."
             break
         }
-        $librechatConfig | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $configPath -Encoding UTF8
+        $lcOutText = $librechatConfig | ConvertTo-Json -Depth 5
+        [IO.File]::WriteAllText($configPath, "$lcOutText`n", ([System.Text.UTF8Encoding]::new($false)))
         Write-Ok "Written: $configPath (merge into librechat.yaml)"
     }
     default {
@@ -936,7 +1271,8 @@ switch ($clientType) {
             Write-Warn "Could not make $configPath only yours: $($_.Exception.Message). NOT written."
             break
         }
-        $mcpConfig | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $configPath -Encoding UTF8
+        $defOutText = $mcpConfig | ConvertTo-Json -Depth 5
+        [IO.File]::WriteAllText($configPath, "$defOutText`n", ([System.Text.UTF8Encoding]::new($false)))
         Write-Ok "Written: $configPath (reference config)"
         Write-Info "Configure your LLM client using the entries in this file."
     }
@@ -954,7 +1290,8 @@ if ($clientType -eq "codex") {
     New-Item -ItemType Directory -Force -Path (Join-Path $codexDir "agents") | Out-Null
     Fetch-Skills (Join-Path $HOME (Join-Path ".agents" "skills"))
     try {
-        Invoke-WebRequest -Uri "$githubRaw/sift-mcp/main/agents/finding-skeptic/codex.toml" -OutFile (Join-Path $codexDir (Join-Path "agents" "finding-skeptic.toml")) -UseBasicParsing
+        $okAgent = Invoke-VerifiedSiftFetch -Rel "agents/finding-skeptic/codex.toml" -OutFile (Join-Path $codexDir (Join-Path "agents" "finding-skeptic.toml"))
+        if ($null -eq $okAgent) { throw "unpinned" }
         Write-Ok "finding-skeptic agent"
     } catch {
         Write-Warn "Could not fetch the finding-skeptic agent"
@@ -963,8 +1300,8 @@ if ($clientType -eq "codex") {
     $parts = @()
     foreach ($part in @("AGENTS.md", "claude-code/full/FORENSIC_DISCIPLINE.md", "codex/OVERLAY.md", "codex/REMOTE.md")) {
         try {
-            $c = (Invoke-WebRequest -Uri "$githubRaw/sift-mcp/main/$part" -UseBasicParsing).Content
-            if ($c -is [byte[]]) { $c = [System.Text.Encoding]::UTF8.GetString($c) }
+            $c = Invoke-VerifiedSiftFetch -Rel $part
+            if ($null -eq $c) { throw "unpinned" }
             $parts += ($c -replace "`r`n", "`n").Trim()
         } catch {
             Write-Warn "Could not fetch $part"
@@ -1000,7 +1337,7 @@ if ($clientType -eq "codex") {
         }
         $text += "$nl[mcp_servers.zeltser-ir-writing]$nl" + 'url = "https://website-mcp.zeltser.com/mcp"' + $nl
         $text += "$nl[mcp_servers.microsoft-learn]$nl" + 'url = "https://learn.microsoft.com/api/mcp"' + $nl
-        $new = (New-Object System.Text.UTF8Encoding $false).GetBytes($text)  # no BOM
+        $new = ([System.Text.UTF8Encoding]::new($false)).GetBytes($text)  # no BOM
         $write = $true
         $there = Test-Path -LiteralPath $profilePath
         # the profile and its backup (Backup-UserFile -OwnerOnly) are only the user's
@@ -1040,11 +1377,19 @@ if ($clientType -eq "codex") {
     }
     # Codex trusts the gateway's self-signed CA only through its environment
     # (CODEX_CA_CERTIFICATE, else SSL_CERT_FILE): its profile can't name one.
-    if ($gatewayUrl -like "https://*" -and -not $env:CODEX_CA_CERTIFICATE -and $env:SSL_CERT_FILE) {
-        Write-Warn "SSL_CERT_FILE is set to $env:SSL_CERT_FILE, which Codex uses instead of the gateway's CA. Add the SIFT's ~/.vhir/tls/ca-cert.pem to that bundle, or Codex can't connect to the gateway."
-    } elseif ($gatewayUrl -like "https://*" -and -not $env:CODEX_CA_CERTIFICATE) {
-        Write-Warn "The gateway uses https. For Codex to connect, copy the SIFT's ~/.vhir/tls/ca-cert.pem to this machine, then run (with that copy's full path) and open a new terminal:"
-        Write-Host "    [Environment]::SetEnvironmentVariable('CODEX_CA_CERTIFICATE', 'C:\path\to\ca-cert.pem', 'User')"
+    if ($gatewayUrl -like "https://*") {
+        if ($caCertResolved -and -not $env:CODEX_CA_CERTIFICATE) {
+            $env:CODEX_CA_CERTIFICATE = $caCertResolved
+            if ($env:OS -eq "Windows_NT") {
+                try { [Environment]::SetEnvironmentVariable("CODEX_CA_CERTIFICATE", $caCertResolved, "User") } catch {}
+            }
+            Write-Ok "Set User CODEX_CA_CERTIFICATE to $caCertResolved"
+        } elseif (-not $env:CODEX_CA_CERTIFICATE -and $env:SSL_CERT_FILE) {
+            Write-Warn "SSL_CERT_FILE is set to $env:SSL_CERT_FILE, which Codex uses instead of the gateway's CA. Add the SIFT's ~/.vhir/tls/ca-cert.pem to that bundle, or Codex can't connect to the gateway."
+        } elseif (-not $env:CODEX_CA_CERTIFICATE) {
+            Write-Warn "The gateway uses https. For Codex to connect, copy the SIFT's ~/.vhir/tls/ca-cert.pem to this machine, then run (with that copy's full path) and open a new terminal:"
+            Write-Host "    [Environment]::SetEnvironmentVariable('CODEX_CA_CERTIFICATE', 'C:\path\to\ca-cert.pem', 'User')"
+        }
     }
     if ($errors -gt 0) {
         Write-Warn "$errors Codex file(s) could not be fetched. Re-run, or fetch them by hand."
@@ -1073,6 +1418,17 @@ $settingsObj = @{
                     @{
                         type = "command"
                         command = "cat << 'EOF'`n<forensic-rules>`nPLAN before 3+ steps | EVIDENCE for claims | APPROVAL before conclusions`nRECORD actions via forensic-mcp | NO DELETE without approval`n</forensic-rules>`nEOF"
+                    }
+                )
+            }
+        )
+        PreToolUse = @(
+            @{
+                matcher = "Bash"
+                hooks = @(
+                    @{
+                        type = "command"
+                        command = '"' + ((Join-Path (Split-Path $hookPath -Parent) "case-data-guard.sh").Replace('\', '/')) + '"'
                     }
                 )
             }
@@ -1150,8 +1506,19 @@ $settingsObj = @{
             "Edit(**/evidence.json)",
             "Edit(**/evidence-verified.json)",
             "Edit(**/evidence.json.lock)",
+            "Edit(**/iocs.json)",
+            "Edit(**/reports/**)",
+            "Edit(**/pending-reviews.json)",
+            "Edit(**/verification.jsonl)",
+            "Edit(**/ledger/**)",
             "Read(//var/lib/vhir/**)",
             "Edit(//var/lib/vhir/**)",
+            "Read(**/.vhir/gateway.yaml)",
+            "Read(~/.vhir/gateway.yaml)",
+            "Read(**/.vhir/config.yaml)",
+            "Read(~/.vhir/config.yaml)",
+            "Read(**/.mcp.json)",
+            "Read(~/.claude.json)",
             "Bash(vhir approve*)",
             "Bash(*vhir approve*)",
             "Bash(vhir reject*)",
@@ -1164,19 +1531,34 @@ $settingsObj = @{
             "Edit(**/.vhir/gateway.yaml)",
             "Edit(**/.vhir/config.yaml)",
             "Edit(**/.vhir/.password_lockout)",
-            "Edit(**/pending-reviews.json)",
+            "Edit(~/.claude/settings.json)",
+            "Edit(~/.claude/CLAUDE.md)",
+            "Edit(~/.claude/rules/**)",
+            "Edit(~/.vhir/hooks/**)",
+            "Edit(~/.vhir/active_case)",
+            "Edit(~/.vhir/gateway.yaml)",
+            "Edit(~/.vhir/config.yaml)",
+            "Edit(~/.vhir/.password_lockout)",
             "Edit(**/.claude/skills/**)",
             "Edit(**/.claude/agents/**)",
+            "Edit(~/.claude/skills/**)",
+            "Edit(~/.claude/agents/**)",
+            "Edit(/.claude/skills/**)",
+            "Edit(/.claude/agents/**)",
+            "Edit(~/.agents/**)",
+            "Edit(~/.codex/**)",
             "Edit(**/host-observations.jsonl)",
             "Edit(**/host-decisions.jsonl)",
             "Edit(**/host-ops.json)",
             "Edit(**/host-dictionary.yaml)",
-            "Edit(**/.vhir/case-paths.json)"
+            "Edit(**/.vhir/case-paths.json)",
+            "Edit(~/.vhir/case-paths.json)"
         )
     }
     sandbox = @{
         enabled = $true
-        allowUnsandboxedCommands = $false
+        allowUnsandboxedCommands = $true
+        failIfUnavailable = $false
         filesystem = @{
             denyWrite = @(
                 "~/.vhir/gateway.yaml",
@@ -1184,13 +1566,31 @@ $settingsObj = @{
                 "~/.vhir/active_case",
                 "~/.vhir/hooks",
                 "~/.vhir/.password_lockout",
-                "~/.vhir/.pin_lockout",
+                "~/.vhir/case-paths.json",
+                "/var/lib/vhir",
                 "~/.claude/settings.json",
                 "~/.claude/CLAUDE.md",
-                "~/.claude/rules"
+                "~/.claude/rules",
+                "~/.claude/skills",
+                "~/.claude/agents",
+                ".claude",
+                ".mcp.json",
+                "CLAUDE.md",
+                "AGENTS.md",
+                "FORENSIC_DISCIPLINE.md"
+            )
+            denyRead = @(
+                "/var/lib/vhir",
+                "~/.vhir/gateway.yaml",
+                "~/.vhir/config.yaml",
+                ".mcp.json",
+                "~/.claude.json"
             )
         }
     }
+}
+if ($gatewayUrl -like "https://*" -and $caCertResolved) {
+    $settingsObj["env"] = @{ NODE_EXTRA_CA_CERTS = $caCertResolved }
 }
 
 if (Test-Path $settingsPath) {
@@ -1291,6 +1691,14 @@ if (Test-Path $settingsPath) {
             Merge-Union $existing.sandbox $settingsObj.sandbox
         }
 
+        if ($settingsObj.ContainsKey("env")) {
+            if (-not $existing.PSObject.Properties["env"]) {
+                $existing | Add-Member -NotePropertyName env -NotePropertyValue $settingsObj.env
+            } elseif ($existing.env -and -not $existing.env.PSObject.Properties["NODE_EXTRA_CA_CERTS"]) {
+                $existing.env | Add-Member -NotePropertyName NODE_EXTRA_CA_CERTS -NotePropertyValue $settingsObj.env.NODE_EXTRA_CA_CERTS
+            }
+        }
+
         if (Set-UserFile $settingsPath ($existing | ConvertTo-Json -Depth 10)) {
             Write-Ok "settings.json (merged)"
         }
@@ -1301,7 +1709,8 @@ if (Test-Path $settingsPath) {
         }
     }
 } else {
-    $settingsObj | ConvertTo-Json -Depth 10 | Set-Content -Path $settingsPath -Encoding UTF8
+    $newSettingsText = $settingsObj | ConvertTo-Json -Depth 10
+    [IO.File]::WriteAllText($settingsPath, "$newSettingsText`n", ([System.Text.UTF8Encoding]::new($false)))
     Write-Ok "settings.json (hooks + permissions + sandbox)"
 }
 
@@ -1310,21 +1719,25 @@ if (Test-Path $settingsPath) {
 $githubRaw = "https://raw.githubusercontent.com/AppliedIR"
 $errors = 0
 
-$agentsDir = Join-Path $deployDir ".claude\agents"
+$agentsDir = Join-Path $claudeDir "agents"
 New-Item -ItemType Directory -Force -Path $agentsDir | Out-Null
 
 $assets = @(
-    @{ Name = "CLAUDE.md"; Url = "$githubRaw/sift-mcp/main/claude-code/full/CLAUDE.md"; Dest = (Join-Path $deployDir "CLAUDE.md") },
-    @{ Name = "AGENTS.md"; Url = "$githubRaw/sift-mcp/main/AGENTS.md"; Dest = (Join-Path $deployDir "AGENTS.md") },
-    @{ Name = "FORENSIC_DISCIPLINE.md"; Url = "$githubRaw/sift-mcp/main/claude-code/full/FORENSIC_DISCIPLINE.md"; Dest = (Join-Path $deployDir "FORENSIC_DISCIPLINE.md") },
-    @{ Name = "finding-skeptic.md"; Url = "$githubRaw/sift-mcp/main/agents/finding-skeptic/claude.md"; Dest = (Join-Path $agentsDir "finding-skeptic.md") },
-    @{ Name = "forensic-audit.sh"; Url = "$githubRaw/sift-mcp/main/claude-code/shared/hooks/forensic-audit.sh"; Dest = $hookPath }
+    @{ Name = "CLAUDE.md"; Rel = "claude-code/full/CLAUDE.md"; Dest = (Join-Path $deployDir "CLAUDE.md"); Lf = $false },
+    @{ Name = "AGENTS.md"; Rel = "AGENTS.md"; Dest = (Join-Path $deployDir "AGENTS.md"); Lf = $false },
+    @{ Name = "FORENSIC_DISCIPLINE.md"; Rel = "claude-code/full/FORENSIC_DISCIPLINE.md"; Dest = (Join-Path $deployDir "FORENSIC_DISCIPLINE.md"); Lf = $false },
+    @{ Name = "finding-skeptic.md"; Rel = "agents/finding-skeptic/claude.md"; Dest = (Join-Path $agentsDir "finding-skeptic.md"); Lf = $false },
+    @{ Name = "forensic-audit.sh"; Rel = "claude-code/shared/hooks/forensic-audit.sh"; Dest = $hookPath; Lf = $true },
+    @{ Name = "case-data-guard.sh"; Rel = "claude-code/shared/hooks/case-data-guard.sh"; Dest = (Join-Path $hooksDir "case-data-guard.sh"); Lf = $true },
+    @{ Name = "mcp-route.py"; Rel = "claude-code/shared/hooks/mcp-route.py"; Dest = (Join-Path $hooksDir "mcp-route.py"); Lf = $true },
+    @{ Name = "mcp-routes.tsv"; Rel = "claude-code/shared/hooks/mcp-routes.tsv"; Dest = (Join-Path $hooksDir "mcp-routes.tsv"); Lf = $true }
 )
 
 foreach ($asset in $assets) {
     Write-Info "Fetching $($asset.Name)..."
     try {
-        Invoke-WebRequest -Uri $asset.Url -OutFile $asset.Dest -UseBasicParsing
+        $okFetch = Invoke-VerifiedSiftFetch -Rel $asset.Rel -OutFile $asset.Dest -NormalizeLf:([bool]$asset.Lf)
+        if ($null -eq $okFetch) { throw "unpinned" }
         Write-Ok $asset.Name
     } catch {
         Write-Warn "Could not fetch $($asset.Name)"
@@ -1333,10 +1746,10 @@ foreach ($asset in $assets) {
 }
 
 # Skills: every file skills/MANIFEST lists
-Fetch-Skills (Join-Path $deployDir ".claude\skills")
+Fetch-Skills (Join-Path $claudeDir "skills")
 
-# Note: forensic-audit.sh is a POSIX shell script. Claude Code hooks on Windows
-# run via the shell. This script may require WSL or Git Bash to execute.
+# Note: forensic-audit.sh and case-data-guard.sh are POSIX shell scripts.
+# Claude Code hooks on Windows run via Git Bash or WSL.
 
 if ($errors -gt 0) {
     Write-Warn "$errors asset(s) could not be fetched. Re-run or download manually."
@@ -1345,10 +1758,18 @@ if ($errors -gt 0) {
 }  # end clientType -eq "claude-code"
 
 # ---- Claude Code: the gateway's CA ----
-# Claude Code trusts the gateway's self-signed CA only through NODE_EXTRA_CA_CERTS.
-if ($clientType -eq "claude-code" -and $gatewayUrl -like "https://*" -and -not $env:NODE_EXTRA_CA_CERTS) {
-    Write-Warn "The gateway uses https. For Claude Code to connect, copy the SIFT's ~/.vhir/tls/ca-cert.pem to this machine, then run (with that copy's full path) and open a new terminal:"
-    Write-Host "    [Environment]::SetEnvironmentVariable('NODE_EXTRA_CA_CERTS', 'C:\path\to\ca-cert.pem', 'User')"
+# Claude Code trusts the gateway's self-signed CA through NODE_EXTRA_CA_CERTS.
+if ($clientType -eq "claude-code" -and $gatewayUrl -like "https://*") {
+    if ($caCertResolved -and -not $env:NODE_EXTRA_CA_CERTS) {
+        $env:NODE_EXTRA_CA_CERTS = $caCertResolved
+        if ($env:OS -eq "Windows_NT") {
+            try { [Environment]::SetEnvironmentVariable("NODE_EXTRA_CA_CERTS", $caCertResolved, "User") } catch {}
+        }
+        Write-Ok "Set User NODE_EXTRA_CA_CERTS to $caCertResolved"
+    } elseif (-not $env:NODE_EXTRA_CA_CERTS) {
+        Write-Warn "The gateway uses https. For Claude Code to connect, copy the SIFT's ~/.vhir/tls/ca-cert.pem to this machine, then run (with that copy's full path) and open a new terminal:"
+        Write-Host "    [Environment]::SetEnvironmentVariable('NODE_EXTRA_CA_CERTS', 'C:\path\to\ca-cert.pem', 'User')"
+    }
 }
 
 # =============================================================================
@@ -1360,13 +1781,15 @@ Write-Host "=== Setup Complete ===" -ForegroundColor White
 Write-Host ""
 
 Write-Host "Gateway:     $(Show-Text $gatewayUrl)"
+Write-Host "Examiner:    $Examiner"
+Write-Host "Client:      $clientType"
 Write-Host "Workspace:   $deployDir"
 
 Write-Host ""
 Write-Host "SSH Access" -ForegroundColor White
 Write-Host "  Approvals and rejections are signed in the Examiner Portal, or at the"
 Write-Host "  SIFT terminal over SSH (vhir approve, vhir reject). Evidence unlocking"
-Write-Host "  (vhir evidence unlock) and command execution (vhir execute) need SSH."
+Write-Host "  (vhir evidence unlock) and command execution (vhir exec) need SSH."
 Write-Host "  These operations need the examiner's passphrase or terminal confirmation"
 Write-Host "  and are not available through MCP. All other operations are available"
 Write-Host "  through MCP tools."
@@ -1409,11 +1832,11 @@ if ($clientType -eq "claude-code") {
 Write-Host ""
 if ($clientType -eq "codex") {
     Write-Host ""
-    Write-Host "Start Codex from ~/vhir with Valhuntir's profile:"
+    Write-Host "Start Codex from $deployDir with Valhuntir's profile:"
     Write-Host ""
-    Write-Host "  cd ~/vhir; codex -p valhuntir"
+    Write-Host "  cd `$HOME\vhir; codex -p valhuntir"
     Write-Host ""
-    Write-Host "Not from your home folder: from there its shell could change ~/.vhir."
+    Write-Host "Not from your home folder: from there its shell could change `$HOME\.vhir."
     Write-Host "Limits on this machine: Codex's shell commands here aren't in the case"
     Write-Host "audit (only the MCP tool calls, run on the SIFT box, are), and these"
     Write-Host "settings are user-switchable: there are no managed Codex settings here."

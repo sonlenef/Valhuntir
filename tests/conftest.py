@@ -91,9 +91,31 @@ def _a_terminal(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _scrub_host_env(monkeypatch):
+    """Scrub host TLS/CA and Valhuntir session environment variables so plain
+    `pytest` runs hermetically regardless of developer shell configuration."""
+    for var in (
+        "SSL_CERT_FILE",
+        "CODEX_CA_CERTIFICATE",
+        "NODE_EXTRA_CA_CERTS",
+        "CA_CERT",
+        "VHIR_EXAMINER",
+        "VHIR_ANALYST",
+        "VHIR_CASE_DIR",
+        "VHIR_CASES_DIR",
+        "VHIR_ACTIVE_CASE",
+        "VHIR_GATEWAY_CERT_SHA256",
+        "VHIR_SNAPSHOTS_DIR",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_var_lib_vhir(tmp_path_factory, monkeypatch):
-    from vhir_cli import approval_auth, keys, ledger, verification
-    from vhir_cli.commands import backup, update
+    import getpass
+
+    from vhir_cli import approval_auth, keys, ledger, rfc3161, verification
+    from vhir_cli.commands import backup, client_setup, update
 
     root = tmp_path_factory.mktemp("var_lib_vhir")
     for mod, name, sub in (
@@ -101,18 +123,26 @@ def _isolate_var_lib_vhir(tmp_path_factory, monkeypatch):
         (approval_auth, "_PASSWORDS_DIR", "passwords"),
         (keys, "KEYS_DIR", "keys"),
         (ledger, "LEDGER_DIR", "ledger"),
+        (rfc3161, "LEDGER_DIR", "ledger"),
         (backup, "VERIFICATION_DIR", "verification"),  # imported by name
         (backup, "_PASSWORDS_DIR", "passwords"),
         (backup, "_SNAPSHOTS_DIR", "snapshots"),
+        (update, "_PASSWORDS_DIR", "passwords"),
+        (update, "_PINS_DIR", "pins"),
     ):
         monkeypatch.setattr(mod, name, root / sub)
+    monkeypatch.setattr(client_setup, "SIGNING_DIRS", (root / "keys", root / "ledger"))
     # the installer makes both: the case lock lives in ledger/, and signing
     # checks for both before any prompt
     (root / "ledger").mkdir(mode=0o700)
     (root / "keys").mkdir(mode=0o700)
-    # Built inside functions: the legacy pins/ migration and update's check.
-    monkeypatch.setattr(approval_auth, "_maybe_migrate_pin_dir", lambda: None)
-    monkeypatch.setattr(update, "_ensure_password_dir", lambda: None)
+    linger_dir = tmp_path_factory.mktemp("systemd_linger")
+    linger_dir.chmod(0o700)
+    try:
+        (linger_dir / getpass.getuser()).touch()
+    except Exception:
+        pass
+    monkeypatch.setattr(update, "_LINGER_DIR", linger_dir)
 
 
 _HOME = Path.home()
@@ -167,11 +197,12 @@ def data_installed(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _no_codex_version_note(monkeypatch):
-    """No test runs the host's `codex --version`: client setup's version note
-    is a no-op. tests/test_codex_version_note.py restores it with a stand-in."""
+    """No test runs the host's `codex --version` or `claude --version`:
+    client setup's version notes are no-ops unless explicitly restored."""
     from vhir_cli.commands import client_setup
 
     monkeypatch.setattr(client_setup, "_codex_version_note", lambda: None)
+    monkeypatch.setattr(client_setup, "_claude_version_note", lambda *a, **k: None)
 
 
 @pytest.fixture(autouse=True)
