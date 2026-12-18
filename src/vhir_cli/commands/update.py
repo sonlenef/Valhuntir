@@ -63,7 +63,7 @@ _BWRAP_ZZ_PROFILE_NAME = "zz-vhir-bwrap"
 _BWRAP_PROFILE_CONTENT = """\
 # AppArmor profile for bubblewrap — grants user namespace access.
 # Installed by Valhuntir for Claude Code and Codex kernel sandboxes.
-# Safe to remove: sudo rm -f /etc/apparmor.d/zz-vhir-bwrap /etc/apparmor.d/disable/bwrap-userns-restrict /etc/apparmor.d/bwrap && sudo systemctl reload apparmor
+# To undo: sudo rm -f /etc/apparmor.d/zz-vhir-bwrap /etc/apparmor.d/disable/bwrap-userns-restrict && sudo systemctl reload apparmor
 abi <abi/4.0>,
 include <tunables/global>
 
@@ -74,12 +74,14 @@ profile vhir_bwrap /usr/bin/bwrap flags=(unconfined) {
 """
 
 
-def _bwrap_probe_ok() -> bool:
-    """Return True if bubblewrap can create user (including nested) and network namespaces."""
+def _bwrap_probe_ok(*, nested: bool = True) -> bool:
+    """Return True if bubblewrap can create user and network namespaces, and,
+    with `nested`, a user namespace inside them (what Codex's sandbox needs;
+    Claude Code's and `vhir exec --sandbox` don't)."""
     import shutil
 
     true_bin = "/bin/true" if Path("/bin/true").exists() else "/usr/bin/true"
-    unshare_bin = shutil.which("unshare")
+    unshare_bin = shutil.which("unshare") if nested else None
     inner = [unshare_bin, "-Ur", true_bin] if unshare_bin else [true_bin]
     try:
         result = subprocess.run(
@@ -102,17 +104,56 @@ def _bwrap_probe_ok() -> bool:
         return False
 
 
-def _ensure_bwrap_profile() -> None:
-    """Check if bwrap works; if not and AppArmor restricts userns, offer to fix."""
+_VHIR_PROFILE_MARKER = "Installed by Valhuntir"
+BWRAP_PROFILE_OFFER = "bwrap AppArmor profile"
+
+
+def _sudo(cmd: list[str], **kwargs) -> bool:
+    """Run a `sudo` command; True when it exited 0."""
+    try:
+        r = subprocess.run(
+            ["sudo", *cmd], capture_output=True, text=True, timeout=10, **kwargs
+        )
+    except (subprocess.TimeoutExpired, OSError) as e:
+        print(f"  WARNING: sudo {cmd[0]} failed: {e}")
+        return False
+    if r.returncode != 0:
+        print(f"  WARNING: sudo {' '.join(cmd)} failed: {(r.stderr or '').strip()}")
+        return False
+    return True
+
+
+def _is_vhir_profile(path: Path) -> bool:
+    """A profile file vhir itself wrote (only those are ever moved aside)."""
+    try:
+        return _VHIR_PROFILE_MARKER in path.read_text(
+            encoding="utf-8", errors="replace"
+        )
+    except OSError:
+        return False
+
+
+def _ensure_bwrap_profile(clients: tuple[str, ...] | list[str] = ()) -> None:
+    """When AppArmor's user-namespace restriction stops the sandbox the
+    installed clients need, explain the host-wide change and, on a Yes, make it
+    as one step that is undone if any part fails.
+
+    The change lets /usr/bin/bwrap create user namespaces without restriction
+    (any local program can then use bwrap to get one), and turns off Ubuntu's
+    stock `bwrap-userns-restrict` profile, which attaches to the same binary.
+    Nested user namespaces are only required when Codex is installed."""
     import shutil
 
     if sys.platform != "linux" or not shutil.which("bwrap"):
         return  # Non-Linux or no bwrap installed, sandbox not applicable
 
-    if _bwrap_probe_ok():
-        return  # Sandbox works
+    needs_nested = "codex" in clients
+    if _bwrap_probe_ok(nested=False) and (
+        not needs_nested or _bwrap_probe_ok(nested=True)
+    ):
+        return  # The sandbox the installed clients use already works
 
-    # Check if this is the Ubuntu 23.10+ / 25.04+ AppArmor restriction
+    # Only the Ubuntu 23.10+ AppArmor restriction is fixed here
     try:
         sysctl = subprocess.run(
             ["sysctl", "-n", "kernel.apparmor_restrict_unprivileged_userns"],
@@ -125,93 +166,121 @@ def _ensure_bwrap_profile() -> None:
     except (subprocess.TimeoutExpired, OSError):
         return
 
-    # On Ubuntu 25.04+/26.04, disable stock `bwrap-userns-restrict` so
-    # `apparmor_parser -a` at boot has zero duplicate `/usr/bin/bwrap` attachment,
-    # and install `zz-vhir-bwrap` (`profile vhir_bwrap`).
-    default_bwrap_path = Path("/etc/apparmor.d/bwrap")
     target_path = (
         _BWRAP_PROFILE_PATH.with_name(_BWRAP_ZZ_PROFILE_NAME)
-        if default_bwrap_path == _BWRAP_PROFILE_PATH
+        if _BWRAP_PROFILE_PATH.name == "bwrap"
         else _BWRAP_PROFILE_PATH
     )
     apparmor_dir = target_path.parent
-    stock_restrict = apparmor_dir / "bwrap-userns-restrict"
-    if stock_restrict.is_file():
-        disable_dir = apparmor_dir / "disable"
-        disable_link = disable_dir / "bwrap-userns-restrict"
-        try:
-            subprocess.run(
-                ["sudo", "install", "-d", "-m", "0755", "--", str(disable_dir)],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            subprocess.run(
-                ["sudo", "ln", "-sfn", "--", str(stock_restrict), str(disable_link)],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            subprocess.run(
-                ["sudo", "apparmor_parser", "-R", str(stock_restrict)],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-        except (subprocess.TimeoutExpired, OSError):
-            pass
-    if target_path.name == _BWRAP_ZZ_PROFILE_NAME and default_bwrap_path.is_file():
-        try:
-            subprocess.run(
-                ["sudo", "rm", "-f", "--", str(default_bwrap_path)],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-        except (subprocess.TimeoutExpired, OSError):
-            pass
+    legacy = apparmor_dir / "bwrap"  # this profile's name before 0.6.6.3
+    stock = apparmor_dir / "bwrap-userns-restrict"
+    disable_link = apparmor_dir / "disable" / "bwrap-userns-restrict"
+    stock_on = stock.is_file() and not disable_link.exists()
+    legacy_ours = (
+        legacy != target_path and legacy.is_file() and _is_vhir_profile(legacy)
+    )
 
-    if target_path.is_file():
-        print("  Sandbox: bwrap profile exists but sandbox failing. Reloading...")
-    else:
-        print("  Sandbox: bwrap blocked by AppArmor (Ubuntu 23.10+).")
-        print("  Installing AppArmor profile for bwrap (requires sudo)...")
+    why = "Codex's sandbox" if needs_nested else "the Claude Code / Codex sandbox"
+    print(f"  Sandbox: AppArmor's user-namespace restriction blocks {why}.")
+    print(f"  The fix installs {target_path}: it lets /usr/bin/bwrap create user")
+    print("  namespaces without restriction, so any program on this machine can")
+    print("  then use bwrap to get one (kernel.apparmor_restrict_unprivileged_userns")
+    print("  no longer applies to bwrap).")
+    if stock_on:
+        print(f"  It also turns off Ubuntu's {stock.name} profile ({disable_link}).")
+    manual = f"sudo apparmor_parser -rTW {target_path}" + (
+        f"  (after: sudo ln -s {stock} {disable_link}; sudo apparmor_parser -R {stock})"
+        if stock_on
+        else ""
+    )
+    subject = [str(target_path), "nested" if needs_nested else "basic"]
+    if not _may_ask(
+        BWRAP_PROFILE_OFFER,
+        subject,
+        str(target_path),
+        f"The sandbox stays off. To apply it later: {manual}",
+    ):
+        return
+    if not _confirm(
+        BWRAP_PROFILE_OFFER,
+        subject,
+        "  Make this change now (requires sudo)? [y/N] ",
+    ):
+        human_steps.add(f"  Sandbox left off. To apply it later: {manual}")
+        return
+
+    # 1. Write our profile atomically (temp file, then install as root).
+    import tempfile
+
+    wrote_target = not target_path.is_file()
+    if wrote_target:
+        with tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", prefix="vhir-bwrap-", delete=False
+        ) as tmp:
+            tmp.write(_BWRAP_PROFILE_CONTENT)
         try:
-            result = subprocess.run(
-                ["sudo", "tee", str(target_path)],
-                input=_BWRAP_PROFILE_CONTENT,
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            if result.returncode != 0:
-                print(f"  WARNING: Could not write profile: {result.stderr.strip()}")
+            if not _sudo(
+                ["install", "-m", "0644", "-o", "root", "-g", "root", "--",
+                 tmp.name, str(target_path)]
+            ):  # fmt: skip
+                print("  Sandbox: profile not installed; nothing was changed.")
                 return
-        except (subprocess.TimeoutExpired, OSError) as e:
-            print(f"  WARNING: Could not install bwrap profile: {e}")
-            return
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
 
-    # Load/reload the profile and write binary cache (-rTW)
-    try:
-        r = subprocess.run(
-            ["sudo", "apparmor_parser", "-rTW", str(target_path)],
-            capture_output=True,
-            text=True,
-            timeout=10,
+    # 2. Set aside the profiles that attach to the same binary. Each step
+    # records how to undo it; a profile that wasn't loaded can't be unloaded,
+    # so an unload failing is not itself a reason to stop.
+    undo: list[list[list[str]]] = []
+
+    def rollback() -> None:
+        for steps in reversed(undo):
+            for cmd in steps:
+                _sudo(cmd)
+        if wrote_target:
+            _sudo(["apparmor_parser", "-R", str(target_path)])
+            _sudo(["rm", "-f", "--", str(target_path)])
+        print("  Sandbox: the change was undone; AppArmor is as it was.")
+
+    aside = legacy.with_name(legacy.name + ".vhir-old")
+    if legacy_ours:
+        if not _sudo(["mv", "-f", "--", str(legacy), str(aside)]):
+            rollback()
+            return
+        _sudo(["apparmor_parser", "-R", str(aside)])
+        undo.append(
+            [
+                ["mv", "-f", "--", str(aside), str(legacy)],
+                ["apparmor_parser", "-r", str(legacy)],
+            ]
         )
-        if r.returncode == 0:
-            if _bwrap_probe_ok():
-                print("  Sandbox: bwrap AppArmor profile loaded — sandbox working")
-            else:
-                print("  Sandbox: profile loaded but bwrap still fails.")
-                print("  A reboot may be required.")
-        else:
-            print(f"  WARNING: apparmor_parser failed: {r.stderr.strip()}")
-            human_steps.add(f"  Try manually: sudo apparmor_parser -rTW {target_path}")
-    except subprocess.TimeoutExpired:
-        print("  WARNING: apparmor_parser timed out")
-    except OSError as e:
-        print(f"  WARNING: Could not run apparmor_parser: {e}")
+    if stock_on:
+        if not (
+            _sudo(["install", "-d", "-m", "0755", "--", str(disable_link.parent)])
+            and _sudo(["ln", "-s", "--", str(stock), str(disable_link)])
+        ):
+            rollback()
+            return
+        _sudo(["apparmor_parser", "-R", str(stock)])
+        undo.append(
+            [
+                ["rm", "-f", "--", str(disable_link)],
+                ["apparmor_parser", "-r", str(stock)],
+            ]
+        )
+
+    # 3. Load ours (and write its binary cache); undo everything if it fails.
+    if not _sudo(["apparmor_parser", "-rTW", str(target_path)]):
+        human_steps.add(f"  Try manually: {manual}")
+        rollback()
+        return
+    if legacy_ours:
+        _sudo(["rm", "-f", "--", str(aside)])
+    if _bwrap_probe_ok(nested=needs_nested):
+        print("  Sandbox: bwrap AppArmor profile loaded — sandbox working")
+    else:
+        print("  Sandbox: profile loaded but bwrap still fails.")
+        print("  A reboot may be required.")
 
 
 _DEFAULT_LINGER_DIR = Path("/var/lib/systemd/linger")
@@ -1995,7 +2064,7 @@ def _finish_update(
 
     # Step 5.5: Fix sandbox if bwrap profile missing (Ubuntu 23.10+)
     if "claude-code" in clients or "codex" in clients:
-        _ensure_bwrap_profile()
+        _ensure_bwrap_profile(clients)
 
     # Step 6: Update manifest, as Step 5 left it: its deploys record their own
     # keys there (the Codex profile's hash), which the copy read at the start

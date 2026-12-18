@@ -819,7 +819,9 @@ def test_ensure_bwrap_profile_disables_ubuntu_stock_restrict_and_setup_warns_mis
     monkeypatch.setattr(shutil, "which", lambda exe, *_a, **_k: f"/usr/bin/{exe}")
 
     probe_results = iter([False, True])
-    monkeypatch.setattr(upd_mod, "_bwrap_probe_ok", lambda: next(probe_results))
+    monkeypatch.setattr(upd_mod, "_bwrap_probe_ok", lambda **_k: next(probe_results))
+    monkeypatch.setattr(upd_mod, "_may_ask", lambda *_a, **_k: True)
+    monkeypatch.setattr(upd_mod, "_confirm", lambda *_a, **_k: True)
     sudo_cmds: list[list[str]] = []
 
     def fake_run(cmd, **kw):
@@ -829,7 +831,7 @@ def test_ensure_bwrap_profile_disables_ubuntu_stock_restrict_and_setup_warns_mis
         return types.SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr("subprocess.run", fake_run)
-    upd_mod._ensure_bwrap_profile()
+    upd_mod._ensure_bwrap_profile(["claude-code"])
     assert any("disable" in " ".join(c) for c in sudo_cmds)
     assert any(c[:3] == ["sudo", "apparmor_parser", "-R"] for c in sudo_cmds)
     assert any(c[:3] == ["sudo", "apparmor_parser", "-rTW"] for c in sudo_cmds)

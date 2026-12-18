@@ -337,11 +337,14 @@ def test_bwrap_apparmor_profile_uses_zz_vhir_bwrap_and_rTW_cache_flag(
 ) -> None:
     custom_bwrap = tmp_path / "bwrap"
     monkeypatch.setattr(update, "_BWRAP_PROFILE_PATH", custom_bwrap)
+    monkeypatch.setattr("sys.platform", "linux")
     monkeypatch.setattr(shutil, "which", lambda exe: f"/usr/bin/{exe}")
 
     cmds: list[list[str]] = []
     probes = iter([False, True])
-    monkeypatch.setattr(update, "_bwrap_probe_ok", lambda: next(probes))
+    monkeypatch.setattr(update, "_bwrap_probe_ok", lambda **_k: next(probes))
+    monkeypatch.setattr(update, "_may_ask", lambda *_a, **_k: True)
+    monkeypatch.setattr(update, "_confirm", lambda *_a, **_k: True)
 
     def fake_run(cmd: list[str], **_kw: object) -> types.SimpleNamespace:
         cmds.append(cmd)
@@ -350,9 +353,11 @@ def test_bwrap_apparmor_profile_uses_zz_vhir_bwrap_and_rTW_cache_flag(
         return types.SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr(update.subprocess, "run", fake_run)
-    update._ensure_bwrap_profile()
-    assert ["sudo", "tee", str(custom_bwrap)] in cmds
-    assert ["sudo", "apparmor_parser", "-rTW", str(custom_bwrap)] in cmds
+    update._ensure_bwrap_profile(["claude-code"])
+    zz = custom_bwrap.with_name("zz-vhir-bwrap")
+    installs = [c for c in cmds if c[:2] == ["sudo", "install"] and c[-1] == str(zz)]
+    assert installs and installs[0][2:4] == ["-m", "0644"]
+    assert ["sudo", "apparmor_parser", "-rTW", str(zz)] in cmds
 
 
 def test_opensearch_version_check_flags_cve_vulnerable_3_5_0_image(

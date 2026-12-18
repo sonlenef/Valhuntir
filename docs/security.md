@@ -143,6 +143,18 @@ AppArmor profile at `/etc/apparmor.d/bwrap` that grants only `/usr/bin/bwrap`
 the `userns` permission. On older systems with `unprivileged_userns_clone=0`,
 it provides the sysctl command to re-enable user namespaces.
 
+`vhir update` checks the sandbox the installed clients need (bwrap with a user
+namespace; a nested one only when Codex is installed). When AppArmor's
+restriction blocks it, it explains the host-wide effect and asks before it
+changes anything: the fix installs `/etc/apparmor.d/zz-vhir-bwrap`, which lets
+`/usr/bin/bwrap` create user namespaces without restriction (any program on the
+machine can then use bwrap to get one), and turns off Ubuntu's stock
+`bwrap-userns-restrict` profile, which attaches to the same binary. The profile
+is written first and the stock one set aside only after that; if loading fails,
+both are put back as they were. Without a terminal, or after a No, nothing is
+changed and the commands are listed. To undo it:
+`sudo rm -f /etc/apparmor.d/zz-vhir-bwrap /etc/apparmor.d/disable/bwrap-userns-restrict && sudo systemctl reload apparmor`.
+
 `vhir setup test` includes a sandbox health check with the same diagnostic
 cascade.
 
