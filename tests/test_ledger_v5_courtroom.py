@@ -1611,3 +1611,75 @@ def test_case_copies_0444_legacy_0_6_case_id_approved_at_and_ledger_jcs_export(
     r_ok = verify_case(leg_case)
     assert r_ok.exit_code == 0
     assert r_ok.items[0].status == "APPROVED_UNDER_0_6"
+
+
+def test_rfc3161_token_is_verified_only_against_a_trust_anchor(
+    signed_case: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: `verify_case` never passed a TSA trust anchor, so a token signed
+    by any self-signed certificate (any subject, any genTime) was printed as
+    "RFC 3161 timestamp verified"."""
+    ca_holder: dict[str, Path] = {}
+
+    def _fake_request_ts(
+        imprint: bytes,
+        tsa_url: str,
+        *,
+        ca_cert: Path | str | None = None,
+        timeout: float = 10.0,
+    ) -> tuple[bytes, dict[str, Any]]:
+        der_req, nonce = rfc3161.build_timestamp_req(imprint)
+        der_resp, ca_pem, _ = _build_local_tsa_response(der_req)
+        ca_file = tmp_path / "tsa_ca.pem"
+        ca_file.write_bytes(ca_pem)
+        ca_holder["ca"] = ca_file
+        return der_resp, rfc3161.verify_timestamp_resp(
+            der_resp, imprint, nonce, ca_cert=ca_file
+        )
+
+    monkeypatch.setattr(rfc3161, "request_timestamp_token", _fake_request_ts)
+    rfc3161.create_head_anchor_receipt(
+        signed_case, tsa_url="https://tsa.example.test/tsr", persist_in_case=True
+    )
+    ca_file = ca_holder["ca"]
+
+    def tsa_notices(res: Any) -> list[str]:
+        return [n for n in res.notices if "RFC 3161 timestamp" in n]
+
+    # No anchor configured: the token is reported, but never as verified.
+    unanchored = verify_case(signed_case)
+    assert unanchored.exit_code == 0
+    assert tsa_notices(unanchored)
+    assert all("UNTRUSTED" in n for n in tsa_notices(unanchored))
+    assert not any("timestamp verified" in n for n in unanchored.notices)
+
+    # An explicit anchor (`vhir review --verify --tsa-ca-cert`) verifies it.
+    explicit = verify_case(signed_case, tsa_ca_cert=ca_file)
+    assert explicit.exit_code == 0
+    assert any("RFC 3161 timestamp verified" in n for n in explicit.notices)
+
+    # So does the anchor configured on the box.
+    (tmp_path / ".vhir" / "config.yaml").write_text(
+        yaml.safe_dump({"timestamping": {"ca_bundle": str(ca_file)}}),
+        encoding="utf-8",
+    )
+    configured = verify_case(signed_case)
+    assert any("RFC 3161 timestamp verified" in n for n in configured.notices)
+
+    # A token that does not chain to the anchor is a failure, not a notice.
+    other_ca = tmp_path / "other_ca.pem"
+    _, other_pem, _ = _build_local_tsa_response(
+        rfc3161.build_timestamp_req(b"x" * 32)[0]
+    )
+    other_ca.write_bytes(other_pem)
+    wrong = verify_case(signed_case, tsa_ca_cert=other_ca)
+    assert wrong.exit_code == 2
+    assert any(code == "TSA_INVALID" for code, _ in wrong.failures)
+    assert not any("timestamp verified" in n for n in wrong.notices)
+
+    # A configured anchor that cannot be read verifies nothing.
+    missing = verify_case(signed_case, tsa_ca_cert=tmp_path / "absent.pem")
+    assert any(
+        code == "TSA_INVALID" and "trust anchor" in msg
+        for code, msg in missing.failures
+    )

@@ -443,6 +443,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="With --verify, read this chain copy instead of the box's and the case's",
     )
     p_review.add_argument(
+        "--tsa-ca-cert",
+        default=None,
+        metavar="PEM",
+        help=(
+            "With --verify, the TSA CA bundle RFC 3161 anchors are checked against "
+            "(default: timestamping.ca_bundle in ~/.vhir/config.yaml)"
+        ),
+    )
+    p_review.add_argument(
         "--iocs",
         action="store_true",
         help="IOC records grouped by status, then values no record holds",

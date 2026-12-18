@@ -428,7 +428,14 @@ def _show_findings_verify(
         sys.exit(5)
     ledgers = [Path(p) for p in getattr(args, "ledger", None) or []] or None
     full_hash = bool(getattr(args, "full_hash", False))
-    result = verify_case(case_dir, ledgers, heads, pins, full_hash=full_hash)
+    result = verify_case(
+        case_dir,
+        ledgers,
+        heads,
+        pins,
+        full_hash=full_hash,
+        tsa_ca_cert=getattr(args, "tsa_ca_cert", None),
+    )
     if mine_only and identity:
         me = identity.get("examiner")
         mine = {

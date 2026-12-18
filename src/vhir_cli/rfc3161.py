@@ -945,11 +945,25 @@ def create_head_anchor_receipt(
 build_head_anchor_receipt = create_head_anchor_receipt
 
 
+TSA_ANCHOR_HINT = (
+    "Set timestamping.ca_bundle in ~/.vhir/config.yaml or pass --tsa-ca-cert "
+    "to verify it against the TSA's CA."
+)
+
+
+def configured_tsa_ca_cert(config_path: Path | None = None) -> str | None:
+    """The TSA trust anchor (`timestamping.ca_bundle`) configured on this box."""
+    return _configured_tsa(config_path)[1]
+
+
 def verify_head_anchor_receipt(
     receipt: dict[str, Any], *, ca_cert: Path | str | None = None
 ) -> list[str]:
     """Verify a detached head-anchor receipt dictionary, raising `TimestampError`
-    if metadata types, head bindings, or any embedded RFC 3161 `TimeStampResp` fail."""
+    if metadata types, head bindings, or any embedded RFC 3161 `TimeStampResp` fail.
+
+    A token is reported as verified only when `ca_cert` (the TSA trust anchor)
+    is given; without one it is reported as UNTRUSTED, never as verified."""
     if (
         not isinstance(receipt, dict)
         or receipt.get("domain") != "vhir-ledger-anchor-v1"
@@ -1033,10 +1047,21 @@ def verify_head_anchor_receipt(
             ca_cert=ca_cert,
         )
         ts_heads_set.add((cid, raw_seq, hhash))
-        notices.append(
-            f"RFC 3161 timestamp verified: chain {cid} seq {raw_seq} at "
-            f"{info['gen_time']} ({info['tsa_subject']})"
-        )
+        if ca_cert is not None:
+            notices.append(
+                f"RFC 3161 timestamp verified: chain {cid} seq {raw_seq} at "
+                f"{info['gen_time']} ({info['tsa_subject']})"
+            )
+        else:
+            # Without a trust anchor the CMS signature is checked only against
+            # the certificate the token itself carries: anyone can mint such a
+            # token with a self-signed certificate, any subject and any time.
+            notices.append(
+                f"RFC 3161 timestamp UNTRUSTED: chain {cid} seq {raw_seq} claims "
+                f"{info['gen_time']} from {info['tsa_subject']!r}, but no TSA trust "
+                f"anchor is configured, so the token is only self-consistent. "
+                f"{TSA_ANCHOR_HINT}"
+            )
 
     if (
         ts_list
@@ -1072,6 +1097,15 @@ def verify_case_anchors_log(
     notices: list[str] = []
     failures: list[tuple[str, str]] = []
     max_anchored_seq: dict[str, int] = {}
+    if ca_cert is not None and not Path(ca_cert).is_file():
+        failures.append(
+            (
+                "TSA_INVALID",
+                f"TSA trust anchor {str(ca_cert)!r} is not a readable file; "
+                "no RFC 3161 timestamp was verified",
+            )
+        )
+        return notices, failures
     try:
         raw_lines = _tier0_read_regular(anchors_log).decode("utf-8").splitlines()
         for idx, line in enumerate(raw_lines, 1):
@@ -1145,6 +1179,7 @@ __all__ = [
     "build_anchor_payload",
     "build_head_anchor_receipt",
     "build_timestamp_req",
+    "configured_tsa_ca_cert",
     "create_head_anchor_receipt",
     "jcs_canonicalize",
     "jcs_dumps",

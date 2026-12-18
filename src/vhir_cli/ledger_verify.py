@@ -994,8 +994,13 @@ def verify_case(
     registry: dict[str, dict] | None = None,
     *,
     full_hash: bool = False,
+    tsa_ca_cert: Path | str | None = None,
 ) -> Result:
-    """Verify every decided or APPROVED item of the case against the ledger."""
+    """Verify every decided or APPROVED item of the case against the ledger.
+
+    RFC 3161 anchors in `ledger/anchors.jsonl` are checked against
+    `tsa_ca_cert`, or else the `timestamping.ca_bundle` configured on this
+    box; with neither, they are reported as untrusted, never as verified."""
     case_id, source = _case_id(case_dir)
     result = Result(case_id, source)
     pins = list(expect_keys or [])
@@ -1434,7 +1439,7 @@ def verify_case(
 
     if (Path(case_dir) / "ledger" / "anchors.jsonl").exists():
         from vhir_cli.case_io import load_case_meta
-        from vhir_cli.rfc3161 import verify_case_anchors_log
+        from vhir_cli.rfc3161 import configured_tsa_ca_cert, verify_case_anchors_log
 
         actual_uuid = str(load_case_meta(Path(case_dir)).get("case_uuid") or "")
         verified_hashes: dict[str, dict[int, str]] = {
@@ -1450,6 +1455,9 @@ def verify_case(
             case_id=case_id,
             case_uuid=actual_uuid,
             chain_hashes=verified_hashes,
+            ca_cert=(
+                tsa_ca_cert if tsa_ca_cert is not None else configured_tsa_ca_cert()
+            ),
         )
         result.notices.extend(tsa_notices)
         result.failures.extend(tsa_failures)
