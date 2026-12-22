@@ -676,8 +676,10 @@ if ! echo "$JOIN_RESPONSE" | grep -q '"gateway_token"[[:space:]]*:'; then
     exit 1
 fi
 
+# The length is checked apart: macOS's regcomp refuses a bound over 255
+# (RE_DUP_MAX), and [[ =~ ]] then fails for every token
 GATEWAY_TOKEN=$(echo "$JOIN_RESPONSE" | sed 's/.*"gateway_token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/')
-if [[ -z "$GATEWAY_TOKEN" ]] || [[ "$GATEWAY_TOKEN" == "$JOIN_RESPONSE" ]] || [[ ! "$GATEWAY_TOKEN" =~ ^[A-Za-z0-9_.:-]{1,256}$ ]]; then
+if [[ -z "$GATEWAY_TOKEN" ]] || [[ "$GATEWAY_TOKEN" == "$JOIN_RESPONSE" ]] || [[ ! "$GATEWAY_TOKEN" =~ ^[A-Za-z0-9_.:-]+$ ]] || (( ${#GATEWAY_TOKEN} > 256 )); then
     err "Could not extract a valid gateway token from response"
     exit 1
 fi
