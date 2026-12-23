@@ -177,6 +177,7 @@ def _section(path, name="vhir-cases", masks=("0664", "0775"), group="examiner"):
         f"    force user = {USER}\n"
         f"    force group = {group}\n"
         "    browsable = no\n"
+        "    smb encrypt = required\n"
         "    hosts allow = 10.0.0.20\n"
     )
 

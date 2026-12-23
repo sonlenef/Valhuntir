@@ -143,6 +143,18 @@ AppArmor profile at `/etc/apparmor.d/bwrap` that grants only `/usr/bin/bwrap`
 the `userns` permission. On older systems with `unprivileged_userns_clone=0`,
 it provides the sysctl command to re-enable user namespaces.
 
+`vhir update` checks the sandbox the installed clients need (bwrap with a user
+namespace; a nested one only when Codex is installed). When AppArmor's
+restriction blocks it, it explains the host-wide effect and asks before it
+changes anything: the fix installs `/etc/apparmor.d/zz-vhir-bwrap`, which lets
+`/usr/bin/bwrap` create user namespaces without restriction (any program on the
+machine can then use bwrap to get one), and turns off Ubuntu's stock
+`bwrap-userns-restrict` profile, which attaches to the same binary. The profile
+is written first and the stock one set aside only after that; if loading fails,
+both are put back as they were. Without a terminal, or after a No, nothing is
+changed and the commands are listed. To undo it:
+`sudo rm -f /etc/apparmor.d/zz-vhir-bwrap /etc/apparmor.d/disable/bwrap-userns-restrict && sudo systemctl reload apparmor`.
+
 `vhir setup test` includes a sandbox health check with the same diagnostic
 cascade.
 
@@ -159,6 +171,7 @@ unsandboxed.
 |------|--------|-------------|
 | MCP | MCP audit log | System-witnessed |
 | HOOK | Claude Code hook log | Framework-witnessed |
+| SHELL | Self-reported command (`supporting_commands` / `vhir exec`) | Examiner-reported |
 | NONE | No audit record | Rejected |
 
 `supporting_commands` are self-reported: each is recorded in forensic-mcp's audit log with a `shell-` ID, and that ID passes the gate as a recorded entry.
@@ -215,9 +228,9 @@ Valhuntir assumes the AI client keeps administrative rights (sudo) on this machi
    - Removing lines from the end of a chain, or restoring an older backup, is detected against a recorded head: with your most recent head, verify says `anchored` only if the chain ends exactly there, and otherwise lists the later lines. Without a head, removal from the end isn't detected, and the result can be exit 0. Removing a whole chain copy is detected only if you supply that chain's head.
    - Removal or reordering elsewhere in a chain is detected when every key that signed it is pinned and wasn't exposed.
    - A pinned head fixes every body, and so every key, at or before its seq.
-6. **What a VALID line covers.** It covers the signed view of the item at decision time. Lines made from 0.6.4 on (line v4) sign view 2: every field except `status`, `approved_at`, `approved_by`, `rejected_at`, `rejected_by`, `rejection_reason`, `examiner_notes`, `content_hash`, `verification`, `modified_at` and `reattested_*`, and for IOCs also `source_findings`, `sightings`, `confidence` and `mitre_techniques`. View 2 signs `source_evidence`, `provenance`, `provenance_warnings` and `examiner_modifications`, and the provenance chain recorded in `artifacts`. Earlier lines (v3) sign view 1, which leaves those four fields out as well, and still verify as they did.
+6. **What a VALID line covers.** It covers the signed view of the item at decision time. Lines made from 0.6.4 on (line v4) sign view 2: every field except `status`, `approved_at`, `approved_by`, `rejected_at`, `rejected_by`, `rejection_reason`, `examiner_notes`, `content_hash`, `verification`, `modified_at` and `reattested_*`, and for IOCs also `source_findings`, `sightings`, `confidence` and `mitre_techniques`. View 2 signs `source_evidence`, `provenance`, `provenance_warnings` and `examiner_modifications`, and the provenance chain recorded in `artifacts`. Lines made in ledger v5 sign view 3, which adds `examiner_notes` to the signed snapshot. Earlier lines (v3) sign view 1, which leaves those four fields out as well, and still verify as they did.
    - A direct approval's line also signs the approval checks' result and, when a check failed, the examiner's override reason (limit 16).
-   - Unsigned: the examiner's note and the rejection reason. In view 1, also the record of original values in `examiner_modifications`. The edited values themselves are signed as part of the item.
+   - Unsigned: the rejection reason (and in views 1 and 2, the examiner's note). In view 1, also the record of original values in `examiner_modifications`. The edited values themselves are signed as part of the item.
    - The four derived IOC fields come from every citing finding, DRAFT and rejected included. They are labelled "derived, not signed".
    - The signature covers the whole recorded item, including fields the display may not show (for example `artifacts`).
    - A cascaded line is signed by the same key, with the same `at`, as its source decision, at a higher seq, and its link is checked (`CASCADE_UNSUPPORTED` otherwise). That it was listed before signing is a property of unmodified code (limit 3).
@@ -228,7 +241,7 @@ Valhuntir assumes the AI client keeps administrative rights (sudo) on this machi
    - A check that doesn't depend on this machine copies the case directory after close (which writes the chain copies) to a clean Valhuntir install on another machine, and runs `vhir review --findings --verify` there, with your own `--expect-key` and `--expect-head`.
    - A machine without the examiners' keys files holds none of their keys, so off this machine every item reads UNANCHORED (exit 3) unless every signing key is pinned with `--expect-key`.
    - `--ledger PATH` (repeatable) reads only the given chain copies, instead of this machine's chain and the case's copies.
-   - No separate verifier ships in this release.
+   - Closing a case (or exporting with `--include-verifier`) also writes a self-contained zero-dependency `vhir-verify.py` script into `ledger/vhir-verify.py` (or beside the export) for standalone air-gapped verification on stock Python 3.11+. Like `vhir review --verify` off this machine, it reports every item UNANCHORED (exit 3) until each signing key is pinned with `--expect-key EXAMINER=SHA256:<fingerprint>`, taken from a record kept outside the case (a valid signature alone doesn't say who signed). `--allow-unanchored` reports internal consistency only, as VALID with a warning.
 9. **Approvals made before 0.6.4** show as "approved before 0.6.4 (before signing)". They carry no signature that 0.6.4 can check. They record that an approval was made, not who made it. Once a case has its first signed line, its 0.6 records are fixed by length and hash, and a 0.6-format record added later doesn't count: an APPROVED item whose only support it is fails as `APPROVED_NO_LINE`. In a case with no signed line yet, a file write can add or remove such a record. `vhir approve --reattest` (optional) adds a signed approval of the current content, dated now; the original record is unchanged.
 10. **Clocks.** `at`, `created_at` and retired dates come from the signer's local clock and aren't verified. Order comes from `seq` within a chain, and across chains from the signed `prior_chains` references.
 11. **Status counters and labels.**
@@ -326,13 +339,13 @@ audit/
 ```
 
 Each entry includes:
-- Unique evidence ID (`{backend}-{examiner}-{date}-{seq}`)
+- Unique evidence ID (`{backend}-{examiner}-{YYYYMMDD}-{ULID}` for MCP backends; `cliexec-{examiner}-{YYYYMMDD}-{NNN}` for `vhir exec`)
 - Tool name and arguments
 - Timestamp
 - Examiner identity
 - Case identifier
 
-Evidence IDs resume sequence numbering across process restarts.
+MCP backends mint 26-character ULIDs, while `vhir exec` daily sequence numbers (`{NNN}`) resume across process restarts.
 
 ## Responsible Use
 

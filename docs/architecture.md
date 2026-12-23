@@ -94,7 +94,7 @@ Forensic tool execution on Windows, with catalog-gated execution — only tools 
 
 Evidence indexing, structured querying, and programmatic enrichment. Connects to a local or remote OpenSearch instance. 16 parsers cover the forensic evidence spectrum. Can run as a stdio MCP server (via gateway), HTTP server (standalone), CLI (`opensearch-ingest`), or vhir plugin (`vhir ingest`).
 
-Hayabusa auto-detection runs after EVTX ingest, applying Hayabusa's own rule set and indexing alerts. The rules come with the Hayabusa install, not with Valhuntir: about 4,900 rule files in the Hayabusa rules folder on a SIFT install (measured with Hayabusa v3.9.0). Two post-ingest enrichment pipelines (triage baseline and threat intelligence) run programmatically with zero LLM token cost.
+Hayabusa auto-detection runs after EVTX ingest, applying Hayabusa's own rule set and indexing alerts. The rules come with the Hayabusa install (`vhir setup hayabusa`), not with Valhuntir: over 4,900 rule files in the Hayabusa rules folder (compatible with Hayabusa v4.5.2). Two post-ingest enrichment pipelines (triage baseline and threat intelligence) run programmatically with zero LLM token cost.
 
 ### forensic-rag-mcp
 
@@ -259,7 +259,7 @@ Nine layers of defense-in-depth protect the integrity of forensic findings. See 
 | L8 | Provenance enforcement (MCP > HOOK > SHELL > NONE) | Structural |
 | L9 | Kernel sandbox (bubblewrap namespaces) | Kernel |
 
-The signed ledger (L2) records every decision with the examiner's signature, which `vhir review --verify` checks; what a verified result does and doesn't show is in the [stated limits](security.md#stated-limits). The other layers are advisory defense-in-depth. Only Claude Code gets L3-L4 and L9. The structural controls (L1, L6, L8) and cryptographic controls (L2, L7) apply to all clients.
+The signed ledger (L2) records every decision with the examiner's signature, which `vhir review --verify` checks; what a verified result does and doesn't show is in the [stated limits](security.md#stated-limits). The other layers are advisory defense-in-depth. Claude Code gets L3-L4 and L9 via its managed settings and sandbox, and Codex on SIFT also enforces L3-L4 and L9 via `/etc/codex/requirements.toml`. The structural controls (L1, L6, L8) and cryptographic controls (L2, L7) apply to all clients.
 
 ## Case Directory Structure
 
@@ -297,21 +297,22 @@ IDs include the examiner name for multi-examiner uniqueness: `F-alice-001`, `T-b
 
 Every MCP tool call is logged to a per-backend JSONL file in the case `audit/` directory. Each entry includes:
 
-- Unique evidence ID (`{backend}-{examiner}-{YYYYMMDD}-{ULID}`)
+- Unique evidence ID (`{backend}-{examiner}-{YYYYMMDD}-{ULID}` for MCP backends; `cliexec-{examiner}-{YYYYMMDD}-{NNN}` for `vhir exec`)
 - Tool name and arguments
 - Timestamp
 - Examiner identity
 - Case identifier
 - Result summary
 
-Evidence IDs resume sequence numbering across process restarts. When Claude Code or Codex is the client, a PostToolUse hook also records each shell command, while a case is active, to `audit/claude-code.jsonl` with SHA-256 hashes.
+MCP backends mint 26-character ULIDs, while `vhir exec` sequence numbers (`{NNN}`) resume numbering across process restarts. When Claude Code or Codex is the client, a PostToolUse hook also records each shell command, while a case is active, to `audit/claude-code.jsonl` with SHA-256 hashes (or `~/.vhir/logs/no-case-audit.jsonl` when no case is active).
 
 Findings recorded via `record_finding()` are classified by provenance tier based on audit trail evidence:
 
 | Tier | Source | Trust Level |
 |------|--------|-------------|
 | MCP | MCP audit log | System-witnessed (highest) |
-| HOOK | Claude Code hook log | Framework-witnessed |
+| HOOK | Claude Code / Codex hook log | Framework-witnessed |
+| SHELL | Self-reported command (`supporting_commands` / `vhir exec`) | Examiner/tool-reported |
 | NONE | No audit record | Rejected by hard gate |
 
 `supporting_commands` are self-reported: each is recorded in forensic-mcp's audit log with a `shell-` ID, and that ID passes the gate as a recorded entry.

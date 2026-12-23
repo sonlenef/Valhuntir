@@ -59,7 +59,12 @@ def _all_spellings():
     records, want = [], {}
     for n, (s, id_) in enumerate(SPELLINGS):
         for form in ("own", "sep"):
-            value = f"value-{form}-{n:03d}"
+            if id_ == "ipv4-addr":
+                value = f"8.8.{1 if form == 'own' else 2}.{n + 1}"
+            elif id_ == "ipv6-addr":
+                value = f"2606:4700::{1 if form == 'own' else 2}:{n + 1:x}"
+            else:
+                value = f"value-{form}-{n:03d}"
             records.append(_r(len(records) + 1, value, _forms(s)[form]))
             want.setdefault(LABEL[id_], []).append(value)
     return records, {k: sorted(want[k]) for k in sorted(want)}

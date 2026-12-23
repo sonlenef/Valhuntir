@@ -105,6 +105,20 @@ def _install_rerun() -> str:
     return _setup_rerun(manifest if isinstance(manifest, dict) else {})
 
 
+def _wintools_configured_local() -> bool:
+    """True when samba.yaml configures a wintools share (no main.py import)."""
+    import yaml
+
+    samba_cfg = Path.home() / ".vhir" / "samba.yaml"
+    if not samba_cfg.is_file():
+        return False
+    try:
+        data = yaml.safe_load(samba_cfg.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return False
+    return bool(isinstance(data, dict) and data.get("share_name"))
+
+
 def _run_connectivity_test(sift_tools: bool = True) -> None:
     """Test connectivity to the gateway and all MCP backends.
 
@@ -122,9 +136,7 @@ def _run_connectivity_test(sift_tools: bool = True) -> None:
     print("  Valhuntir Connectivity Test")
     print("=" * 60)
 
-    from vhir_cli.main import _wintools_configured
-
-    if _wintools_configured():  # before every early return below
+    if _wintools_configured_local():  # before every early return below
         from vhir_cli.commands.join import samba_include_check
 
         kind, text = samba_include_check()
@@ -145,14 +157,33 @@ def _run_connectivity_test(sift_tools: bool = True) -> None:
         if sift_tools:
             _print_sift_tools_warning()
         return
-    bwrap = shutil.which("bwrap")
-    if not bwrap:
-        print("    bwrap: NOT INSTALLED — kernel sandbox (L9) unavailable")
-        print("    Install: sudo apt install bubblewrap")
+    if sys.platform == "win32":
+        bwrap = None
+        print("    bwrap: N/A on Windows (bubblewrap is Linux-only)")
+    elif sys.platform == "darwin":
+        bwrap = None
+        print("    bwrap: N/A on macOS (Claude Code uses macOS Seatbelt sandbox-exec)")
     else:
+        bwrap = shutil.which("bwrap")
+        if not bwrap:
+            print("    bwrap: NOT INSTALLED — kernel sandbox (L9) unavailable")
+            print("    Install: sudo apt install bubblewrap")
+    if bwrap:
+        true_bin = "/bin/true" if Path("/bin/true").exists() else "/usr/bin/true"
+        unshare_bin = shutil.which("unshare")
+        inner_cmd = [unshare_bin, "-Ur", true_bin] if unshare_bin else [true_bin]
         try:
             result = subprocess.run(
-                [bwrap, "--ro-bind", "/", "/", "--unshare-net", "--", "/bin/true"],
+                [
+                    bwrap,
+                    "--ro-bind",
+                    "/",
+                    "/",
+                    "--unshare-user",
+                    "--unshare-net",
+                    "--",
+                    *inner_cmd,
+                ],
                 capture_output=True,
                 text=True,
                 timeout=5,
@@ -161,7 +192,9 @@ def _run_connectivity_test(sift_tools: bool = True) -> None:
             result = None
             print("    bwrap: FAIL — test timed out (5s)")
             print("    bwrap may be hanging on a kernel call.")
-            print("    Run: timeout 5 bwrap --ro-bind / / --unshare-net -- /bin/true")
+            print(
+                "    Run: timeout 5 bwrap --ro-bind / / --unshare-user --unshare-net -- /bin/true"
+            )
         except Exception as e:
             result = None
             print(f"    bwrap: ERROR ({e})")
@@ -241,8 +274,8 @@ def _run_connectivity_test(sift_tools: bool = True) -> None:
                 if bwrap_err:
                     print(f"    bwrap stderr: {bwrap_err}")
                 print(
-                    "    Fix: sudo apparmor_parser -rT /etc/apparmor.d/bwrap"
-                    " (or reboot)"
+                    "    Fix: sudo apparmor_parser -rTW /etc/apparmor.d/bwrap"
+                    " (or /etc/apparmor.d/zz-vhir-bwrap, or reboot)"
                 )
                 print(f"    If no profile exists, re-run: {_install_rerun()}")
             elif _sysctl("kernel.unprivileged_userns_clone") == "0":
@@ -267,7 +300,9 @@ def _run_connectivity_test(sift_tools: bool = True) -> None:
                 print("    bwrap: FAIL — cannot create network namespace")
                 if bwrap_err:
                     print(f"    bwrap stderr: {bwrap_err}")
-                print("    Run: bwrap --ro-bind / / --unshare-net -- /bin/true")
+                print(
+                    "    Run: bwrap --ro-bind / / --unshare-user --unshare-net -- /bin/true"
+                )
 
     # --- Socat check (sandbox network proxy requires it) ---
     socat = shutil.which("socat")
@@ -328,11 +363,25 @@ def _run_connectivity_test(sift_tools: bool = True) -> None:
     health_url = f"{gateway_url}/health"
     print(f"\n  Gateway: {gateway_url}")
 
+    if (
+        sys.platform == "linux"
+        and (
+            Path.home() / ".config" / "systemd" / "user" / "vhir-gateway.service"
+        ).is_file()
+    ):
+        from vhir_cli.commands.update import systemd_linger_status
+
+        linger_ok, linger_user = systemd_linger_status()
+        if not linger_ok and linger_user:
+            print(
+                f"  WARNING: Systemd user linger is not enabled for {linger_user}"
+                " — vhir-gateway stops at SSH logout."
+            )
+            print(f"    Fix: sudo loginctl enable-linger {linger_user}")
+
     # Fetch health with retries for startup delay (~6s typical)
-    data = None
-    urlopen_kwargs = {"timeout": 15}
-    if ssl_ctx is not None:
-        urlopen_kwargs["context"] = ssl_ctx
+    data: dict[str, object] | None = None
+    elapsed = 0.0
     # Poll every 2s for up to 60s — backends need time to start (triage DB ~37s)
     said_starting = False
     max_attempts = 30
@@ -340,9 +389,15 @@ def _run_connectivity_test(sift_tools: bool = True) -> None:
         try:
             req = urllib.request.Request(health_url)
             start = time.time()
-            with urllib.request.urlopen(req, **urlopen_kwargs) as resp:
-                elapsed = (time.time() - start) * 1000
-                data = json.loads(resp.read())
+            if ssl_ctx is not None:
+                with urllib.request.urlopen(req, timeout=15, context=ssl_ctx) as resp:
+                    elapsed = (time.time() - start) * 1000
+                    loaded = json.loads(resp.read())
+            else:
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    elapsed = (time.time() - start) * 1000
+                    loaded = json.loads(resp.read())
+            data = loaded if isinstance(loaded, dict) else {}
             # The gateway answers while its boot start runs: wait for it
             if data.get("status") != "starting" or attempt == max_attempts - 1:
                 break
@@ -359,21 +414,31 @@ def _run_connectivity_test(sift_tools: bool = True) -> None:
                 time.sleep(2)
             else:
                 print("  Gateway: OFFLINE — is the gateway running?")
-                print(
-                    "    Start with: systemctl --user start vhir-gateway"
-                    " (or ~/.vhir/start-gateway.sh if you started it by hand)"
-                )
+                if sys.platform == "linux":
+                    print(
+                        "    Start with: systemctl --user start vhir-gateway"
+                        " (or ~/.vhir/start-gateway.sh if you started it by hand)"
+                    )
+                else:
+                    print(
+                        "    Check that the SIFT gateway is running and reachable"
+                        " (see ~/.vhir/config.yaml)."
+                    )
                 return
         except Exception as e:  # its text can be the server's (a bad status line)
             print(f"  Gateway: ERROR ({_lc_shown(str(e))})")
             return
+
+    if not isinstance(data, dict):
+        return
 
     # /health's text, each control character escaped
     status = _lc_shown(str(data.get("status", "unknown")))
     tools_count = _lc_shown(str(data.get("tools_count", 0)))
     print(f"  Status: {status} ({tools_count} tools, {elapsed:.0f}ms)")
 
-    backends = data.get("backends", {})
+    raw_backends = data.get("backends", {})
+    backends = raw_backends if isinstance(raw_backends, dict) else {}
     if not backends:
         print("\n  No backends configured.")
         return

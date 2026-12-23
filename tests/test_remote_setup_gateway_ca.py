@@ -87,7 +87,7 @@ def _ca(folder: Path, name: str):
     """A CA key and certificate, its PEM written to folder/<name>.pem."""
     key = ec.generate_private_key(ec.SECP256R1())
     subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
-    now = datetime.datetime.now(datetime.timezone.utc)
+    now = datetime.datetime.now(datetime.UTC)
     cert = (
         x509.CertificateBuilder()
         .subject_name(subject)
@@ -121,7 +121,7 @@ def _ca(folder: Path, name: str):
 def _leaf(folder: Path, ca_key, ca_cert) -> tuple[str, str]:
     """The gateway's certificate for 127.0.0.1, signed by the CA."""
     key = ec.generate_private_key(ec.SECP256R1())
-    now = datetime.datetime.now(datetime.timezone.utc)
+    now = datetime.datetime.now(datetime.UTC)
     cert = (
         x509.CertificateBuilder()
         .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "gw")]))

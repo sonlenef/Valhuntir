@@ -28,13 +28,19 @@ def cred():
 
 
 def test_a_new_credential_opens_with_its_passphrase_only(cred):
-    assert cred["schema"] == 3 and cred["kdf"] == {
-        "alg": "pbkdf2-sha256",
-        "iterations": 600000,
+    assert cred["schema"] == 4 and cred["kdf"] == {
+        "alg": "argon2id",
+        "memory_kib": 65536,
+        "iterations": 3,
+        "lanes": 4,
     }
     assert keys.check_password(cred, PW) and not keys.check_password(cred, PW + "x")
     private = keys.open_key(cred, "steve", PW)
     assert keys.b64(keys.public_raw(private)) == keys.active(cred)["public_key"]
+    ok, unlocked = keys.unlock_active(cred, "steve", PW)
+    assert ok and unlocked is not None
+    assert keys.public_raw(unlocked) == keys.public_raw(private)
+    assert keys.unlock_active(cred, "steve", PW + "x") == (False, None)
     with pytest.raises(keys.KeyUnwrapFailed):
         keys.open_key(cred, "steve", PW + "x")
 
@@ -56,14 +62,15 @@ def test_the_stored_verifier_opens_nothing(cred):
         keys.unwrap(keys.active(cred), stored, "steve")
     seed_key = Ed25519PrivateKey.from_private_bytes(stored)
     assert keys.b64(keys.public_raw(seed_key)) != keys.active(cred)["public_key"]
-    assert hmac.new(stored, b"x", hashlib.sha256).digest() != keys.derive_kek(
-        PW, cred["salt_ledger"]
-    )
+    _, v4_kek = keys.derive_v4_pair(PW, cred["salt_auth"], cred["salt_ledger"])
+    assert hmac.new(stored, b"x", hashlib.sha256).digest() != v4_kek
 
 
 def test_the_two_derivations_differ_even_with_equal_salts():
     salt = "ab" * 32
     assert keys.derive_auth(PW, salt) != keys.derive_kek(PW, salt).hex()
+    auth_v4, kek_v4 = keys.derive_v4_pair(PW, salt, "cd" * 32)
+    assert auth_v4 != kek_v4.hex()
 
 
 def test_a_swapped_public_key_doesn_t_open(cred):
@@ -93,14 +100,33 @@ def test_a_replaced_wrapped_key_doesn_t_open(cred):
 @pytest.mark.parametrize(
     "change",
     [
-        lambda d: d["kdf"].update(iterations=1000),
-        lambda d: d["kdf"].update(alg="argon2id"),
+        lambda d: d["kdf"].update(memory_kib=1024),
+        lambda d: d["kdf"].update(iterations=1),
+        lambda d: d["kdf"].update(lanes=0),
+        lambda d: d["kdf"].update(alg="pbkdf2-sha256"),
         lambda d: d.update(schema=2),
         lambda d: d.update(salt_auth="zz"),
+        lambda d: d.update(salt_auth="ab" * 8),  # < 16 bytes
+        lambda d: d.update(salt_ledger=d["salt_auth"]),  # non-independent salts
         lambda d: d["keys"][0].update(public_key="AAAA"),
+        lambda d: d["keys"][0].update(
+            public_key="AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        ),  # E[8] identity torsion point
         lambda d: d["keys"].append(dict(d["keys"][0])),  # two active keys
     ],
-    ids=["iterations", "alg", "schema", "salt", "public key", "two active"],
+    ids=[
+        "memory_kib",
+        "iterations",
+        "lanes",
+        "alg",
+        "schema",
+        "salt_hex",
+        "salt_short",
+        "salt_equal",
+        "public_key_len",
+        "public_key_torsion",
+        "two_active",
+    ],
 )
 def test_a_weaker_or_malformed_file_is_refused(cred, change):
     change(cred)
@@ -129,6 +155,25 @@ def test_a_password_change_rewraps_the_same_key(cred):
     keys.open_key(new, "steve", "a different long passphrase")
     with pytest.raises(keys.KeyUnwrapFailed):
         keys.open_key(new, "steve", PW)
+
+
+def test_schema3_credential_still_loads_and_upgrades_in_place_on_rewrap():
+    v3 = keys.new_credential("steve", PW, schema=3)
+    assert v3["schema"] == 3 and v3["kdf"]["alg"] == "pbkdf2-sha256"
+    keys.save("steve", v3)
+    loaded = keys.load("steve")
+    assert loaded == v3
+    assert keys.check_password(loaded, PW)
+    orig_pub = keys.active(loaded)["public_key"]
+    orig_fp = keys.key_fingerprint(keys.active(loaded))
+    upgraded = keys.rewrap(loaded, "steve", PW, "upgraded to argon2id phrase")
+    assert upgraded["schema"] == 4 and upgraded["kdf"]["alg"] == "argon2id"
+    assert keys.active(upgraded)["public_key"] == orig_pub
+    assert keys.key_fingerprint(keys.active(upgraded)) == orig_fp
+    assert keys.check_password(upgraded, "upgraded to argon2id phrase")
+    assert keys.public_raw(
+        keys.open_key(upgraded, "steve", "upgraded to argon2id phrase")
+    ) == keys.unb64(orig_pub)
 
 
 def test_a_replaced_key_keeps_the_old_one_as_retired(cred):
@@ -190,7 +235,7 @@ def test_every_wrap_uses_a_fresh_nonce(cred):
     """AES-GCM under one key must never reuse a nonce: wrapping the same key
     under the same KEK twice gives two different nonces."""
     private = keys.open_key(cred, "steve", PW)
-    kek = keys.derive_kek(PW, cred["salt_ledger"])
+    _, kek = keys.derive_v4_pair(PW, cred["salt_auth"], cred["salt_ledger"])
     blobs = [keys.unb64(keys.wrap(private, kek, "steve")[1]) for _ in range(3)]
     assert len({b[:12] for b in blobs}) == 3
 

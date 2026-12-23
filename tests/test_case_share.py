@@ -132,7 +132,8 @@ def test_a_box_joined_with_vhirs_share_is_repointed_under_it(sudo, tmp_path):
     assert conf == (
         f"[vhir-cases]\n    path = {case}\n    valid users = vhir-smb\n    read only = no\n"
         "    create mask = 0664\n    directory mask = 0775\n    force user = ex1\n"
-        "    force group = ex1\n    browsable = no\n    hosts allow = 192.0.2.5\n"
+        "    force group = ex1\n    browsable = no\n    smb encrypt = required\n"
+        "    hosts allow = 192.0.2.5\n"
     )
     assert [c[0] for c in rest][-1] == [
         "smbcontrol",
@@ -150,7 +151,8 @@ def test_a_box_joined_with_the_old_share_keeps_it_until_it_joins_again(sudo, tmp
     assert conf == (
         f"[cases]\n    path = {case}\n    valid users = vhir-smb\n    read only = no\n"
         "    create mask = 0644\n    directory mask = 0755\n    force user = ex1\n"
-        "    force group = sift\n    browsable = no\n    hosts allow = 192.0.2.5\n"
+        "    force group = sift\n    browsable = no\n    smb encrypt = required\n"
+        "    hosts allow = 192.0.2.5\n"
     )
     assert [c[0] for c in rest][-1] == ["smbcontrol", "smbd", "close-share", "cases"]
 

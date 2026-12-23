@@ -55,7 +55,7 @@ def case(tmp_path, monkeypatch):
     )
     save_timeline(
         case_dir,
-        [{"id": "T-tester-001", "status": "DRAFT", "timestamp": "2023-01-29T08:00:00Z",
+        [{"id": "T-tester-001", "status": "APPROVED", "timestamp": "2023-01-29T08:00:00Z",
           "description": TITLE}],
     )  # fmt: skip
     sign_approved(case_dir)  # only verified approvals are reported as approved

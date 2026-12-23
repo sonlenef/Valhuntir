@@ -591,6 +591,10 @@ class Run:
         mp.setattr(upd, "_BWRAP_PROFILE_PATH", self.tmp / "apparmor.d" / "bwrap")
         if k["real_password_dir"]:
             mp.setattr(upd, "_ensure_password_dir", _REAL_ENSURE_PASSWORD_DIR)
+            mp.setattr(upd, "_PASSWORDS_DIR", self.tmp / "missing_passwords")
+            mp.setattr(upd, "_PINS_DIR", self.tmp / "missing_pins")
+        else:
+            upd._PASSWORDS_DIR.mkdir(parents=True, exist_ok=True)
         stub(mp, approval_auth, "getpass_prompt", self._getpass, calls="any")
         stub(mp, setup, "_run_connectivity_test", lambda *a, **kw: None, calls="any")
         stub(mp, controls, "applied", lambda *a, **kw: (False, ""), calls="any")
@@ -713,8 +717,6 @@ class Run:
         if unknown:
             raise HarnessError(f"unknown knobs {sorted(unknown)}")
         k.update(kw)
-        if k["real_password_dir"] and Path("/var/lib/vhir/passwords").exists():
-            raise HarnessError("/var/lib/vhir/passwords exists here: run in the rig")
         self._prepare(k)
         self._patch(k)
         snap = _snapshot()

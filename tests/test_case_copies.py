@@ -469,11 +469,11 @@ def test_update_makes_the_signing_folders_it_lacks(tmp_path, monkeypatch):
         lambda argv, **k: made.append(argv) or types.SimpleNamespace(returncode=0, stderr=""),
     )  # fmt: skip
     update._ensure_signing_dirs()
-    (cmd,) = made
-    assert (
-        cmd[:3] == ["sudo", "sh", "-c"] and f"mkdir -p {tmp_path / 'ledger'}" in cmd[3]
-    )
-    assert "chmod 700" in cmd[3]
+    install_cmd, find_cmd, chmod_cmd = made
+    assert install_cmd[:5] == ["sudo", "install", "-d", "-m", "0700"]
+    assert str(tmp_path / "ledger") in install_cmd
+    assert find_cmd[:3] == ["sudo", "find", str(tmp_path / "ledger")]
+    assert chmod_cmd == ["sudo", "chmod", "0700", "--", str(tmp_path / "ledger")]
 
 
 @pytest.mark.parametrize("state", ["schema3", "none", "legacy"])

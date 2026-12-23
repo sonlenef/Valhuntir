@@ -21,7 +21,9 @@ PROMPTS = {
     "_prompt_gateway_token": "Bearer token: ",
 }
 CHILD = (
-    "import sys\n"
+    "import fcntl, os, sys, termios\n"
+    "if os.isatty(0):\n"
+    "    fcntl.ioctl(0, termios.TIOCSCTTY, 0)\n"
     "from vhir_cli.commands import client_setup as c\n"
     "got = getattr(c, sys.argv[1])()\n"
     "open(sys.argv[2], 'w').write(got)\n"
@@ -44,19 +46,26 @@ def _read_until(fd: int, want: bytes, seen: bytearray, limit: float = 20) -> Non
 @pytest.mark.parametrize(("func", "prompt"), list(PROMPTS.items()), ids=list(PROMPTS))
 def test_a_token_typed_on_a_terminal_is_not_shown(tmp_path, func, prompt):
     out = tmp_path / "got"
-    pid, fd = pty.fork()
-    if pid == 0:  # the child: its terminal is the pseudo-terminal
-        os.execv(sys.executable, [sys.executable, "-c", CHILD, func, str(out)])
+    master_fd, slave_fd = pty.openpty()
+    proc = subprocess.Popen(
+        [sys.executable, "-c", CHILD, func, str(out)],
+        stdin=slave_fd,
+        stdout=slave_fd,
+        stderr=slave_fd,
+        start_new_session=True,
+        close_fds=True,
+    )
+    os.close(slave_fd)
     screen = bytearray()
     try:
-        _read_until(fd, prompt.encode(), screen)
+        _read_until(master_fd, prompt.encode(), screen)
         assert prompt.encode() in screen, bytes(screen)
-        os.write(fd, TOKEN.encode() + b"\n")
-        _read_until(fd, b"\x00never", screen)  # all it shows, to its end
+        os.write(master_fd, TOKEN.encode() + b"\n")
+        _read_until(master_fd, b"\x00never", screen)  # all it shows, to its end
     finally:
-        _, status = os.waitpid(pid, 0)
-        os.close(fd)
-    assert os.waitstatus_to_exitcode(status) == 0, bytes(screen)
+        returncode = proc.wait(timeout=20)
+        os.close(master_fd)
+    assert returncode == 0, bytes(screen)
     assert out.read_text() == TOKEN
     assert TOKEN.encode() not in screen, bytes(screen)
     assert TOKEN[:12].encode() not in screen, bytes(screen)

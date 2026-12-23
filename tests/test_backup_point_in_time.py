@@ -176,6 +176,7 @@ def test_a_different_copy_in_the_case_is_moved_beside_in_the_backup_and_verifies
     case = _case(tmp_path)
     case_copies.write_case_copies(CID, case)
     copy = next((case / "ledger" / "chains").glob("*.jsonl"))
+    copy.chmod(0o644)
     copy.write_bytes(copy.read_bytes().replace(b'"seq":1', b'"seq":1 ', 1) + b"{}\n")
     b = _backup(case, tmp_path)
     assert _box() in _chains(b) and B._verify_backup(b)

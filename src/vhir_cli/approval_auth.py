@@ -18,14 +18,23 @@ lockout is kept here, shared by the CLI and the portal.
 from __future__ import annotations
 
 import codecs
+import contextlib
+import errno
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
+import stat
 import sys
 import tempfile
+import threading
 import time
+import unicodedata
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
 
 try:
     import termios
@@ -34,10 +43,19 @@ try:
     _HAS_TERMIOS = True
 except ImportError:
     _HAS_TERMIOS = False
-from pathlib import Path
 
 import yaml
 
+from vhir_cli._platform import (
+    O_CLOEXEC,
+    O_NOFOLLOW,
+    O_NONBLOCK,
+    fchmod_safe,
+    fsync_dir,
+    is_reparse_or_symlink,
+    lock_ex,
+    unlock,
+)
 from vhir_cli.display import display_safe
 
 PBKDF2_ITERATIONS = 600_000
@@ -47,8 +65,9 @@ _LOCKOUT_FILE = Path.home() / ".vhir" / ".password_lockout"
 _MIN_PASSWORD_LENGTH = 8
 _PASSWORDS_DIR = Path("/var/lib/vhir/passwords")
 
-
 _EXAMINER_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,19}$")
+_COMBINING_MARKS = frozenset({"Mn", "Me"})
+_LOCKOUT_LOCAL = threading.local()
 
 
 def _validate_examiner_name(analyst: str) -> None:
@@ -63,11 +82,11 @@ def _password_file(passwords_dir: Path, analyst: str) -> Path:
     return passwords_dir / f"{analyst}.json"
 
 
-def _load_password_entry(passwords_dir: Path, analyst: str) -> dict | None:
+def _load_password_entry(passwords_dir: Path, analyst: str) -> dict[str, Any] | None:
     """Load password entry from per-examiner JSON file. Returns None if missing."""
     path = _password_file(passwords_dir, analyst)
     try:
-        data = json.loads(path.read_text())
+        data = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(data, dict) and "hash" in data and "salt" in data:
             return data
     except (OSError, json.JSONDecodeError, ValueError):
@@ -75,43 +94,28 @@ def _load_password_entry(passwords_dir: Path, analyst: str) -> dict | None:
     return None
 
 
-def _save_password_entry(passwords_dir: Path, analyst: str, entry: dict) -> None:
+def _save_password_entry(
+    passwords_dir: Path, analyst: str, entry: dict[str, Any]
+) -> None:
     """Write password entry atomically with 0o600 permissions."""
     _validate_examiner_name(analyst)
     passwords_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     path = _password_file(passwords_dir, analyst)
     fd, tmp_path = tempfile.mkstemp(dir=str(passwords_dir), suffix=".tmp")
     try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w") as f:
+        fchmod_safe(fd, 0o600, Path(tmp_path))
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(entry, f)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_path, str(path))
+        fsync_dir(passwords_dir)
     except BaseException:
         try:
             os.unlink(tmp_path)
         except OSError:
             pass
         raise
-
-
-def _maybe_migrate_pin_dir() -> None:
-    """Migrate /var/lib/vhir/pins/ → /var/lib/vhir/passwords/ if needed."""
-    old_dir = Path("/var/lib/vhir/pins")
-    if old_dir.is_dir() and not _PASSWORDS_DIR.is_dir():
-        try:
-            old_dir.rename(_PASSWORDS_DIR)
-        except OSError:
-            pass
-
-    # Migrate lockout file: .pin_lockout → .password_lockout
-    old_lockout = Path.home() / ".vhir" / ".pin_lockout"
-    if old_lockout.exists() and not _LOCKOUT_FILE.exists():
-        try:
-            old_lockout.rename(_LOCKOUT_FILE)
-        except OSError:
-            pass
 
 
 def _maybe_migrate(config_path: Path, passwords_dir: Path, analyst: str) -> None:
@@ -124,7 +128,6 @@ def _maybe_migrate(config_path: Path, passwords_dir: Path, analyst: str) -> None
     if _load_password_entry(passwords_dir, analyst) is not None:
         return
     config = _load_config(config_path)
-    # Check both new key and legacy key
     section = config.get("passwords", config.get("pins", {}))
     entry = section.get(analyst) if isinstance(section, dict) else None
     if not entry or "hash" not in entry or "salt" not in entry:
@@ -135,7 +138,6 @@ def _maybe_migrate(config_path: Path, passwords_dir: Path, analyst: str) -> None
         )
     except OSError:
         return  # New location not writable — keep using old
-    # Strip from config.yaml (both keys)
     for key in ("passwords", "pins"):
         if key in config and analyst in config[key]:
             del config[key][analyst]
@@ -147,7 +149,7 @@ def _maybe_migrate(config_path: Path, passwords_dir: Path, analyst: str) -> None
 def require_tty_confirmation(prompt: str) -> bool:
     """Prompt y/N via /dev/tty. Returns True if confirmed."""
     try:
-        tty = open("/dev/tty")
+        tty_file = open("/dev/tty")
     except OSError:
         print(
             "No terminal available (/dev/tty). Cannot confirm interactively.",
@@ -158,10 +160,10 @@ def require_tty_confirmation(prompt: str) -> bool:
         # it can name a file: its controls shown as "?" before the examiner answers
         sys.stderr.write(display_safe(prompt))
         sys.stderr.flush()
-        response = tty.readline().strip().lower()
+        response = tty_file.readline().strip().lower()
         return response == "y"
     finally:
-        tty.close()
+        tty_file.close()
 
 
 def read_tty_line(prompt: str) -> str | None:
@@ -169,19 +171,23 @@ def read_tty_line(prompt: str) -> str | None:
     when there is no terminal. Never stdin, so a pipe or a file can't supply
     it."""
     try:
-        tty = open("/dev/tty")
+        tty_file = open("/dev/tty")
     except OSError:
         return None
     try:
         sys.stderr.write(prompt)
         sys.stderr.flush()
-        return tty.readline().strip()
+        return tty_file.readline().strip()
     finally:
-        tty.close()
+        tty_file.close()
 
 
 def verify_password(
-    config_path: Path, analyst: str, password: str, *, passwords_dir: Path | None = None
+    config_path: Path,
+    analyst: str,
+    password: str,
+    *,
+    passwords_dir: Path | None = None,
 ) -> str | None:
     """The reading of `password` that reproduces the stored hash (new
     location, fallback old), or None. That is the typed text, or for a 0.6
@@ -190,7 +196,6 @@ def verify_password(
     _maybe_migrate(config_path, passwords_dir, analyst)
     entry = _load_password_entry(passwords_dir, analyst)
     if entry is None:
-        # Fallback: legacy config.yaml
         config = _load_config(config_path)
         section = config.get("passwords", config.get("pins", {}))
         entry = section.get(analyst) if isinstance(section, dict) else None
@@ -204,11 +209,14 @@ def verify_password(
 
     def matches(text: str) -> bool:
         computed = hashlib.pbkdf2_hmac(
-            "sha256", text.encode(), salt, PBKDF2_ITERATIONS
+            "sha256", text.encode("utf-8"), salt, PBKDF2_ITERATIONS
         ).hex()
         return secrets.compare_digest(computed, stored_hash)
 
-    if matches(password):
+    nfc_pw = unicodedata.normalize("NFC", password)
+    if matches(nfc_pw):
+        return nfc_pw
+    if nfc_pw != password and matches(password):
         return password
     # 0.6 read each byte on its own, so a non-ASCII password was stored as
     # that reading. Accept it, and mark the entry for the upgrade at the
@@ -228,29 +236,140 @@ def _mark_legacy_decoding(passwords_dir: Path, analyst: str) -> None:
     try:
         _save_password_entry(passwords_dir, analyst, {**entry, "legacy_decoding": True})
     except OSError:
-        pass  # the password was accepted; the mark is a hint for the upgrade
+        pass  # the passphrase was accepted; the mark is a hint for the upgrade
+
+
+@contextlib.contextmanager
+def lockout_guard() -> Iterator[None]:
+    """Serialize concurrent access to `_LOCKOUT_FILE` across CLI and portal
+    processes via a companion `.lock` descriptor."""
+    depth = getattr(_LOCKOUT_LOCAL, "depth", 0)
+    if depth > 0:
+        _LOCKOUT_LOCAL.depth = depth + 1
+        try:
+            yield
+        finally:
+            _LOCKOUT_LOCAL.depth = depth
+        return
+
+    lock_path = _LOCKOUT_FILE.with_name(_LOCKOUT_FILE.name + ".lock")
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_CREAT | os.O_RDWR | O_NOFOLLOW | O_CLOEXEC
+        lock_fd = os.open(lock_path, flags, 0o600)
+        fchmod_safe(lock_fd, 0o600, lock_path)
+    except OSError:
+        # If the lock file cannot be opened (e.g. unwritable parent or symlink),
+        # proceed so `_load_failures_state` can fail closed if `_LOCKOUT_FILE`
+        # is tampered with.
+        yield
+        return
+
+    lock_ex(lock_fd)
+    _LOCKOUT_LOCAL.depth = 1
+    try:
+        yield
+    finally:
+        _LOCKOUT_LOCAL.depth = 0
+        try:
+            unlock(lock_fd)
+        finally:
+            os.close(lock_fd)
+
+
+def _no_dup_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate key: {k!r}")
+        out[k] = v
+    return out
+
+
+def _is_valid_timestamp(v: object) -> bool:
+    return (
+        isinstance(v, (int, float))
+        and not isinstance(v, bool)
+        and math.isfinite(float(v))
+    )
+
+
+def _load_failures_state() -> tuple[bool, dict[str, list[float]]]:
+    """Read `_LOCKOUT_FILE` safely.
+
+    Returns `(corrupt, records)`:
+    - `(False, {})` when `_LOCKOUT_FILE` does not exist yet.
+    - `(False, parsed)` when `_LOCKOUT_FILE` is a valid regular JSON object
+      mapping analyst names to lists of finite numeric timestamps.
+    - `(True, {})` (fail-closed!) on any symlink, non-regular file, unreadable
+      permission error, JSON syntax/duplicate-key error, or schema corruption.
+    """
+    if is_reparse_or_symlink(_LOCKOUT_FILE):
+        return True, {}
+    flags = os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+    try:
+        fd = os.open(_LOCKOUT_FILE, flags)
+    except FileNotFoundError:
+        return False, {}
+    except OSError:
+        return True, {}
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return True, {}
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > (1 << 20):
+                return True, {}
+            chunks.append(chunk)
+        raw = b"".join(chunks).decode("utf-8")
+        parsed = json.loads(raw, object_pairs_hook=_no_dup_pairs)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return True, {}
+    finally:
+        os.close(fd)
+
+    if not isinstance(parsed, dict):
+        return True, {}
+    validated: dict[str, list[float]] = {}
+    for k, vals in parsed.items():
+        if not isinstance(k, str) or not isinstance(vals, list):
+            return True, {}
+        if not all(_is_valid_timestamp(item) for item in vals):
+            return True, {}
+        validated[k] = [float(item) for item in vals]
+    return False, validated
 
 
 def _load_failures() -> dict[str, list[float]]:
-    """Load failure timestamps from disk. Returns {} on missing/corrupt file."""
-    try:
-        data = json.loads(_LOCKOUT_FILE.read_text())
-        if isinstance(data, dict):
-            return data
-    except (OSError, json.JSONDecodeError, ValueError):
-        pass
-    return {}
+    """Load failure timestamps from disk (returns `{}` when absent; raises no
+    exception). Callers checking lockout use `_load_failures_state()` so
+    corrupt files fail closed."""
+    with lockout_guard():
+        corrupt, data = _load_failures_state()
+        return {} if corrupt else data
 
 
 def _save_failures(data: dict[str, list[float]]) -> None:
-    """Write failure timestamps to disk with 0o600 permissions."""
+    """Write failure timestamps atomically to disk with 0o600 permissions."""
+    if is_reparse_or_symlink(_LOCKOUT_FILE):
+        raise OSError(errno.ELOOP, f"Refusing symlink lockout path: {_LOCKOUT_FILE}")
     _LOCKOUT_FILE.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(dir=str(_LOCKOUT_FILE.parent), suffix=".tmp")
     try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w") as f:
+        fchmod_safe(fd, 0o600, Path(tmp_path))
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp_path, str(_LOCKOUT_FILE))
+        fsync_dir(_LOCKOUT_FILE.parent)
     except BaseException:
         try:
             os.unlink(tmp_path)
@@ -259,25 +378,52 @@ def _save_failures(data: dict[str, list[float]]) -> None:
         raise
 
 
+def _recent_clamped(timestamps: list[float], now: float) -> list[float]:
+    """Filter timestamps within `_LOCKOUT_SECONDS`, clamping future timestamps
+    (`min(float(t), now)`) so NTP backward clock steps cannot extend a 15-minute
+    lockout into months or years."""
+    recent: list[float] = []
+    for t in timestamps:
+        clamped = min(float(t), now)
+        if 0.0 <= now - clamped < _LOCKOUT_SECONDS:
+            recent.append(clamped)
+    return recent
+
+
 def _recent_failure_count(analyst: str) -> int:
-    """Count failures within the lockout window."""
-    now = time.time()
-    failures = _load_failures().get(analyst, [])
-    return sum(1 for t in failures if now - t < _LOCKOUT_SECONDS)
+    """Count failures within the lockout window (failing closed to
+    `_MAX_PASSWORD_ATTEMPTS` if `_LOCKOUT_FILE` is corrupt)."""
+    with lockout_guard():
+        corrupt, records = _load_failures_state()
+        if corrupt:
+            return _MAX_PASSWORD_ATTEMPTS
+        now = time.time()
+        return len(_recent_clamped(records.get(analyst, []), now))
 
 
 def _check_lockout(analyst: str) -> None:
-    """Exit if analyst is locked out from too many failed attempts."""
-    if _recent_failure_count(analyst) >= _MAX_PASSWORD_ATTEMPTS:
+    """Exit if analyst is locked out from too many failed attempts or if the
+    lockout state file is corrupt (fail-closed)."""
+    with lockout_guard():
+        corrupt, records = _load_failures_state()
         now = time.time()
-        failures = _load_failures().get(analyst, [])
-        recent = [t for t in failures if now - t < _LOCKOUT_SECONDS]
-        if recent:
-            oldest_recent = min(recent)
-            remaining = int(_LOCKOUT_SECONDS - (now - oldest_recent))
-            remaining = max(remaining, 1)
-        else:
+        if corrupt:
+            print(
+                f"Warning: lockout state file {_LOCKOUT_FILE} is unreadable or corrupt; "
+                "failing closed.",
+                file=sys.stderr,
+            )
             remaining = _LOCKOUT_SECONDS
+            locked = True
+        else:
+            recent = _recent_clamped(records.get(analyst, []), now)
+            locked = len(recent) >= _MAX_PASSWORD_ATTEMPTS
+            if recent:
+                oldest_recent = min(recent)
+                remaining = max(int(_LOCKOUT_SECONDS - (now - oldest_recent)), 1)
+            else:
+                remaining = _LOCKOUT_SECONDS
+    if locked:
         print(
             f"Passphrase locked. Too many failed attempts. Try again in {remaining} seconds.",
             file=sys.stderr,
@@ -286,18 +432,28 @@ def _check_lockout(analyst: str) -> None:
 
 
 def _record_failure(analyst: str) -> None:
-    """Record a failed password attempt to disk."""
-    data = _load_failures()
-    data.setdefault(analyst, []).append(time.time())
-    _save_failures(data)
+    """Record a failed passphrase attempt under an exclusive lockout lock."""
+    with lockout_guard():
+        corrupt, data = _load_failures_state()
+        now = time.time()
+        if corrupt:
+            data = {analyst: [now] * _MAX_PASSWORD_ATTEMPTS}
+        else:
+            clamped = _recent_clamped(data.get(analyst, []), now)
+            clamped.append(now)
+            data[analyst] = clamped
+        _save_failures(data)
 
 
 def _clear_failures(analyst: str) -> None:
-    """Clear failures on successful authentication."""
-    data = _load_failures()
-    if analyst in data:
-        del data[analyst]
-        _save_failures(data)
+    """Clear failures on successful authentication under an exclusive lock."""
+    with lockout_guard():
+        corrupt, data = _load_failures_state()
+        if corrupt:
+            return
+        if analyst in data:
+            del data[analyst]
+            _save_failures(data)
 
 
 class NoTerminal(RuntimeError):
@@ -316,7 +472,16 @@ def require_terminal() -> None:
 
 
 def getpass_prompt(prompt: str) -> str:
-    """Read password from /dev/tty with masked input (shows * per keystroke).
+    """Read passphrase from /dev/tty with masked input (`*` per base character),
+    grouping combining marks (`Mn`/`Me`) onto their base character for single-step
+    backspace.
+
+    The text is returned exactly as typed, never Unicode-normalized here:
+    credentials made before 0.6.6.3 hashed the raw text, so an examiner whose
+    terminal or input method sends decomposed (NFD) characters can only match
+    them through the raw-text fallbacks in `keys` and `verify_password`. Those
+    fallbacks run only when the text differs from its NFC form, so normalizing
+    here would disable them. The KDF layer applies NFC itself.
 
     Raises NoTerminal if /dev/tty or termios is unavailable.
     """
@@ -340,28 +505,36 @@ def getpass_prompt(prompt: str) -> str:
         old_settings = termios.tcgetattr(fd)
         try:
             tty.setraw(fd)
-            chars = []  # code points: a multi-byte character is one entry
+            clusters: list[str] = []
             decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-            while True:
-                ch = decoder.decode(os.read(fd, 1))
-                if not ch:
-                    continue  # the middle of a multi-byte character
-                if ch in ("\r", "\n"):
+            done = False
+            while not done:
+                raw_byte = os.read(fd, 1)
+                if not raw_byte:
                     break
-                elif ch in ("\x7f", "\x08"):  # backspace/delete
-                    if chars:
-                        chars.pop()
-                        sys.stderr.write("\b \b")
+                decoded = decoder.decode(raw_byte)
+                if not decoded:
+                    continue  # middle of a multi-byte UTF-8 sequence
+                for ch in decoded:
+                    if ch in ("\r", "\n"):
+                        done = True
+                        break
+                    if ch in ("\x7f", "\x08"):  # backspace/delete
+                        if clusters:
+                            clusters.pop()
+                            sys.stderr.write("\b \b")
+                            sys.stderr.flush()
+                    elif ch == "\x03":  # Ctrl-C
+                        sys.stderr.write("\n")
                         sys.stderr.flush()
-                elif ch == "\x03":  # Ctrl-C
-                    sys.stderr.write("\n")
-                    sys.stderr.flush()
-                    raise KeyboardInterrupt
-                elif ch >= " ":  # printable
-                    chars.append(ch)
-                    sys.stderr.write("*")
-                    sys.stderr.flush()
-            return "".join(chars)
+                        raise KeyboardInterrupt
+                    elif unicodedata.category(ch) in _COMBINING_MARKS and clusters:
+                        clusters[-1] += ch
+                    elif ch >= " ":  # printable base character
+                        clusters.append(ch)
+                        sys.stderr.write("*")
+                        sys.stderr.flush()
+            return "".join(clusters)
         finally:
             termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
             sys.stderr.write("\n")
@@ -379,26 +552,30 @@ def legacy_decoded(password: str) -> str:
     )
 
 
-def _load_config(config_path: Path) -> dict:
+def _load_config(config_path: Path) -> dict[str, Any]:
     """Load YAML config file."""
     if not config_path.exists():
         return {}
     try:
-        with open(config_path) as f:
-            return yaml.safe_load(f) or {}
-    except (yaml.YAMLError, OSError):
+        with open(config_path, encoding="utf-8") as f:
+            loaded = yaml.safe_load(f)
+            return loaded if isinstance(loaded, dict) else {}
+    except (yaml.YAMLError, OSError, UnicodeDecodeError):
         return {}
 
 
-def _save_config(config_path: Path, config: dict) -> None:
+def _save_config(config_path: Path, config: dict[str, Any]) -> None:
     """Save YAML config file atomically with restricted permissions."""
     config_path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(dir=str(config_path.parent), suffix=".tmp")
     try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w") as f:
+        fchmod_safe(fd, 0o600, Path(tmp_path))
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             yaml.dump(config, f, default_flow_style=False)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp_path, str(config_path))
+        fsync_dir(config_path.parent)
     except BaseException:
         try:
             os.unlink(tmp_path)

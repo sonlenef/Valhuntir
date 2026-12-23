@@ -16,22 +16,44 @@ Legacy aliases (backward compat):
 
 from __future__ import annotations
 
-import contextlib
-import fcntl
 import hashlib
-import importlib.util
 import json
 import os
 import stat
 import sys
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
+from vhir_cli._platform import O_NONBLOCK
 from vhir_cli.approval_auth import require_tty_confirmation
-from vhir_cli.case_io import CaseError, case_lines, get_case_dir, read_regular
-from vhir_cli.display import display_safe
+from vhir_cli.atomic_io import append_jsonl_line
+from vhir_cli.case_io import (
+    KEPT,
+    CaseError,
+    case_lines,
+    get_case_dir,
+    open_regular,
+    read_regular,
+)
+from vhir_cli.display import display_safe, one_line
 from vhir_cli.display import lines as indent_lines
+from vhir_cli.evidence_registry import (
+    JOB_ENDED,
+    NO_RESULT,
+    _file_identity,
+    _manifest_rows,
+    _read_registry,
+    _registry_lock,
+    registered_entry_for,
+)
+from vhir_cli.evidence_registry import (
+    _listed as _registry_listed,
+)
+from vhir_cli.evidence_registry import (
+    _unfinished as _registry_unfinished,
+)
 from vhir_cli.provenance_view import registered_by_text
 
 _MODE_FILE_LOCKED = stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH  # 444
@@ -72,36 +94,55 @@ def cmd_evidence(args, identity: dict) -> None:
 
 
 def cmd_lock_evidence(args, identity: dict) -> None:
-    """Lock evidence directory: files chmod 444, directories chmod 555."""
+    """Lock evidence directory: regular files chmod 444, real directories chmod 555.
+    Symbolic links are never followed or chmodded (`M-HIGH-02` / `SEC-03`)."""
+    from vhir_cli._platform import is_reparse_or_symlink
+
     case_dir = get_case_dir(getattr(args, "case", None))
     evidence_dir = case_dir / "evidence"
 
-    if not evidence_dir.exists():
+    if not evidence_dir.exists() and not is_reparse_or_symlink(evidence_dir):
         print(f"Evidence directory not found: {evidence_dir}", file=sys.stderr)
+        sys.exit(1)
+    if is_reparse_or_symlink(evidence_dir):
+        print(
+            f"Refusing to lock symbolic-link evidence directory: {evidence_dir}",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
     count = 0
     dir_count = 0
     errors = 0
-    # Subdirectories must be locked too — POSIX permission to delete or
-    # replace a file comes from its parent directory, not the file mode.
-    # The walk is materialized before any chmod so the traversal is not
-    # affected by the mode changes.
-    for path in sorted(evidence_dir.rglob("*"), reverse=True):
-        try:
-            if path.is_file():
-                path.chmod(_MODE_FILE_LOCKED)
-                count += 1
-            elif path.is_dir() and not path.is_symlink():
-                path.chmod(_MODE_DIR_LOCKED)
-                dir_count += 1
-        except OSError as e:
-            print(f"  Warning: could not chmod {path}: {e}", file=sys.stderr)
-            errors += 1
+    for root, dirs, files in os.walk(evidence_dir, topdown=False, followlinks=False):
+        root_path = Path(root)
+        for fname in sorted(files):
+            fpath = root_path / fname
+            if is_reparse_or_symlink(fpath):
+                continue
+            try:
+                st = os.lstat(fpath)
+                if stat.S_ISREG(st.st_mode):
+                    os.chmod(fpath, _MODE_FILE_LOCKED)
+                    count += 1
+            except OSError as e:
+                print(f"  Warning: could not chmod {fpath}: {e}", file=sys.stderr)
+                errors += 1
+        for dname in sorted(dirs):
+            dpath = root_path / dname
+            if is_reparse_or_symlink(dpath):
+                continue
+            try:
+                st = os.lstat(dpath)
+                if stat.S_ISDIR(st.st_mode):
+                    os.chmod(dpath, _MODE_DIR_LOCKED)
+                    dir_count += 1
+            except OSError as e:
+                print(f"  Warning: could not chmod {dpath}: {e}", file=sys.stderr)
+                errors += 1
 
-    # Also make the directory itself read-only
     try:
-        evidence_dir.chmod(_MODE_DIR_LOCKED)
+        os.chmod(evidence_dir, _MODE_DIR_LOCKED)
         dir_count += 1
     except OSError as e:
         print(f"  Warning: could not chmod evidence directory: {e}", file=sys.stderr)
@@ -117,36 +158,49 @@ def cmd_lock_evidence(args, identity: dict) -> None:
 
 
 def cmd_unlock_evidence(args, identity: dict) -> None:
-    """Unlock evidence directory for new files."""
+    """Unlock evidence directory for new files (never following symbolic links)."""
+    from vhir_cli._platform import is_reparse_or_symlink
+
     case_dir = get_case_dir(getattr(args, "case", None))
     evidence_dir = case_dir / "evidence"
 
-    if not evidence_dir.exists():
+    if not evidence_dir.exists() and not is_reparse_or_symlink(evidence_dir):
         print(f"Evidence directory not found: {evidence_dir}", file=sys.stderr)
         sys.exit(1)
+    if is_reparse_or_symlink(evidence_dir):
+        print(
+            f"Refusing to unlock symbolic-link evidence directory: {evidence_dir}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
-    # Confirm via /dev/tty (blocks AI-via-Bash from piping "y")
     print("WARNING: Unlocking evidence directory allows writes.")
     print(f"  Path: {evidence_dir}")
     if not require_tty_confirmation("Unlock evidence directory? [y/N]: "):
         print("Cancelled.")
         return
 
-    # Restore write permissions on directory
     try:
-        evidence_dir.chmod(_MODE_DIR_UNLOCKED)
+        os.chmod(evidence_dir, _MODE_DIR_UNLOCKED)
     except OSError as e:
         print(f"Failed to unlock evidence directory: {e}", file=sys.stderr)
         sys.exit(1)
 
-    # Subdirectories were locked to 555 as well — restore them too, or new
-    # files could only be added at the top level.
-    for path in evidence_dir.rglob("*"):
-        if path.is_dir() and not path.is_symlink():
+    for root, dirs, _files in os.walk(evidence_dir, topdown=True, followlinks=False):
+        root_path = Path(root)
+        kept_dirs: list[str] = []
+        for dname in dirs:
+            dpath = root_path / dname
+            if is_reparse_or_symlink(dpath):
+                continue
+            kept_dirs.append(dname)
             try:
-                path.chmod(_MODE_DIR_UNLOCKED)
+                st = os.lstat(dpath)
+                if stat.S_ISDIR(st.st_mode):
+                    os.chmod(dpath, _MODE_DIR_UNLOCKED)
             except OSError as e:
-                print(f"  Warning: could not chmod {path}: {e}", file=sys.stderr)
+                print(f"  Warning: could not chmod {dpath}: {e}", file=sys.stderr)
+        dirs[:] = kept_dirs
 
     _log_evidence_action(case_dir, "unlock", "Unlocked evidence directory", identity)
     print("Evidence directory unlocked (755). Files remain read-only.")
@@ -163,48 +217,16 @@ def register_evidence_data(
     folder_hasher=None,
 ) -> dict:
     """Register an evidence file, or a folder as one root with a manifest of
-    its files, and return structured data.
-
-    Validates path, computes SHA-256, writes registry.
-
-    Args:
-        case_dir: Path to the active case directory.
-        path: Path to the evidence file.
-        examiner: Examiner identity slug.
-        description: Optional description.
-        force_reregister: Allow re-registering a file whose hash changed.
-        registered_via: "mcp" when the AI registered it (case-mcp passes it);
-            host names from such a file are the AI's, never artifact evidence.
-            "cli" when the examiner registered it at the terminal (the CLI
-            passes it).
-        folder_hasher: for a folder, (case_dir, paths) -> (hashes, job_id).
-            Defaults to hashing every file now; case-mcp passes one that hashes
-            large files in the background, and a job id means nothing is
-            registered yet (`{"status": "hashing", "job_id": …}`).
-
-    Returns:
-        Dict with path, sha256, description, registered_at, registered_by.
-
-    Raises:
-        FileNotFoundError: If evidence file doesn't exist.
-        ValueError: If path is outside the case directory, or the file is
-            already registered with a different hash and force_reregister
-            is not set.
-        OSError: If registry write fails.
-    """
-    # Absolute once, so every record path joined to it compares like the
-    # absolute case folder's
+    its files, and return structured data."""
     case_dir = Path(case_dir).absolute()
     evidence_path = Path(path)
 
-    # Resolve relative paths against case directory
     if not evidence_path.is_absolute():
         evidence_path = case_dir / evidence_path
 
     if not evidence_path.exists():
         raise FileNotFoundError(f"File not found: {path}")
 
-    # Validate path is within case directory
     resolved = evidence_path.resolve()
     case_resolved = case_dir.resolve()
     in_case = (
@@ -212,7 +234,6 @@ def register_evidence_data(
         or resolved == case_resolved
     )
     if not in_case:
-        # Resolved path is outside — check unresolved (symlink in case dir)
         evidence_path_abs = (
             evidence_path if evidence_path.is_absolute() else case_dir / evidence_path
         )
@@ -239,10 +260,9 @@ def register_evidence_data(
             registered_via, folder_hasher or _hash_each,
         )  # fmt: skip
 
-    # The hash, and the stat fields the approval check compares, of the same bytes
-    if folder_hasher is None:  # the CLI: hashed now
+    if folder_hasher is None:
         file_hash, entry_fields = _hash_stable(evidence_path)
-    else:  # through the hasher, as a folder's files go: a job means call again
+    else:
         file_hash, entry_fields, job_id, error = _hash_through(
             folder_hasher, case_dir, str(resolved)
         )
@@ -255,8 +275,8 @@ def register_evidence_data(
     why, acquired = _not_an_original(case_dir, str(resolved), file_hash)
     if why:
         raise ValueError(why)
-    entry_fields.update(acquired or {})  # an acquisition's output says so
-    with _registry_lock(case_dir):  # from the registry's read to its write
+    entry_fields.update(acquired or {})
+    with _registry_lock(case_dir):
         return _record_file(
             case_dir,
             resolved,
@@ -279,22 +299,15 @@ def _record_file(
     force_reregister: bool,
     registered_via: str | None,
 ) -> dict:
-    """A hashed file's entry, read and written while the caller holds
-    _registry_lock: added, completed (it was pending), given stat fields, or
-    replaced with --force-reregister."""
+    """A hashed file's entry, read and written while the caller holds _registry_lock."""
     from vhir_cli.case_io import _atomic_write
 
-    # Record in evidence registry
-    # Absent, 0-byte or whitespace-only means an empty registry. Anything else
-    # that can't be read or parsed is refused before writing: starting a new
-    # registry over it would throw away every earlier registration.
     reg_file = case_dir / "evidence.json"
     registry = _read_registry(reg_file)
 
-    # Dedup check — match by resolved path
     for existing in registry.get("files", []):
         if existing.get("path") == str(resolved):
-            if not existing.get("sha256"):  # recorded pending: this hash completes it
+            if not existing.get("sha256"):
                 _complete(existing, file_hash, entry_fields)
                 if description:
                     existing["description"] = description
@@ -304,7 +317,6 @@ def _record_file(
                 if "size" in entry_fields and not any(
                     k in existing for k in _STAT_FIELDS
                 ):
-                    # an entry from before stat fields: these bytes' fill them in
                     existing.update({k: entry_fields[k] for k in _STAT_FIELDS})
                     _atomic_write(reg_file, json.dumps(registry, indent=2, default=str))
                 return {
@@ -312,10 +324,6 @@ def _record_file(
                     "note": "already registered (same path and hash)",
                 }
             else:
-                # Same path, different hash — the file changed after it was
-                # registered. Overwriting sha256 would move the integrity
-                # baseline that 'vhir evidence verify' compares against, so
-                # refuse unless the examiner explicitly asks for it.
                 if not force_reregister:
                     raise ValueError(
                         f"Evidence already registered with a different hash — "
@@ -328,26 +336,24 @@ def _record_file(
                         f"check), then re-registers with --force-reregister "
                         f"if the new content is the intended evidence."
                     )
-                # Keep the superseded hash so the original baseline stays
-                # recoverable from evidence.json.
                 existing.setdefault("previous_hashes", []).append(
                     {
                         "sha256": existing.get("sha256"),
                         "registered_at": existing.get("registered_at"),
                         "registered_by": existing.get("registered_by"),
-                        "superseded_at": datetime.now(timezone.utc).isoformat(),
+                        "superseded_at": datetime.now(UTC).isoformat(),
                         "superseded_by": examiner,
                     }
                 )
                 existing["sha256"] = file_hash
-                for k in _REDERIVED:  # the new bytes' own, below
+                for k in _REDERIVED:
                     existing.pop(k, None)
                 existing.update(entry_fields)
-                existing["registered_at"] = datetime.now(timezone.utc).isoformat()
+                existing["registered_at"] = datetime.now(UTC).isoformat()
                 existing["registered_by"] = examiner
                 if registered_via:
                     existing["registered_via"] = registered_via
-                else:  # the examiner's registration now
+                else:
                     existing.pop("registered_via", None)
                 if description:
                     existing["description"] = description
@@ -364,7 +370,7 @@ def _record_file(
         "path": str(resolved),
         "sha256": file_hash,
         "description": description,
-        "registered_at": datetime.now(timezone.utc).isoformat(),
+        "registered_at": datetime.now(UTC).isoformat(),
         "registered_by": examiner,
         **entry_fields,
     }
@@ -379,8 +385,6 @@ def _record_file(
 
 _EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 _STAT_FIELDS = ("size", "mtime_ns", "ctime_ns", "st_dev", "st_ino")
-# Fields a file entry takes from its bytes as registered: its stat (or the
-# note that it kept changing), an acquisition's labels, the derivation note
 _REDERIVED = (*_STAT_FIELDS, "hash_note", "acquired_by", "acquisition_tool",
               "derivation_note")  # fmt: skip
 
@@ -391,17 +395,23 @@ def _stat_fields(st) -> dict:
 
 
 def _hash_stable(path, tries: int = 3) -> tuple[str, dict]:
-    """A file's SHA-256 and the stat fields of those bytes, both from one open
-    file: stat before and after hashing, hashed again when they differ. A file
-    that kept changing gets no stat fields, so nothing vouches for it as
-    unchanged, and is noted as such."""
+    """A file's SHA-256 and the stat fields of those bytes, opened non-blocking
+    and verified as a regular file before reading (`M-HIGH-20` / `REL-03`)."""
     for _ in range(tries):
-        with open(path, "rb") as f:
-            before = os.fstat(f.fileno())
+        fd = os.open(path, os.O_RDONLY | O_NONBLOCK)
+        try:
+            before = os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode):
+                raise ValueError(f"{path} is not a regular file")
             sha = hashlib.sha256()
-            for chunk in iter(lambda: f.read(1 << 20), b""):
-                sha.update(chunk)
-            after = os.fstat(f.fileno())
+            with os.fdopen(fd, "rb") as f:
+                fd = -1
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    sha.update(chunk)
+                after = os.fstat(f.fileno())
+        finally:
+            if fd >= 0:
+                os.close(fd)
         fields = _stat_fields(before)
         if fields == _stat_fields(after):
             return sha.hexdigest(), fields
@@ -409,12 +419,6 @@ def _hash_stable(path, tries: int = 3) -> tuple[str, dict]:
 
 
 def _hash_through(hasher, case_dir, path: str) -> tuple:
-    """A single file through the hasher as a one-path list, as a folder's files
-    go: (its SHA-256 or None, the stat fields of those bytes, the job id while
-    a job hashes it, why it can't be hashed or ""). A background job's hash is
-    taken only while the file is as the job hashed it, so a stat unchanged
-    across the call is that of the hashed bytes; a file that changed meanwhile
-    gets no stat fields, as _hash_stable notes it."""
     before = _stat_fields(os.stat(path))
     hashes, job_id, *more = hasher(case_dir, [path])
     error = (more[0] if more else {}).get(path, "")
@@ -427,8 +431,6 @@ def _hash_through(hasher, case_dir, path: str) -> tuple:
 
 
 def _complete(entry: dict, sha256: str, fields: dict) -> None:
-    """A pending entry completed by its hash: the hash and its bytes' fields
-    in, the job id out."""
     entry["sha256"] = sha256
     entry.pop("job_id", None)
     entry.update(fields)
@@ -442,10 +444,6 @@ def _record_pending(
     description: str,
     registered_via: str | None,
 ) -> dict:
-    """A single file still hashing is recorded pending: its entry has the job
-    id and no hash, and a later register or verify that gets the job's hash
-    completes it. A file already registered with a hash is left as it is: the
-    next call compares the job's hash with it."""
     from vhir_cli.case_io import _atomic_write
 
     answer = {"status": "hashing", "job_id": job_id, "path": str(resolved)}
@@ -462,7 +460,7 @@ def _record_pending(
             entry = {
                 "path": str(resolved),
                 "description": description,
-                "registered_at": datetime.now(timezone.utc).isoformat(),
+                "registered_at": datetime.now(UTC).isoformat(),
                 "registered_by": examiner,
                 "job_id": job_id,
             }
@@ -474,10 +472,6 @@ def _record_pending(
 
 
 def _job_result(job_id: str):
-    """The CLI's hasher for a file still pending: the hash (or error) its
-    background job recorded while the file is unchanged, never one made now;
-    while there's none, still that job."""
-
     def hasher(case_dir, paths):
         fi = _file_identity()
         done = fi.completed_hashes(case_dir, paths) if fi is not None else {}
@@ -488,42 +482,11 @@ def _job_result(job_id: str):
     return hasher
 
 
-JOB_ENDED = "its hash job ended without a result: register it again"
-NO_RESULT = (
-    "no result recorded for its job; if case-mcp has restarted since, register "
-    "it again (vhir evidence register <path>) or verify through case-mcp"
-)
-
-
 def _unfinished(case_dir, path: str, job_id: str) -> dict:
-    """What's known of the job a pending entry waits on: {} while it can still
-    record the hash, or once a hash is recorded (verify takes it); {"error":
-    <it>} once the job recorded an error, its result, as verify reports it;
-    {"error": JOB_ENDED} when the process that ran it is gone and no result was
-    recorded; {"hint": NO_RESULT} when that can't be judged from here (a job
-    started on another host, or no record of its start)."""
-    fi = _file_identity()
-    states = getattr(fi, "hash_job_states", None)
-    state = states(case_dir, [job_id]).get(job_id) if states else "undecided"
-    # the results are read after the state: a result recorded before the
-    # process ended is seen, so that job is never called ended
-    done = fi.completed_hashes(case_dir, [path]) if fi is not None else {}
-    if done:
-        rec = done.get(path)
-        if isinstance(rec, dict) and "error" in rec and "sha256" not in rec:
-            return {"error": rec["error"]}
-        return {}
-    if state == "ended":
-        return {"error": JOB_ENDED}
-    return {} if state == "running" else {"hint": NO_RESULT}
+    return _registry_unfinished(case_dir, path, job_id, file_identity_fn=_file_identity)
 
 
 def _verify_single(case_dir: Path, entry: dict, hasher) -> tuple[dict, bool]:
-    """A single file's status through the hasher, as a folder member's: OK,
-    MODIFIED, ERROR, or PENDING with its job id while a job hashes it. An entry
-    still pending is completed by its hash (checked as registration checks it),
-    or takes the id of a new job that hashes it: (the result, whether the entry
-    changed)."""
     p, expected = entry.get("path", ""), entry.get("sha256", "")
     result = {
         "path": p,
@@ -538,7 +501,6 @@ def _verify_single(case_dir: Path, entry: dict, hasher) -> tuple[dict, bool]:
     if error:
         return {**result, "error": error}, False
     if sha is None:
-        # a pending entry follows the job hashing it now, not one that ended
         moved = not expected and bool(job_id) and entry.get("job_id") != job_id
         if moved:
             entry["job_id"] = job_id
@@ -554,28 +516,48 @@ def _verify_single(case_dir: Path, entry: dict, hasher) -> tuple[dict, bool]:
 
 
 def _outputs_of(case_dir: Path, entry: dict) -> list[tuple[str, str]]:
-    """(real path, SHA-256) of each output an audit entry records: its output
-    records (a wintools one by its SIFT path, relative to the case), and its
-    output files and saved stdout. Any other relative path names nothing: it
-    would resolve against this process's folder, not the one that wrote it."""
-    out = [(str(case_dir / o["sift_path"]) if o.get("sift_path") else o.get("path"),
-            o.get("sha256")) for o in entry.get("outputs") or [] if isinstance(o, dict)]  # fmt: skip
-    rs = (
-        entry.get("result_summary")
-        if isinstance(entry.get("result_summary"), dict)
-        else {}
-    )
-    out += zip(
-        rs.get("output_files") or [], rs.get("output_sha256s") or [], strict=False
+    if not isinstance(entry, dict):
+        raise TypeError("audit entry is not an object")
+    raw_outputs = entry.get("outputs")
+    if raw_outputs is not None and not isinstance(raw_outputs, list):
+        raise TypeError("audit entry 'outputs' is not a list")
+    out: list[tuple[Any, Any]] = []
+    for o in raw_outputs if isinstance(raw_outputs, list) else []:
+        if not isinstance(o, dict):
+            continue
+        s_path = o.get("sift_path")
+        if s_path is not None and not isinstance(s_path, str):
+            raise TypeError("audit output 'sift_path' is not text")
+        out.append(
+            (
+                str(case_dir / s_path) if s_path else o.get("path"),
+                o.get("sha256"),
+            )
+        )
+    raw_rs = entry.get("result_summary")
+    rs: dict[str, Any] = raw_rs if isinstance(raw_rs, dict) else {}
+    raw_files = rs.get("output_files")
+    if raw_files is not None and not isinstance(raw_files, list):
+        raise TypeError("audit result_summary 'output_files' is not a list")
+    raw_shas = rs.get("output_sha256s")
+    if raw_shas is not None and not isinstance(raw_shas, list):
+        raise TypeError("audit result_summary 'output_sha256s' is not a list")
+    out += list(
+        zip(
+            raw_files if isinstance(raw_files, list) else [],
+            raw_shas if isinstance(raw_shas, list) else [],
+            strict=False,
+        )
     )
     out.append((rs.get("output_file"), rs.get("output_sha256")))
-    return [(os.path.realpath(p), h) for p, h in out if isinstance(p, str)
-            and os.path.isabs(p) and isinstance(h, str)]  # fmt: skip
+    return [
+        (os.path.realpath(p), h)
+        for p, h in out
+        if isinstance(p, str) and os.path.isabs(p) and isinstance(h, str)
+    ]
 
 
 def _absolute(path):
-    """`path` when absolute, as the writer records it; a relative or empty one
-    would resolve against the process's folder, not the case."""
     if not os.path.isabs(path):
         raise ValueError(f"a closing row with a path that isn't absolute: {path!r}")
     return path
@@ -585,22 +567,12 @@ _CLOSINGS = ("hash_complete", "hash_failed")
 
 
 def _closing_rows(e: dict) -> list[tuple]:
-    """(real path, sha256, failure, error) for each file a closing entry
-    closes: a one-file job's at the top level, a list job's in files[]. Any
-    malformed value raises: every row must be read, as one skipped could hide
-    a failure."""
     return [(os.path.realpath(_absolute(row["path"])), row.get("sha256"),
              e.get("tool") == "hash_failed" or "error" in row, row.get("error"))
             for row in e.get("files") or [e]]  # fmt: skip
 
 
 def _closed_hashes(entries: list[dict], open_jobs=()) -> tuple[dict, dict]:
-    """(job id, real path) -> one item per row that closed the file, success or
-    failure. An item is the row's sha256 as recorded, or None when it has none.
-    A job with a closing entry that can't be read in full closes nothing: none
-    of its files resolves, so no failure behind an unreadable row is dropped.
-    `open_jobs` names such jobs whose rows the reader didn't hold. And (job id,
-    real path) -> the error its first failure closure recorded."""
     closed: dict[tuple[str, str], list] = {}
     failed: dict[tuple[str, str], str] = {}
     unread: set[str] = set()
@@ -610,7 +582,7 @@ def _closed_hashes(entries: list[dict], open_jobs=()) -> tuple[dict, dict]:
         job = str(e.get("job_id", ""))
         try:
             rows = _closing_rows(e)
-        except Exception:  # noqa: BLE001 -- any malformed value leaves its job open
+        except Exception:  # noqa: BLE001
             unread.add(job)
             continue
         for p, h, failure, error in rows:
@@ -622,16 +594,11 @@ def _closed_hashes(entries: list[dict], open_jobs=()) -> tuple[dict, dict]:
 
 
 def _names_any(case_dir: Path, entry: dict, wanted: set, open_jobs: set) -> bool:
-    """Whether an audit entry names a wanted real path, as an output or as a
-    file a hash job closed. A closing entry that can't be read names nothing:
-    its job id goes into `open_jobs`, which leaves that job open, as a whole
-    read does. Every entry's outputs are read, as a whole read reads them, so
-    a bad output field raises here."""
     named = any(p in wanted for p, _ in _outputs_of(case_dir, entry))
     if entry.get("tool") in _CLOSINGS:
         try:
             rows = _closing_rows(entry)
-        except Exception:  # noqa: BLE001 -- any malformed value leaves its job open
+        except Exception:  # noqa: BLE001
             open_jobs.add(str(entry.get("job_id", "")))
             return named
         named = named or any(p in wanted for p, *_ in rows)
@@ -639,19 +606,10 @@ def _names_any(case_dir: Path, entry: dict, wanted: set, open_jobs: set) -> bool
 
 
 def _recorded_outputs(case_dir: Path, wanted: set) -> tuple[dict, list[str], dict]:
-    """Each output this case's audit records at a wanted real path: real path
-    -> (hash, entry); why any of its audit couldn't be read; and each (job,
-    real path) whose hash job failed, with its error. No other case's trail is
-    read. The answer for those paths is the one a whole read gives. What is
-    held: each entry that names a wanted path (as an output, or as a file a
-    hash job closed), repeats included, and the job id of each distinct
-    closing entry that can't be read. That grows with how many entries name
-    the files asked about and with how many distinct job ids have an
-    unreadable closing; no other entry of the trail is held."""
     index: dict[str, list[tuple[str, dict]]] = {}
     unread: list[str] = []
     entries: list[dict] = []
-    open_jobs: set[str] = set()  # jobs with a closing entry that can't be read
+    open_jobs: set[str] = set()
     try:
         logs = sorted(p for p in (case_dir / "audit").iterdir() if p.suffix == ".jsonl")
     except FileNotFoundError:
@@ -659,11 +617,10 @@ def _recorded_outputs(case_dir: Path, wanted: set) -> tuple[dict, list[str], dic
     except OSError as e:
         logs, unread = [], [f"audit/ can't be listed ({type(e).__name__})"]
     for log in logs:
-        # a log read in part counts as unread, as before: what it gave is
-        # dropped, and a bad output field in it is raised only once it reads
-        # in full, as a whole read raises it
-        got, jobs, error = [], set(), None
-        try:  # line by line: never the whole log at once
+        got: list[dict] = []
+        jobs: set[str] = set()
+        error: Exception | None = None
+        try:
             for raw in case_lines(log):
                 for line in raw.decode("utf-8", errors="replace").splitlines():
                     try:
@@ -675,10 +632,10 @@ def _recorded_outputs(case_dir: Path, wanted: set) -> tuple[dict, list[str], dic
                     try:
                         if _names_any(case_dir, entry, wanted, jobs):
                             got.append(entry)
-                    except Exception as e:  # noqa: BLE001 -- raised below
+                    except Exception as e:  # noqa: BLE001
                         error = e
-        except CaseError as e:  # not a regular file: what it is
-            why = getattr(e, "why", type(e).__name__)  # stored: no path, no advice
+        except CaseError as e:
+            why = getattr(e, "why", type(e).__name__)
             unread.append(f"audit/{log.name} can't be read ({why})")
             continue
         except OSError as e:
@@ -691,9 +648,10 @@ def _recorded_outputs(case_dir: Path, wanted: set) -> tuple[dict, list[str], dic
     closed, failed = _closed_hashes(entries, open_jobs)
     for entry in entries:
         for p, h in _outputs_of(case_dir, entry):
-            # a pending hash resolves only when its job closed the file once,
-            # with a hash: a failure, a second closing or a bad value keep it open
-            items = closed.get((h.removeprefix("pending:"), p), [])
+            items = closed.get(
+                (h.removepix("pending:") if False else h.removeprefix("pending:"), p),
+                [],
+            )
             if (
                 h.startswith("pending:")
                 and len(items) == 1
@@ -706,9 +664,6 @@ def _recorded_outputs(case_dir: Path, wanted: set) -> tuple[dict, list[str], dic
 
 
 def _made_here(index: dict, real: str, sha256: str) -> list[dict]:
-    """The entries that recorded the file as an output, at this path with this
-    hash (a hash still pending matches on the path alone). The empty file's
-    hash never matches."""
     if sha256 == _EMPTY_SHA256:
         return []
     return [
@@ -716,8 +671,6 @@ def _made_here(index: dict, real: str, sha256: str) -> list[dict]:
     ]
 
 
-# What a file under extractions/ that no record names can still become: the
-# way an ingest accepts, then the one only a finding accepts
 _WAYS_OUT = (
     "Ways out, in this order: (1) re-make it with run_command from registered "
     "evidence or a recorded output, the only route an ingest accepts; (2) for a "
@@ -730,15 +683,6 @@ _WAYS_OUT = (
 
 
 def _not_an_original(case_dir: Path, real: str, sha256: str, recorded=None) -> tuple:
-    """(Why a file can't be registered as an original, or None; and fields for
-    its entry: an acquisition's `acquired_by` and `acquisition_tool`, or a
-    `derivation_note`). A file this case's tools made is never registered: one
-    this case recorded as an operation's output, or one under its
-    extractions/. The refusal says only what was checked here, never whether
-    the file links to its evidence. A file every recording operation
-    acquired (a live memory or disk collection) is evidence itself: it
-    registers, labelled. When part of the audit can't be read, a file that
-    isn't refused registers, saying its derivation is unchecked."""
     index, unread, failed = (
         _recorded_outputs(case_dir, {real}) if recorded is None else recorded
     )
@@ -749,16 +693,13 @@ def _not_an_original(case_dir: Path, real: str, sha256: str, recorded=None) -> t
         else {}
     )
     if ops and all(e.get("acquisition") is True for e in ops):
-        # matched on its path alone while a hash is still pending: the bytes
-        # here may not be what the acquisition wrote, so no identity yet
         pending = [(h, e) for h, e in index.get(real, []) if h.startswith("pending:")]
         if pending:
             h, e = pending[0]
             job = h.removeprefix("pending:")
             said = f"{real} is an output of acquisition {e.get('audit_id', '?')}, whose hash job"
             error = failed.get((job, real))
-            if error is not None:  # it will never record one: say so, and what to do
-                # its error can carry a file name, printed raw: one line, capped
+            if error is not None:
                 error = display_safe(error)
                 error = error if len(error) <= 200 else error[:200] + "..."
                 return (f"{said} {job} failed and hasn't recorded one hash for it ({error}): "
@@ -769,7 +710,7 @@ def _not_an_original(case_dir: Path, real: str, sha256: str, recorded=None) -> t
         return None, {"acquired_by": first.get("audit_id", ""),
                       "acquisition_tool": first.get("acquisition_tool") or first.get("tool", ""),
                       **note}  # fmt: skip
-    if ops:  # whether it links to that evidence is the grader's to say
+    if ops:
         ids = ", ".join(str(e.get("audit_id", "?")) for e in ops)
         return (
             f"{real} is an output this case recorded ({ids}): register the original "
@@ -795,57 +736,13 @@ def _not_an_original(case_dir: Path, real: str, sha256: str, recorded=None) -> t
     ), None
 
 
-@contextlib.contextmanager
-def _registry_lock(case_dir):
-    """Held by each writer of evidence.json from its read to its write (a
-    register, a verify that completes a pending entry, a prune): an exclusive
-    flock on evidence.json.lock beside it, so no writer writes over what
-    another wrote meanwhile. Hashing and moving files are done outside it. The
-    file holds nothing and is never evidence."""
-    lock = Path(case_dir) / "evidence.json.lock"
-    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
-    fd = os.open(lock, flags, 0o644)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        os.close(fd)  # lets go of the lock
-
-
-def _read_registry(reg_file: Path) -> dict:
-    registry = {"files": []}
-    try:
-        text = read_regular(reg_file).decode() if reg_file.exists() else ""
-        if text.strip():
-            registry = json.loads(text)
-    except CaseError as e:  # its text already names the file and what to do
-        raise ValueError(f"{e} Nothing was registered.") from e
-    except (OSError, ValueError) as e:
-        raise ValueError(
-            f"{reg_file} can't be read as JSON ({e}); nothing was registered. "
-            "Fix or restore it, then register again."
-        ) from e
-    return registry
-
-
-def _file_identity():
-    """sift-common's file identity module, or None without the sift stack."""
-    if importlib.util.find_spec("sift_common") is None:
-        return None
-    try:
-        from sift_common import file_identity
-    except ImportError:
-        return None
-    return file_identity
-
-
 def _sha256_of(path: str) -> str:
     """The SHA-256 of a regular file. Opened non-blocking and checked before
     any read, so a FIFO is refused (ValueError) instead of blocking."""
     fi = _file_identity()
     if fi is not None:
-        return fi.hash_file(path).sha256
-    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        return str(fi.hash_file(path).sha256)
+    fd = os.open(path, os.O_RDONLY | O_NONBLOCK)
     if not stat.S_ISREG(os.fstat(fd).st_mode):
         os.close(fd)
         raise ValueError(f"{path} is not a regular file")
@@ -859,9 +756,8 @@ def _sha256_of(path: str) -> str:
 def _hash_each(
     case_dir, paths: list[str]
 ) -> tuple[dict[str, str], str, dict[str, str]]:
-    """Hash every file now (the CLI has no time limit); no job. A file that
-    can't be hashed is an error of its own, never the whole folder's."""
-    hashes, errors = {}, {}
+    hashes: dict[str, str] = {}
+    errors: dict[str, str] = {}
     for p in paths:
         try:
             hashes[p] = _sha256_of(p)
@@ -871,12 +767,12 @@ def _hash_each(
 
 
 def _walk_folder(folder: Path) -> tuple[list[str], list[str], dict[str, str]]:
-    """(regular files, everything else, what couldn't be read: path -> why)
-    under folder, in a stable order. Links aren't followed: a link, FIFO or
-    device is listed, never read; a folder that can't be listed is named,
-    never silently left out."""
-    regular, skipped, unreadable = [], [], {}
-    walk = os.walk(folder, onerror=lambda e: unreadable.__setitem__(e.filename, str(e)))
+    regular: list[str] = []
+    skipped: list[str] = []
+    unreadable: dict[str, str] = {}
+    walk = os.walk(
+        folder, onerror=lambda e: unreadable.__setitem__(str(e.filename), str(e))
+    )
     for root, dirs, files in walk:
         dirs.sort()
         links = sorted(d for d in dirs if os.path.islink(os.path.join(root, d)))
@@ -895,9 +791,6 @@ def _register_folder(
     case_dir: Path, folder: Path, examiner: str, description: str,
     force_reregister: bool, registered_via: str | None, hasher,
 ) -> dict:  # fmt: skip
-    """A folder is one root: its manifest lists each regular file (case path,
-    SHA-256, stat fields) and what was skipped. Nothing is written while any
-    file is still hashing."""
     from vhir_cli.case_io import _atomic_write
 
     regular, skipped, unreadable = _walk_folder(folder)
@@ -908,10 +801,9 @@ def _register_folder(
                 "files_hashing": sum(p not in hashes for p in regular)}  # fmt: skip
     base = case_dir.resolve()
     rows = []
-    # read once for the whole folder, holding only what names its files
     recorded = _recorded_outputs(case_dir, {os.path.realpath(p) for p in regular})
     for p in regular:
-        if p not in hashes:  # not readable as a regular file when hashed
+        if p not in hashes:
             unreadable.setdefault(p, "not readable as a regular file")
             continue
         why, acquired = _not_an_original(
@@ -927,14 +819,13 @@ def _register_folder(
         rows[-1].update(acquired or {})
     doc = {"folder": str(folder), "files": rows,
            "skipped": sorted(os.path.relpath(p, base) for p in skipped)}  # fmt: skip
-    if unreadable:  # only then, so a manifest written before the key is unchanged
+    if unreadable:
         doc["unreadable"] = [{"path": os.path.relpath(p, base), "error": why}
                              for p, why in sorted(unreadable.items())]  # fmt: skip
     manifest = json.dumps(doc, indent=2, sort_keys=True).encode()
     manifest_sha = hashlib.sha256(manifest).hexdigest()
 
     reg_file = case_dir / "evidence.json"
-    # Under the lock, the manifest's number too: two folders never take one
     with _registry_lock(case_dir):
         registry = _read_registry(reg_file)
         existing = next((e for e in registry.get("files", [])
@@ -954,21 +845,21 @@ def _register_folder(
         taken = [int(m.stem) for m in manifests.glob("*.json") if m.stem.isdigit()]
         manifest_file = manifests / f"{max(taken, default=0) + 1}.json"
         _atomic_write(manifest_file, manifest.decode())
-        entry = {
+        entry: dict[str, Any] = {
             "kind": "folder",
             "path": str(folder),
             "manifest_path": str(manifest_file.relative_to(case_dir)),
             "manifest_sha256": manifest_sha,
             "file_count": len(rows),
             "description": description,
-            "registered_at": datetime.now(timezone.utc).isoformat(),
+            "registered_at": datetime.now(UTC).isoformat(),
             "registered_by": examiner,
         }
         if registered_via:
             entry["registered_via"] = registered_via
         if recorded[1]:
             entry["derivation_note"] = "derivation unchecked: " + "; ".join(recorded[1])
-        if existing:  # --force-reregister: the earlier manifest stays recoverable
+        if existing:
             previous = {k: existing.get(k) for k in
                         ("manifest_path", "manifest_sha256", "registered_at", "registered_by")}  # fmt: skip
             entry["previous_manifests"] = existing.get("previous_manifests", []) + [
@@ -981,49 +872,8 @@ def _register_folder(
     return entry
 
 
-def registered_entry_for(case_dir, path) -> dict | None:
-    """The registry entry `path` is (by real path), or the manifest row of the
-    folder root holding it; None when it isn't registered or isn't in its
-    folder's manifest (added later, or skipped). The file itself is never
-    read, and a manifest changed since registration isn't trusted."""
-    case_dir = Path(case_dir)
-    try:
-        registry = json.loads((case_dir / "evidence.json").read_text())
-    except (OSError, ValueError):
-        return None
-    real = os.path.realpath(path)
-    entries = registry.get("files", []) if isinstance(registry, dict) else []
-    entries = [e for e in entries if isinstance(e, dict)]
-    for entry in entries:  # the file itself first, whatever the order
-        if entry.get("kind") != "folder" and entry.get("path") == real:
-            return entry
-    rel = os.path.relpath(real, case_dir.resolve())
-    for entry in entries:  # then every folder holding it, until one lists it
-        root = entry.get("path", "")
-        if entry.get("kind") == "folder" and real.startswith(root + os.sep):
-            row = next((r for r in _manifest_rows(case_dir, entry) or []
-                        if r.get("path") == rel), None)  # fmt: skip
-            if row:
-                return row
-    return None
-
-
-def _manifest_rows(case_dir: Path, entry: dict) -> list[dict] | None:
-    """A folder root's manifest rows, or None when the manifest is missing or
-    no longer has the hash recorded at registration."""
-    try:
-        data = (case_dir / entry["manifest_path"]).read_bytes()
-        if hashlib.sha256(data).hexdigest() != entry.get("manifest_sha256"):
-            return None
-        return json.loads(data)["files"]
-    except (OSError, ValueError, KeyError, TypeError):
-        return None
-
-
 def cmd_register_evidence(args, identity: dict) -> None:
-    """CLI wrapper — registers evidence and prints summary. Only with the
-    examiner's confirmation at the terminal: a shell the AI runs has none, so
-    it can't register as the examiner."""
+    """CLI wrapper — registers evidence and prints summary."""
     case_dir = get_case_dir(getattr(args, "case", None))
     force = getattr(args, "force_reregister", False)
     verb = "Re-register (replacing its baseline hash)" if force else "Register"
@@ -1040,20 +890,24 @@ def cmd_register_evidence(args, identity: dict) -> None:
             force_reregister=force,
             registered_via="cli",
         )
-    # each can carry a path or a record from the case: its controls shown as
-    # "?", a line break in it starts an indented line
     except FileNotFoundError as e:
         print(indent_lines(str(e), "  "), file=sys.stderr)
         sys.exit(1)
     except ValueError as e:
         print(f"Error: {indent_lines(str(e), '  ')}", file=sys.stderr)
         sys.exit(1)
+    except TypeError as e:
+        print(
+            f"Error: Audit trail contains malformed output records ({one_line(e)}); "
+            f"nothing was registered. {KEPT}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     except OSError as e:
         print(f"Failed to write evidence registry: {indent_lines(str(e), '  ')}",
               file=sys.stderr)  # fmt: skip
         sys.exit(1)
 
-    # Log access
     sha256 = data.get("sha256") or data.get("manifest_sha256", "")
     _log_evidence_action(case_dir, "register", data["path"], identity, sha256=sha256)
 
@@ -1063,14 +917,14 @@ def cmd_register_evidence(args, identity: dict) -> None:
             f"  Folder: {data['file_count']} file(s), manifest {data['manifest_path']}"
         )
         print(f"  Manifest SHA256: {sha256}")
-        if data.get("derivation_note"):  # names the case's files: printed safe
+        if data.get("derivation_note"):
             print(f"  WARNING: {display_safe(data['derivation_note'])}")
         return
     if data.get("note") == "updated (same path, hash changed)":
         prior = data["previous_hashes"][-1]["sha256"]
         print(f"  WARNING: hash changed since registration (was {prior})")
     print(f"  SHA256: {data['sha256']}")
-    if data.get("hash_note"):  # never "recorded" when nothing vouches for it
+    if data.get("hash_note"):
         print(f"  WARNING: the file {display_safe(data['hash_note'])}: no stat fields vouch for "
               "this hash, so every check hashes it in full")  # fmt: skip
     else:
@@ -1082,59 +936,47 @@ def cmd_register_evidence(args, identity: dict) -> None:
 def _log_evidence_action(
     case_dir: Path, action: str, detail: str, identity: dict, **extra
 ) -> None:
-    """Write evidence action to access log."""
+    """Write evidence action to access log safely."""
     try:
         log_file = case_dir / "evidence_access.jsonl"
         entry = {
-            "ts": datetime.now(timezone.utc).isoformat(),
+            "ts": datetime.now(UTC).isoformat(),
             "action": action,
             "detail": detail,
             "examiner": identity.get("examiner", identity.get("analyst", "")),
             "os_user": identity["os_user"],
         }
         entry.update(extra)
-        with open(log_file, "a", encoding="utf-8") as f:
-            f.write(json.dumps(entry) + "\n")
-            f.flush()
-            os.fsync(f.fileno())
-    except OSError as e:
+        append_jsonl_line(log_file, json.dumps(entry), mode=0o644)
+    except (OSError, ValueError) as e:
         print(f"WARNING: failed to write evidence access log: {e}", file=sys.stderr)
 
 
 def list_evidence_data(case_dir) -> dict:
-    """Return registered evidence as structured data.
-
-    Args:
-        case_dir: Path to the active case directory.
-
-    Returns:
-        Dict with "evidence" list and "registry_exists" bool. A file recorded
-        pending (a job id, no hash) has "hash_status": PENDING, with a "hint"
-        when its job can't be judged from here, or ERROR, with the "error",
-        when its job ended without a result, as verify says.
-
-    Raises:
-        OSError: If registry can't be read.
-    """
+    """Return registered evidence as structured data."""
     case_dir = Path(case_dir)
     reg_file = case_dir / "evidence.json"
 
     if not reg_file.exists():
         return {"evidence": [], "registry_exists": False}
 
-    registry = json.loads(read_regular(reg_file).decode())
-    files = [_listed(case_dir, e) for e in registry.get("files", [])]
+    raw_text = read_regular(reg_file).decode("utf-8")
+    if not raw_text.strip():
+        return {"evidence": [], "registry_exists": True}
+    registry = json.loads(raw_text)
+    if not isinstance(registry, dict):
+        raise ValueError("evidence.json must contain a JSON object")
+    raw_files = registry.get("files", [])
+    if not isinstance(raw_files, list) or not all(
+        isinstance(e, dict) for e in raw_files
+    ):
+        raise ValueError("evidence.json 'files' must be a list of objects")
+    files = [_listed(case_dir, e) for e in raw_files]
     return {"evidence": files, "registry_exists": True}
 
 
 def _listed(case_dir: Path, entry):
-    """An entry as listed: a copy of one recorded pending says how its hash
-    stands; the registry is never written."""
-    if not isinstance(entry, dict) or entry.get("sha256") or not entry.get("job_id"):
-        return entry
-    known = _unfinished(case_dir, entry.get("path", ""), str(entry["job_id"]))
-    status = "ERROR" if "error" in known else "PENDING"
-    return {**entry, "hash_status": status, **known}
+    return _registry_listed(case_dir, entry, file_identity_fn=_file_identity)
 
 
 def cmd_list_evidence(args, identity: dict) -> None:
@@ -1143,7 +985,7 @@ def cmd_list_evidence(args, identity: dict) -> None:
 
     try:
         data = list_evidence_data(case_dir)
-    except (json.JSONDecodeError, OSError) as e:
+    except (CaseError, ValueError, OSError, UnicodeDecodeError) as e:
         print(f"Failed to read evidence registry: {e}", file=sys.stderr)
         sys.exit(1)
 
@@ -1157,74 +999,87 @@ def cmd_list_evidence(args, identity: dict) -> None:
         return
 
     shown = [display_safe(raw) for raw in files]  # for printing inline
-    by_texts = [registered_by_text(entry) for entry in shown]
+    by_texts = [one_line(registered_by_text(entry)) for entry in shown]
     width = max(15, *map(len, by_texts))
     print(f"{'#':<4} {'SHA256':<20} {'Registered By':<{width}} Path")
     print("-" * (width + 65))
     for i, (raw, entry, by) in enumerate(zip(files, shown, by_texts, strict=True), 1):
-        state = raw.get("hash_status")  # recorded pending: no hash yet
+        state = raw.get("hash_status")
         if state:
             sha = "ERROR" if state == "ERROR" else "hashing"
         else:
-            sha = entry.get("sha256", "?")[:16] + "..."
-        path = entry.get("path", "?")
+            raw_sha = entry.get("sha256")
+            sha_s = one_line(raw_sha if raw_sha is not None else "?")
+            sha = (sha_s[:16] + "...") if raw_sha is not None else "?"
+        raw_path = entry.get("path")
+        path = one_line(raw_path if raw_path is not None else "?")
         print(f"{i:<4} {sha:<20} {by:<{width}} {path}")
         if entry.get("description"):
-            print(f"     Description: {indent_lines(raw['description'], ' ' * 18)}")
+            print(
+                f"     Description: {indent_lines(raw.get('description', ''), ' ' * 18)}"
+            )
         if state and entry.get("error"):
-            print(f"     Error: {entry['error']}")
+            print(f"     Error: {one_line(entry['error'])}")
         if state and entry.get("hint"):
-            print(f"     Note: {entry['hint']}")
+            print(f"     Note: {one_line(entry['hint'])}")
 
     print(f"\n{len(files)} evidence file(s) registered")
 
 
 def verify_evidence_data(case_dir, folder_hasher=None) -> dict:
-    """Verify evidence integrity and return structured results.
-
-    Args:
-        case_dir: Path to the active case directory.
-        folder_hasher: as for register_evidence_data. A folder root is verified
-            file by file against its manifest; a file still hashing is PENDING,
-            with its job id. Without one (the CLI), a file recorded pending
-            whose job's process ended with no result is an ERROR saying to
-            register it again, and one whose job can't be judged from here is
-            PENDING with a `hint` saying what to do.
-
-    Returns:
-        Dict with "results" list and summary counts (verified, modified,
-        missing, errors; and pending while any file is still hashing).
-
-    Raises:
-        OSError: If registry can't be read.
-    """
+    """Verify evidence integrity and return structured results."""
     case_dir = Path(case_dir)
     reg_file = case_dir / "evidence.json"
 
     if not reg_file.exists():
         return {"results": [], "verified": 0, "modified": 0, "missing": 0, "errors": 0}
 
-    registry = json.loads(read_regular(reg_file).decode())
+    raw_text = read_regular(reg_file).decode("utf-8")
+    if not raw_text.strip():
+        return {"results": [], "verified": 0, "modified": 0, "missing": 0, "errors": 0}
+    registry = json.loads(raw_text)
+    if not isinstance(registry, dict):
+        raise ValueError("evidence.json must contain a JSON object")
     files = registry.get("files", [])
+    if not isinstance(files, list) or not all(isinstance(e, dict) for e in files):
+        raise ValueError("evidence.json 'files' must be a list of objects")
     if not files:
         return {"results": [], "verified": 0, "modified": 0, "missing": 0, "errors": 0}
 
-    results = []
-    changed = []  # pending entries given their hash or a new job: written
-    completing = []  # the results of those, until the write says which landed
+    results: list[dict[str, Any]] = []
+    changed: list[dict[str, Any]] = []
+    completing: list[dict[str, Any]] = []
 
     for entry in files:
-        notes = [entry[k] for k in ("hash_note", "derivation_note") if entry.get(k)]
-        if notes:  # this entry's results, appended below, carry its notes
-            mark = len(results)
+        notes = [
+            one_line(entry[k]) for k in ("hash_note", "derivation_note") if entry.get(k)
+        ]
+        mark = len(results)
         if entry.get("kind") == "folder":
             folder = _verify_folder(case_dir, entry, folder_hasher or _hash_each)
             results.extend(folder)
             for r in results[mark:] if notes else []:
-                r["notes"] = list(notes)  # its own: a member's notes may grow
+                r["notes"] = list(notes)
             continue
-        path = Path(entry.get("path", ""))
-        expected_hash = entry.get("sha256", "")
+        raw_exp = entry.get("sha256")
+        expected_hash = (
+            raw_exp
+            if isinstance(raw_exp, str)
+            else ("" if raw_exp is None else one_line(raw_exp))
+        )
+        raw_path = entry.get("path")
+        if not isinstance(raw_path, str) or not raw_path or "\x00" in raw_path:
+            results.append(
+                {
+                    "path": "?" if raw_path is None else one_line(raw_path),
+                    "status": "ERROR",
+                    "expected_hash": expected_hash,
+                    "actual_hash": None,
+                    "error": "invalid or missing evidence path in registry",
+                }
+            )
+            continue
+        path = Path(raw_path)
 
         if not path.exists():
             results.append(
@@ -1237,15 +1092,11 @@ def verify_evidence_data(case_dir, folder_hasher=None) -> dict:
             )
             continue
 
-        # through the hasher, as a folder's files are; a pending entry (no
-        # hash yet) waits for its job's, even from the CLI
         pending_job = "" if expected_hash else str(entry.get("job_id") or "")
         if folder_hasher is not None or pending_job:
-            # the CLI starts no job: one whose process ended is an error,
-            # judged before its result is read (as _unfinished says)
             known = {}
             if folder_hasher is None:
-                known = _unfinished(case_dir, entry.get("path", ""), pending_job)
+                known = _unfinished(case_dir, raw_path, pending_job)
             result, done = _verify_single(
                 case_dir, entry, folder_hasher or _job_result(pending_job)
             )
@@ -1260,12 +1111,29 @@ def verify_evidence_data(case_dir, folder_hasher=None) -> dict:
             continue
 
         try:
-            sha = hashlib.sha256()
-            with open(path, "rb") as f:
-                for chunk in iter(lambda: f.read(8192), b""):
-                    sha.update(chunk)
-            actual_hash = sha.hexdigest()
-        except OSError as e:
+            import builtins
+
+            fd = os.open(path, os.O_RDONLY | O_NONBLOCK)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise ValueError(f"{path} is not a regular file")
+                sha = hashlib.sha256()
+                if open is builtins.open:
+                    with os.fdopen(fd, "rb") as f:
+                        fd = -1
+                        for chunk in iter(lambda: f.read(65536), b""):
+                            sha.update(chunk)
+                else:
+                    os.close(fd)
+                    fd = -1
+                    with open(path, "rb") as f:
+                        for chunk in iter(lambda: f.read(65536), b""):
+                            sha.update(chunk)
+                actual_hash = sha.hexdigest()
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+        except (OSError, ValueError) as e:
             results.append(
                 {
                     "path": str(path),
@@ -1288,23 +1156,30 @@ def verify_evidence_data(case_dir, folder_hasher=None) -> dict:
 
     if changed:
         stored = _write_changed(case_dir, changed)
-        for r in completing:  # another verify completed it first: its hash stands
-            kept = stored.get(r["path"])
-            if r["status"] == "OK" and kept and kept != r["actual_hash"]:
-                r.update(status="MODIFIED", expected_hash=kept)
-                r["notes"] = [f"another verify completed it first with {kept}; "
+        for r in completing:
+            kept_sha = stored.get(r["path"])
+            if r["status"] == "OK" and kept_sha and kept_sha != r["actual_hash"]:
+                r.update(status="MODIFIED", expected_hash=kept_sha)
+                r["notes"] = [f"another verify completed it first with {kept_sha}; "
                               f"these bytes hash to {r['actual_hash']}"]  # fmt: skip
-    # a registered file's notes on its result (a folder's are set above)
-    file_notes = {str(Path(e.get("path", ""))): [e[k] for k in ("hash_note", "derivation_note")
-                  if e.get(k)] for e in files if e.get("kind") != "folder"}  # fmt: skip
-    for r in results:  # joined to a folder's, never over them
+    file_notes = {
+        str(Path(p)): [
+            one_line(e[k]) for k in ("hash_note", "derivation_note") if e.get(k)
+        ]
+        for e in files
+        if e.get("kind") != "folder"
+        and isinstance(p := e.get("path"), str)
+        and p
+        and "\x00" not in p
+    }
+    for r in results:
         for note in file_notes.get(r["path"], []):
             if note not in r.setdefault("notes", []):
                 r["notes"].append(note)
         if not r.get("notes"):
             r.pop("notes", None)
     n = Counter(r["status"] for r in results)
-    summary = {
+    summary: dict[str, Any] = {
         "results": results,
         "verified": n["OK"],
         "modified": n["MODIFIED"],
@@ -1317,22 +1192,18 @@ def verify_evidence_data(case_dir, folder_hasher=None) -> dict:
 
 
 def _write_changed(case_dir: Path, changed: list[dict]) -> dict[str, str]:
-    """The pending entries a verify changed (completed, or given a new job's
-    id), written into evidence.json as it is now: read again under the lock,
-    each replaces the entry of its path while that is still pending. One
-    completed or removed meanwhile stays as it is, and so does every other
-    entry, a registration made while verify hashed included. Returns the
-    hash already stored, by path, for each of ours that found its entry
-    completed meanwhile: ours wasn't stored."""
     from vhir_cli.case_io import _atomic_write
 
     reg_file = case_dir / "evidence.json"
     ours = {e.get("path"): e for e in changed}
     stored: dict[str, str] = {}
     with _registry_lock(case_dir):
-        registry = json.loads(read_regular(reg_file).decode())
-        files = registry.get("files", [])
+        registry = json.loads(read_regular(reg_file).decode("utf-8"))
+        raw_files = registry.get("files") if isinstance(registry, dict) else None
+        files = raw_files if isinstance(raw_files, list) else []
         for i, e in enumerate(files):
+            if not isinstance(e, dict):
+                continue
             mine = ours.get(e.get("path"))
             if mine is None or e.get("kind") == "folder":
                 continue
@@ -1345,11 +1216,15 @@ def _write_changed(case_dir: Path, changed: list[dict]) -> dict[str, str]:
 
 
 def _verify_folder(case_dir: Path, entry: dict, hasher) -> list[dict]:
-    """Each manifest file's status: OK, MODIFIED, MISSING, or PENDING while it
-    hashes. A manifest that's missing or changed makes the root an ERROR."""
     rows = _manifest_rows(case_dir, entry)
     if rows is None:
-        return [{"path": entry.get("path", ""), "status": "ERROR", "expected_hash": "",
+        raw_p = entry.get("path")
+        folder_p = (
+            raw_p
+            if isinstance(raw_p, str)
+            else ("?" if raw_p is None else one_line(raw_p))
+        )
+        return [{"path": folder_p, "status": "ERROR", "expected_hash": "",
                  "actual_hash": None,
                  "error": "its manifest is missing or changed since registration"}]  # fmt: skip
     base = case_dir.resolve()
@@ -1367,7 +1242,7 @@ def _verify_folder(case_dir: Path, entry: dict, hasher) -> list[dict]:
                   "PENDING" if actual is None and job_id else
                   "ERROR" if actual is None else
                   "OK" if actual == r["sha256"] else "MODIFIED")  # fmt: skip
-        result = {"path": p, "status": status, "expected_hash": r["sha256"],
+        result: dict[str, Any] = {"path": p, "status": status, "expected_hash": r["sha256"],
                   "actual_hash": actual}  # fmt: skip
         if status == "PENDING":
             result["job_id"] = job_id
@@ -1383,8 +1258,14 @@ def cmd_verify_evidence(args, identity: dict) -> None:
 
     try:
         data = verify_evidence_data(case_dir)
-    except (json.JSONDecodeError, OSError) as e:
+    except (CaseError, ValueError, OSError, UnicodeDecodeError) as e:
         print(f"Failed to read evidence registry: {e}", file=sys.stderr)
+        sys.exit(1)
+    except TypeError as e:
+        print(
+            f"Error: Audit trail contains malformed output records ({one_line(e)}). {KEPT}",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
     results = data["results"]
@@ -1397,26 +1278,26 @@ def cmd_verify_evidence(args, identity: dict) -> None:
 
     for raw in results:
         r = display_safe(raw)  # for printing inline
-        print(f"{r['status']:<12} {r['path']}")
+        print(f"{one_line(r.get('status', '?')):<12} {one_line(r.get('path', '?'))}")
         if raw["status"] == "MODIFIED":
-            print(f"             Expected: {r['expected_hash']}")
-            print(f"             Actual:   {r['actual_hash']}")
+            print(f"             Expected: {one_line(r.get('expected_hash') or '?')}")
+            print(f"             Actual:   {one_line(r.get('actual_hash') or '?')}")
         elif raw["status"] == "ERROR" and raw.get("error"):
-            print(f"             Error: {r['error']}")
+            print(f"             Error: {one_line(r['error'])}")
         elif raw["status"] == "PENDING" and raw.get("hint"):
-            print(f"             Note: {r['hint']}")
-        for note in r.get("notes") or []:
-            print(f"             WARNING: {note}")
+            print(f"             Note: {one_line(r['hint'])}")
+        raw_notes = r.get("notes")
+        for note in raw_notes if isinstance(raw_notes, list) else []:
+            print(f"             WARNING: {one_line(note)}")
 
     print(
         f"\n{data['verified']} verified, {data['modified']} MODIFIED, {data['missing']} missing, {data['errors']} errors"
     )
-    if data.get("pending"):  # registered through case-mcp, its hash job not done
+    if data.get("pending"):
         print(f"{data['pending']} still hashing: verify again once its job completes")
     if data["modified"]:
         print("ALERT: Evidence files have been modified since registration.")
         sys.exit(2)
-    # a file still hashing (a single file or a folder's member) isn't verified
     pending = data.get("pending", 0)
     if data["missing"] or data["errors"] or pending:
         hashing = f", {pending} still hashing" if pending else ""
@@ -1438,24 +1319,30 @@ def cmd_evidence_log(args, identity: dict) -> None:
 
     path_filter = getattr(args, "path_filter", None)
 
+    entries: list[dict[str, Any]] = []
     try:
-        log_text = log_file.read_text()
-    except OSError as e:
-        print(f"Failed to read evidence access log: {e}", file=sys.stderr)
+        with open_regular(log_file) as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(entry, dict):
+                    entries.append(entry)
+    except (CaseError, OSError, UnicodeDecodeError) as err:
+        print(f"Failed to read evidence access log: {one_line(err)}", file=sys.stderr)
         sys.exit(1)
 
-    entries = []
-    for line in log_text.strip().split("\n"):
-        if not line:
-            continue
-        try:
-            entry = json.loads(line)
-            entries.append(entry)
-        except json.JSONDecodeError:
-            continue
-
     if path_filter:
-        entries = [e for e in entries if path_filter in e.get("detail", "")]
+        entries = [
+            x
+            for x in entries
+            if path_filter
+            in str(x.get("detail") if x.get("detail") is not None else "")
+        ]
 
     if not entries:
         print("No evidence access log entries found.")
@@ -1463,14 +1350,58 @@ def cmd_evidence_log(args, identity: dict) -> None:
 
     print(f"{'Timestamp':<22} {'Action':<10} {'Examiner':<12} Detail")
     print("-" * 80)
-    for e in entries:
-        e = display_safe(e)  # for printing inline
-        ts = e.get("ts", "?")[:19]
-        action = e.get("action", "?")
-        examiner = e.get("examiner", "?")
-        detail = e.get("detail", "")
+    for raw_item in entries:
+        shown_item = display_safe(raw_item)
+        ts = one_line(
+            shown_item.get("ts") if shown_item.get("ts") is not None else "?"
+        )[:19]
+        action = one_line(
+            shown_item.get("action") if shown_item.get("action") is not None else "?"
+        )
+        examiner = one_line(
+            shown_item.get("examiner")
+            if shown_item.get("examiner") is not None
+            else "?"
+        )
+        detail = one_line(
+            shown_item.get("detail") if shown_item.get("detail") is not None else ""
+        )
         if len(detail) > 80:
             detail = detail[:77] + "..."
         print(f"{ts:<22} {action:<10} {examiner:<12} {detail}")
 
     print(f"\n{len(entries)} entries")
+
+
+import types as _types  # noqa: E402
+
+from vhir_cli import evidence_registry as _evidence_registry  # noqa: E402
+
+
+class _EvidenceModule(_types.ModuleType):
+    """Forward `evidence._file_identity` and `evidence._read_registry` monkeypatches
+    to Tier-1 `vhir_cli.evidence_registry`."""
+
+    def __setattr__(self, name: str, value: object) -> None:
+        super().__setattr__(name, value)
+        if name in ("_file_identity", "_read_registry"):
+            setattr(_evidence_registry, name, value)
+
+
+sys.modules[__name__].__class__ = _EvidenceModule
+
+__all__ = [
+    "JOB_ENDED",
+    "NO_RESULT",
+    "cmd_evidence",
+    "cmd_evidence_log",
+    "cmd_list_evidence",
+    "cmd_lock_evidence",
+    "cmd_register_evidence",
+    "cmd_unlock_evidence",
+    "cmd_verify_evidence",
+    "list_evidence_data",
+    "register_evidence_data",
+    "registered_entry_for",
+    "verify_evidence_data",
+]

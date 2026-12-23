@@ -344,14 +344,14 @@ def test_a_failing_activity_log_never_stops_a_signed_decision(
 # --- Re-attest ---------------------------------------------------------------------------
 
 
-def test_reattest_signs_a_0_6_approval_and_one_with_no_record(
+def test_reattest_signs_a_0_6_approval_and_refuses_one_with_no_record(
     case, monkeypatch, capsys
 ):
     approve_under_0_6(case, {"F-steve-002"}, "steve", NOW)
     findings = json.loads((case / "findings.json").read_text())
     findings[0].update(
         status="APPROVED", approved_by="eve", approved_at=NOW
-    )  # no record
+    )  # no record -> APPROVED_NO_LINE (not re-attestable under M-HIGH-17 / LEDG-02)
     (case / "findings.json").write_text(json.dumps(findings))
     before = {v.item_id: v.status for v in verify_case(case).items}
     assert before == {
@@ -365,16 +365,25 @@ def test_reattest_signs_a_0_6_approval_and_one_with_no_record(
     shown = capsys.readouterr().out  # the release it came before, as people read it
     assert f"approved before 0.6.4 by steve on {NOW} (unverified)" in shown
     assert "under 0.6" not in shown
+    A.cmd_approve(
+        Namespace(
+            case=None, ids=["F-steve-001"], review=False, reattest=True, all=False
+        ),
+        IDENT,
+    )
+    assert (
+        "F-steve-001: not re-attestable (APPROVED_NO_LINE)" in capsys.readouterr().err
+    )
     result = verify_case(case)
     assert {v.item_id: v.status for v in result.items} == {
-        "F-steve-001": "VALID", "F-steve-002": "VALID"
+        "F-steve-001": "APPROVED_NO_LINE", "F-steve-002": "VALID"
     }  # fmt: skip
     labels = {v.item_id: v.label for v in result.items}
     assert "legacy approval by steve" in labels["F-steve-002"]
     stored = {x["id"]: x for x in json.loads((case / "findings.json").read_text())}
-    assert stored["F-steve-001"]["approved_by"] == "steve"  # the re-attester, now
+    assert stored["F-steve-001"]["approved_by"] == "eve"  # untouched
     assert stored["F-steve-002"]["approved_by"] == "steve"
-    assert result.exit_code == 0
+    assert result.exit_code == 2
 
 
 def test_reattest_refuses_an_item_that_already_has_a_signed_approval(case, capsys):
@@ -661,6 +670,7 @@ def test_ctrl_c_at_the_final_prompt_signs_and_saves_nothing(
         monkeypatch.setattr(approval_auth, "getpass_prompt", interrupt)
     else:
         monkeypatch.setattr(keys, "open_key", interrupt)
+        monkeypatch.setattr(keys, "unlock_active", interrupt)
     assert (
         _run(lambda: A._approve_specific(case, ["F-steve-002"], IDENT, case / "cfg"))
         == 130
@@ -773,7 +783,7 @@ def test_a_discarded_review_entry_stays_and_another_examiner_s_is_untouched(
 def test_fields_written_during_the_prompt_survive_an_approve(case, monkeypatch):
     def add_unsigned_fields_then_type(prompt=""):
         fs = json.loads((case / "findings.json").read_text())
-        fs[1]["examiner_notes"] = [{"note": "from the portal"}]
+        fs[1]["verification"] = "portal-checked"
         (case / "findings.json").write_text(json.dumps(fs))
         return PASSPHRASE
 
@@ -783,7 +793,8 @@ def test_fields_written_during_the_prompt_survive_an_approve(case, monkeypatch):
         "F-steve-002"
     ]
     assert f["status"] == "APPROVED"
-    assert [n.get("note") for n in f["examiner_notes"]] == ["from the portal", "mine"]
+    assert f["verification"] == "portal-checked"
+    assert [n.get("note") for n in f["examiner_notes"]] == ["mine"]
     assert verify_case(case).exit_code == 0
 
 

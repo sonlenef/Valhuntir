@@ -22,14 +22,13 @@ from __future__ import annotations
 import json
 import os
 import re
-import tempfile
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from vhir_cli import ledger
 
-_CHAIN_ID = re.compile(r"[0-9a-f]{16}")
-_DIVERGED = re.compile(r"chain ([0-9a-f]{16}): copies ")
+_CHAIN_ID = re.compile(r"[0-9a-f]{16}(?:[0-9a-f]{16})?")
+_DIVERGED = re.compile(r"chain ([0-9a-f]{16}(?:[0-9a-f]{16})?): copies ")
 LOCK_SECONDS = 30
 
 
@@ -42,22 +41,13 @@ def copy_dir(case_dir: Path) -> Path:
 
 
 def _now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def _write(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
-        raise
+    from vhir_cli.atomic_io import atomic_write_bytes
+
+    atomic_write_bytes(path, data, mode=0o444)
 
 
 def add_copy(path: Path, data: bytes, own: bool = False) -> tuple[str, Path]:
@@ -86,7 +76,7 @@ def add_copy(path: Path, data: bytes, own: bool = False) -> tuple[str, Path]:
 
 
 def _beside(path: Path) -> Path:
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     beside = path.with_name(f"{path.stem}.{stamp}{path.suffix}")
     n = 1
     while beside.exists():
@@ -168,6 +158,7 @@ def write_case_copies(
 
 def _write_copies(case_id: str, case_dir: Path, box: Path, into=None) -> dict:
     from vhir_cli import verification
+    from vhir_cli.standalone_verifier import write_standalone_verifier
 
     target = Path(into) if into is not None else case_dir
     base = copy_dir(target)
@@ -195,6 +186,11 @@ def _write_copies(case_id: str, case_dir: Path, box: Path, into=None) -> dict:
             record = {"copied_at": _now(), **summary}
             _write(base / "keys.json", json.dumps(record, indent=2).encode())
             copies.append(("written", base / "keys.json"))
+            if into is None:
+                verifier_path = write_standalone_verifier(
+                    base / "vhir-verify.py", mode=0o444
+                )
+                copies.append(("written", verifier_path))
     except CopyFailed:
         raise
     except (OSError, ValueError) as e:
@@ -258,7 +254,7 @@ def case_keys(case_dir: Path) -> dict:
     ranges: dict[tuple[str, str], dict] = {}
     pubs: dict[tuple[str, str], str] = {}
     labels: dict[tuple[str, str], str] = {}
-    heads = []
+    heads: list[dict[str, object]] = []
     for c, judged in sources:
         good = [
             ln
@@ -269,7 +265,7 @@ def case_keys(case_dir: Path) -> dict:
         ]
         for ln in good:
             who = (str(ln.obj.get("examiner")), ln.fp)
-            pubs.setdefault(who, ln.obj.get("public_key"))
+            pubs.setdefault(who, str(ln.obj.get("public_key") or ""))
             r = ranges.setdefault(who, {})
             first_seq, last_seq = r.get(c.chain_id, (ln.seq, ln.seq))
             r[c.chain_id] = (min(first_seq, ln.seq), max(last_seq, ln.seq))
@@ -285,7 +281,7 @@ def case_keys(case_dir: Path) -> dict:
         for (ex, fp), r in sorted(ranges.items())
         for cid, (a, b) in sorted(r.items())
     ]  # fmt: skip
-    heads.sort(key=lambda h: h["chain_id"])
+    heads.sort(key=lambda h: str(h["chain_id"]))
     return {"keys": keys, "heads": heads, "diverged": diverged,
             "own_diverged": own if own in split else None}  # fmt: skip
 

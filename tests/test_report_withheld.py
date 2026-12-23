@@ -64,7 +64,7 @@ WITHHELD_LINES = {  # mode: the lines the blanked view empties, label and spaces
                           f"IOCs (from approved findings): {W}",
                           f"Approved findings: {W}"],
     "findings": [f"Approved findings: {W}"],
-    "timeline": [f"Approved findings: {W}"],
+    "timeline": [f"Timeline: {W}", f"Approved findings: {W}"],
     "status_brief": [f"Approved findings: {W}"],
 }  # fmt: skip
 EMPTY_FORMS = ("Approved IOC records: none", "Total: 0 IOC records across 0 types",

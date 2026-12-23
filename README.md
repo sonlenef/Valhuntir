@@ -8,7 +8,8 @@
 Valhuntir turns a single incident response analyst into the manager of an agentic AI incident response team. A host of MCP tools allows the AI to quickly ingest, process, and analyze massive amounts of digital forensic artifacts while keeping the human in control of the investigation and decision making process. Curated forensic knowledge bases, guidance and context hints, and processing suggestions are built into the system, but ultimately the human examiner drives the response.
 
 **[Platform Documentation](https://appliedir.github.io/Valhuntir/)** ·
-[CLI Reference](https://appliedir.github.io/Valhuntir/cli-reference/)
+[CLI Reference](https://appliedir.github.io/Valhuntir/cli-reference/) ·
+[Platform Vision & Roadmap](https://appliedir.github.io/Valhuntir/platform-vision/)
 
 > **Important Note** — While extensively tested, this is a new platform.
 > ALWAYS verify results and guide the investigative process. If you just
@@ -296,7 +297,7 @@ cases/INC-2026-0219/
 
 ### SIFT Workstation
 
-Needs sudo and internet access. The installer uses the system Python if it is 3.11 or later; otherwise it downloads a private Python 3.12 with uv (0.8.0 or later, installed if missing). The installer handles everything: MCP servers, gateway, vhir CLI, the signed decision ledger and signing-key folders, examiner identity, and LLM client configuration. When you select Claude Code or Codex, Valhuntir's controls for that client are installed. For Claude Code: kernel-level sandbox, case data deny rules, PreToolUse guard hook, PostToolUse audit hook, provenance enforcement, signed human approval. For Codex: managed requirements in `/etc/codex/requirements.toml` that keep Codex's sandbox on, block its shell from the signing store and the gateway's tokens, guard case data and audit its commands. LibreChat gets its MCP config with the lock (allowed addresses, no user-added MCP servers).
+Needs sudo and internet access. The installer uses the system Python if it is 3.11 or later; otherwise it downloads a private Python 3.12 with uv (0.13.4 or later, installed if missing). The installer handles everything: MCP servers, gateway, vhir CLI, the signed decision ledger and signing-key folders, examiner identity, and LLM client configuration. When you select Claude Code or Codex, Valhuntir's controls for that client are installed. For Claude Code: kernel-level sandbox, case data deny rules, PreToolUse guard hook, PostToolUse audit hook, provenance enforcement, signed human approval. For Codex: managed requirements in `/etc/codex/requirements.toml` that keep Codex's sandbox on, block its shell from the signing store and the gateway's tokens, guard case data and audit its commands. LibreChat gets its MCP config with the lock (allowed addresses, no user-added MCP servers).
 
 **Quick** — Core platform only, no databases (~70 MB):
 
@@ -335,11 +336,11 @@ With no tier flag, `./setup-sift.sh` asks for a tier (Recommended is the default
 
 ```
 # Option 1: git clone
-git clone https://github.com/AppliedIR/wintools-mcp.git; cd wintools-mcp
+git clone --branch v0.6.6.3 https://github.com/AppliedIR/wintools-mcp.git; cd wintools-mcp
 
-# Option 2: download ZIP (no git required)
-Invoke-WebRequest https://github.com/AppliedIR/wintools-mcp/archive/refs/heads/main.zip -OutFile wintools.zip
-Expand-Archive wintools.zip -DestinationPath .; cd wintools-mcp-main
+# Option 2: download pinned release ZIP (no git required)
+Invoke-WebRequest https://github.com/AppliedIR/wintools-mcp/archive/refs/tags/v0.6.6.3.zip -OutFile wintools.zip
+Expand-Archive wintools.zip -DestinationPath .; cd wintools-mcp-0.6.6.3
 ```
 
 Then run the installer. Windows 10/11 refuses to run scripts by default, so the first line allows them for this PowerShell window only:
@@ -381,6 +382,7 @@ vhir approve --findings-only                             # Skip timeline events
 vhir approve --timeline-only                             # Skip findings
 vhir approve --review                                    # Sign reviews staged in the portal
 vhir approve --reattest F-alice-005                      # Fresh signed approval of an item approved before 0.6.4
+vhir attest-peer --item F-alice-001                      # Co-sign an already-approved item as peer reviewer
 ```
 
 Every decision is signed with the examiner's own Ed25519 key, which their passphrase unlocks. Every item to be signed, including each item decided with it ("cascade from F-…"), is shown before the passphrase prompt. A finding's evidence chain and grade are shown too, and its approval checks run first: the evidence it starts from is still registered and unchanged, its audit lines are unchanged, and each cited OpenSearch document still has its recorded hash (imported findings and findings from before 0.6.4 aren't checked again; a registered folder is checked by its manifest; a cited document is checked again only if its hash was recorded). A failed check needs a reason typed at the terminal, signed with the approval; with none, the item stays DRAFT. The `--review` flag signs the reviews staged in the Examiner Portal (`pending-reviews.json`): your own entries, and another examiner's only if you include them; exactly the entries signed leave the file. Alternatively, use the portal's Commit button (Shift+C): the browser signs in, unlocks the key and signs the decisions it lists, and the passphrase never leaves the browser.
@@ -399,6 +401,7 @@ Signed like an approval; it can also reject an APPROVED item.
 
 ```
 vhir exec --purpose "Extract MFT from image" -- fls -r -m / image.E01
+vhir exec --purpose "Sandboxed hash check" --sandbox -- sha256sum evidence/disk.raw
 ```
 
 Requires terminal confirmation. Logged to `audit/cli-exec.jsonl`. Use this for manual tool execution with audit trail when not operating through MCP.
@@ -419,6 +422,7 @@ vhir config --setup-password               # Passphrase and signing key (at leas
 vhir config --reset-password               # Change the passphrase (the same key, re-encrypted)
 vhir config --forgot-password              # New key under a new passphrase; the old one is kept as retired
 vhir config --upgrade-key                  # Signing key for a 0.6 passphrase
+vhir config --confirm-key                  # Confirm a restored backup public key as yours (terminal only)
 vhir enrol --name lab2                     # A LAN examiner enrols at the SIFT terminal (also --reset, --forgot, --upgrade)
 ```
 
@@ -428,6 +432,7 @@ The passphrase is read from the terminal without echo. That stops a plain shell 
 
 ```
 vhir review --findings --verify                                      # Verify every signed decision
+vhir review --verify --full-hash                                     # Verify decisions and re-hash all evidence
 vhir review --findings --verify --expect-key alice=SHA256:… --expect-head 41:…   # Anchored to your records
 ```
 
@@ -482,6 +487,7 @@ vhir case list                                           # List available cases
 vhir case status                                         # Show active case summary
 vhir case migrate                                        # Migrate to flat layout (see below)
 vhir case new-identity INC-2026-001-COPY                 # Give a copied case its own identity
+vhir case prune-ingest-manifests                         # Remove legacy ingest manifests from evidence.json
 ```
 
 With opensearch-mcp installed, `vhir ingest` and its sibling commands (`vhir ingest-memory`, `vhir ingest-json`, `vhir ingest-delimited`, `vhir ingest-accesslog` and others) ingest evidence from the terminal; see the [opensearch-mcp README](https://github.com/AppliedIR/opensearch-mcp).
@@ -500,6 +506,7 @@ vhir review --timeline --type execution    # Filter by event type
 vhir review --evidence                     # Evidence registry and access log
 vhir review --audit --limit 100            # Audit trail (last N entries)
 vhir review --todos --open                 # Open TODOs
+vhir review --withdrawn                    # Candidate findings withdrawn after challenge
 ```
 
 #### todo
@@ -622,17 +629,17 @@ For remote orchestrator setups (Path 2), remote examiners run a setup script for
 
 ```
 # Linux
-curl -sSL https://raw.githubusercontent.com/AppliedIR/Valhuntir/main/setup-client-linux.sh \
+curl -sSL https://raw.githubusercontent.com/AppliedIR/Valhuntir/v0.6.6.3/setup-client-linux.sh \
   | bash -s -- --sift=https://SIFT_IP:4508 --code=XXXX-XXXX
 
 # macOS
-curl -sSL https://raw.githubusercontent.com/AppliedIR/Valhuntir/main/setup-client-macos.sh \
+curl -sSL https://raw.githubusercontent.com/AppliedIR/Valhuntir/v0.6.6.3/setup-client-macos.sh \
   | bash -s -- --sift=https://SIFT_IP:4508 --code=XXXX-XXXX
 ```
 
 ```
 # Windows
-Invoke-WebRequest -Uri https://raw.githubusercontent.com/AppliedIR/Valhuntir/main/setup-client-windows.ps1 -OutFile setup-client-windows.ps1
+Invoke-WebRequest -Uri https://raw.githubusercontent.com/AppliedIR/Valhuntir/v0.6.6.3/setup-client-windows.ps1 -OutFile setup-client-windows.ps1
 .\setup-client-windows.ps1 -Sift https://SIFT_IP:4508 -Code XXXX-XXXX
 ```
 
@@ -644,9 +651,9 @@ Always launch your LLM client from `~/vhir/` or a subdirectory. Forensic control
 |--------|-----------|-------------|--------|
 | Claude Code | Linux, macOS, Windows | `~/vhir/.mcp.json` or `~/.claude.json` (SIFT) | `CLAUDE.md`, `settings.json`, sandbox, shell-command audit on the SIFT workstation |
 | Codex (SIFT) | Linux (SIFT) | `~/.codex/valhuntir.config.toml`; run `codex -p valhuntir` in a case folder | Instructions in the profile, skills in `~/.agents/skills/`, managed requirements in `/etc/codex/requirements.toml` (sandbox on, signing store and tokens unreadable, commands audited) |
-| LibreChat | Self-hosted, any browser | Merge `librechat_mcp.yaml` into `librechat.yaml` | LibreChat v0.8.6 or later. `vhir setup client --client=librechat`, on the SIFT or with `--remote` on another machine, writes the locked file, which sets the allowed addresses, `interface.mcpServers.create: false` and the model settings. The `setup-client-*` scripts write the server list only. See sift-mcp `docs/librechat-setup.md` |
+| LibreChat | Self-hosted, any browser | Merge `librechat_mcp.yaml` into `librechat.yaml` | LibreChat v0.8.9 or later. `vhir setup client --client=librechat`, on the SIFT or with `--remote` on another machine, writes the locked file, which sets the allowed addresses, `interface.mcpServers.create: false` and the model settings. The `setup-client-*` scripts write the server list only. See sift-mcp `docs/librechat-setup.md` |
 
-Codex is tested with version 0.158 or later; setup says so when it finds an older one.
+Codex is tested with version 0.178 or later (and Claude Code with 2.1.348 or later); setup says so when it finds an older one.
 
 Claude Code on Windows requires Git for Windows (provides Git Bash) or WSL. Other MCP clients that support Streamable HTTP transport with Bearer token authentication can be pointed at the gateway by hand, unsupported — the gateway is not client-specific.
 
@@ -889,4 +896,4 @@ I do DFIR. I am not a developer. This project would not exist without Claude Cod
 
 ## License
 
-MIT License - see [LICENSE](LICENSE)
+MIT License — see [LICENSE](LICENSE). Vendored OpenAI Codex prompt and schema assets under `src/vhir_cli/data/codex/` are distributed under Apache License 2.0 (`MIT AND Apache-2.0` per PEP 639) — see [`src/vhir_cli/data/codex/LICENSE`](src/vhir_cli/data/codex/LICENSE) and [`src/vhir_cli/data/codex/NOTICE`](src/vhir_cli/data/codex/NOTICE).

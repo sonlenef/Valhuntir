@@ -50,23 +50,30 @@ def test_unbracket_gives_what_the_loop_gives_on_every_value_of_the_corpus():
     assert [v for v in CORPUS if ioc_types.unbracket(v) != oracle(v)] == []
 
 
-def _http(value: str) -> str:
-    """Each hxxp, in any letter case, as http in the same case."""
-    for i in range(len(value) - 3):
-        if value[i : i + 4].lower() == "hxxp":
-            tt = "TT" if value[i + 1 : i + 3] == "XX" else "tt"
-            value = value[: i + 1] + tt + value[i + 3 :]
-    return value
+def _refang_oracle(value: str) -> str:
+    """Unbracket nested single-char marks, then undo boundary-anchored dot/at/
+    scheme substitutes and scheme-bounded hxxp(s)://."""
+    s = oracle(value)
+    s = re.sub(r"(?i)(?<=[\w-])[\[({](?:\.|dot)[\])}](?=[\w-])", ".", s)
+    s = re.sub(r"(?i)(?<=[\w.-])[\[({](?:@|at)[\])}](?=[\w.-])", "@", s)
+    s = re.sub(r"\[://\]|\[:\]//", "://", s)
+    s = re.sub(r"(?<=[\w])\[:\](?=[\w/])", ":", s)
+    return re.sub(
+        r"(?i)\b(h)(xx)(ps?)(?=://)",
+        lambda m: f"{m[1]}{'TT' if m[2].isupper() else 'tt'}{m[3]}",
+        s,
+    )
 
 
-def test_refang_is_hxxp_made_http_in_any_case_then_the_loop():
-    schemes = ["hxxp", "HXXP", "Hxxp", "hXXp", "hXxp"]
+def test_refang_is_scheme_bounded_hxxp_and_unbracket():
+    schemes = ["hxxp", "HXXP", "Hxxp", "hXXp", "hXxp", "hxxps", "HXXPS"]
     values = [*CORPUS, *(f"{s}{v}//evil.example.com" for s in schemes for v in FORMS)]
-    assert [v for v in values if ioc_types.refang(v) != oracle(_http(v))] == []
+    assert [v for v in values if ioc_types.refang(v) != _refang_oracle(v)] == []
     assert (
         ioc_types.refang("HXXP://HXXP.EXAMPLE.COM/hXXp")
-        == "HTTP://HTTP.EXAMPLE.COM/hTTp"
+        == "HTTP://HXXP.EXAMPLE.COM/hXXp"
     )
+    assert ioc_types.refang("myhxxpserver.com") == "myhxxpserver.com"
 
 
 @pytest.mark.parametrize("depth", range(9))

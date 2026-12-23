@@ -1,11 +1,15 @@
 """Tests for vhir join and vhir setup join-code commands."""
 
-import sys
+import io
+import json
+import urllib.error
+import urllib.request
 from unittest.mock import MagicMock, patch
 
 import pytest
 import yaml
 
+import vhir_cli.commands.join as join_mod
 from vhir_cli.commands.join import (
     _get_local_gateway_token,
     _get_local_gateway_url,
@@ -14,18 +18,21 @@ from vhir_cli.commands.join import (
 )
 
 
-# Create a mock requests module for tests
-def _make_mock_requests(status_code=200, json_data=None):
-    """Create a mock requests module with a preset response."""
-    mock_mod = MagicMock()
-    mock_resp = MagicMock()
-    mock_resp.status_code = status_code
-    mock_resp.json.return_value = json_data or {}
-    mock_mod.post.return_value = mock_resp
-    mock_mod.exceptions = MagicMock()
-    mock_mod.exceptions.ConnectionError = ConnectionError
-    mock_mod.exceptions.SSLError = Exception
-    return mock_mod
+def _make_mock_urlopen(status_code=200, json_data=None):
+    """Create a mock urllib.request.urlopen callable recording requests."""
+    calls: list[urllib.request.Request] = []
+    payload = json.dumps(json_data or {}).encode("utf-8")
+
+    def _urlopen(req, **kwargs):
+        calls.append(req)
+        if status_code >= 400:
+            raise urllib.error.HTTPError(
+                req.full_url, status_code, "error", {}, io.BytesIO(payload)
+            )
+        return io.BytesIO(payload)
+
+    _urlopen.calls = calls  # type: ignore[attr-defined]
+    return _urlopen
 
 
 class TestWriteConfig:
@@ -65,6 +72,11 @@ class TestWintoolsJoinNoGatewayToken:
         args.code = "ABCD-EFGH"
         args.wintools = False
         args.ca_cert = None
+        args.cert_sha256 = None
+        args.cert_fingerprint = None
+        args.ca_fingerprint = None
+        args.fingerprint = None
+        args.insecure = False
         args.skip_setup = True
 
         json_data = {
@@ -75,19 +87,14 @@ class TestWintoolsJoinNoGatewayToken:
             "restart_required": True,
         }
 
-        mock_requests = _make_mock_requests(200, json_data)
+        mock_urlopen = _make_mock_urlopen(200, json_data)
         write_config_mock = MagicMock()
 
+        monkeypatch.setattr(urllib.request, "urlopen", mock_urlopen)
         with (
-            patch.dict(sys.modules, {"requests": mock_requests}),
             patch("vhir_cli.commands.join._find_ca_cert", return_value=None),
             patch("vhir_cli.commands.join._write_config", write_config_mock),
         ):
-            import importlib
-
-            import vhir_cli.commands.join as join_mod
-
-            importlib.reload(join_mod)
             join_mod.cmd_join(args, {"examiner": "tester"})
 
         write_config_mock.assert_not_called()
@@ -95,12 +102,17 @@ class TestWintoolsJoinNoGatewayToken:
 
 class TestUrlNormalization:
     def _run_join(self, sift_url, json_data=None):
-        """Helper to run cmd_join with mocked requests and return the POST URL."""
+        """Helper to run cmd_join with mocked urlopen and return the POST URL."""
         args = MagicMock()
         args.sift = sift_url
         args.code = "ABCD-EFGH"
         args.wintools = False
         args.ca_cert = None
+        args.cert_sha256 = None
+        args.cert_fingerprint = None
+        args.ca_fingerprint = None
+        args.fingerprint = None
+        args.insecure = False
         args.skip_setup = True
 
         if json_data is None:
@@ -111,22 +123,16 @@ class TestUrlNormalization:
                 "examiner": "tester",
             }
 
-        mock_requests = _make_mock_requests(200, json_data)
+        mock_urlopen = _make_mock_urlopen(200, json_data)
 
-        with patch.dict(sys.modules, {"requests": mock_requests}):
-            # Need to reimport to pick up the patched requests
-            import importlib
+        with (
+            patch.object(urllib.request, "urlopen", mock_urlopen),
+            patch.object(join_mod, "_find_ca_cert", lambda: None),
+            patch.object(join_mod, "_write_config", lambda *a, **kw: None),
+        ):
+            join_mod.cmd_join(args, {"examiner": "tester"})
 
-            import vhir_cli.commands.join as join_mod
-
-            importlib.reload(join_mod)
-            with (
-                patch.object(join_mod, "_find_ca_cert", lambda: None),
-                patch.object(join_mod, "_write_config", lambda *a, **kw: None),
-            ):
-                join_mod.cmd_join(args, {"examiner": "tester"})
-
-        return mock_requests.post.call_args[0][0]
+        return mock_urlopen.calls[0].full_url
 
     def test_bare_ip_gets_https_and_port(self):
         """Bare IP → https://IP:4508."""
@@ -198,11 +204,13 @@ class TestUrlNormalization:
 
 class TestJoinCodeCommand:
     def test_prints_instructions(self, capsys, monkeypatch):
-        """Verify output format includes code and setup-windows instruction."""
+        """Verify output format includes code and pinned setup-windows instruction."""
         args = MagicMock()
         args.expires = 2
+        args.revoke = False
+        args.name = None
 
-        mock_requests = _make_mock_requests(
+        mock_urlopen = _make_mock_urlopen(
             200,
             {
                 "code": "ABCD-EFGH",
@@ -211,31 +219,23 @@ class TestJoinCodeCommand:
             },
         )
 
-        with patch.dict(sys.modules, {"requests": mock_requests}):
-            import importlib
-
-            import vhir_cli.commands.join as join_mod
-
-            importlib.reload(join_mod)
-            # restored after the test: later tests call the real functions
-            monkeypatch.setattr(join_mod, "_ensure_static_ip", lambda: "10.0.0.5")
-            monkeypatch.setattr(join_mod, "_ensure_remote_binding", lambda: None)
-            monkeypatch.setattr(
-                join_mod, "_get_local_gateway_url", lambda: "http://127.0.0.1:4508"
-            )
-            monkeypatch.setattr(
-                join_mod, "_get_local_gateway_token", lambda: "vhir_gw_test"
-            )
-            monkeypatch.setattr(
-                join_mod, "_setup_samba_share", lambda code: "10.0.0.20"
-            )
-            monkeypatch.setattr(join_mod, "_setup_firewall", lambda ip: None)
-            join_mod.cmd_setup_join_code(args, {"examiner": "steve"})
+        monkeypatch.setattr(urllib.request, "urlopen", mock_urlopen)
+        monkeypatch.setattr(join_mod, "_ensure_static_ip", lambda: "10.0.0.5")
+        monkeypatch.setattr(join_mod, "_ensure_remote_binding", lambda: None)
+        monkeypatch.setattr(
+            join_mod, "_get_local_gateway_url", lambda: "http://127.0.0.1:4508"
+        )
+        monkeypatch.setattr(
+            join_mod, "_get_local_gateway_token", lambda: "vhir_gw_test"
+        )
+        monkeypatch.setattr(join_mod, "_setup_samba_share", lambda code: "10.0.0.20")
+        monkeypatch.setattr(join_mod, "_setup_firewall", lambda ip: None)
+        join_mod.cmd_setup_join_code(args, {"examiner": "steve"})
 
         captured = capsys.readouterr()
         assert "ABCD-EFGH" in captured.out
         assert (
-            "wintools-mcp/archive/refs/heads/main.zip -OutFile wintools.zip"
+            "wintools-mcp/archive/refs/tags/v0.6.6.3.zip -OutFile wintools.zip"
             in captured.out
         )
         assert (
@@ -250,7 +250,6 @@ class TestJoinCodeStaticIpSettled:
     runs join-code with VHIR_STATIC_IP_SETTLED=1: join-code doesn't ask again."""
 
     def _run(self, tmp_path, monkeypatch, network_yaml):
-        import vhir_cli.commands.join as join_mod
         import vhir_cli.gateway as gateway_mod
 
         if network_yaml:
@@ -277,14 +276,15 @@ class TestJoinCodeStaticIpSettled:
         )
         monkeypatch.setattr(join_mod, "_get_local_gateway_token", lambda: "vhir_gw_t")
         monkeypatch.setattr(gateway_mod, "get_local_gateway_cert_sha256", lambda: None)
-        mock_requests = _make_mock_requests(
+        mock_urlopen = _make_mock_urlopen(
             200, {"code": "ABCD-EFGH", "expires_hours": 2}
         )
+        monkeypatch.setattr(urllib.request, "urlopen", mock_urlopen)
         args = MagicMock()
         args.revoke = False
         args.name = None
-        with patch.dict(sys.modules, {"requests": mock_requests}):
-            join_mod.cmd_setup_join_code(args, {"examiner": "steve"})
+        args.expires = None
+        join_mod.cmd_setup_join_code(args, {"examiner": "steve"})
         return asked
 
     def test_settled_with_a_live_static_ip_asks_nothing(

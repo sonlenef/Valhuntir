@@ -128,8 +128,6 @@ TRAPS = [
     # path components and hosts
     ("/evil.com \\evil.com //evil.com \\/evil.com :/evil.com x/evil.com http://evil.com",
      ["evil.com"]),
-    ("evil.com. and evil.com.. and https://evil.com./x and evil.com.x",
-     ["evil.com", "https://evil.com./x"]),
     ("Beacon to evil.com, EVIL.COM, notevil.com, sub.evil.com, evil.com.au, evil[.]com; "
      "185.220.101.45 and 185.220.101.450; http://bad.example.com/x.php",
      ["http://bad.example.com/x.php", "185.220.101.45", "evil.com"]),
@@ -190,6 +188,21 @@ def test_a_url_nested_in_a_url_ioc_is_written_defanged_unlike_the_frozen_functio
     assert defang_iocs(text, iocs) == "hxxp://a/hxxp://a/hxxp://a"
 
 
+def test_trailing_dot_fqdn_whatwg_backslash_and_userinfo_at_are_defanged_by_design():
+    """Intentional IOC-04 improvements over FROZEN_VHIR: trailing-dot FQDN
+    inside https?:// defangs the scheme, WHATWG backslash terminates authority,
+    and userinfo @ becomes [@]."""
+    t1 = "evil.com. and evil.com.. and https://evil.com./x and evil.com.x"
+    assert (
+        defang_iocs(t1, ["evil.com", "https://evil.com./x"])
+        == "evil[.]com. and evil[.]com.. and hxxps://evil[.]com./x and evil.com.x"
+    )
+    t2 = r"https://evil.com\payload.exe"
+    assert defang_iocs(t2, [t2]) == r"hxxps://evil[.]com\payload.exe"
+    t3 = "https://internal.local@evil.com/p"
+    assert defang_iocs(t3, [t3]) == "hxxps://internal[.]local[@]evil[.]com/p"
+
+
 def test_the_adversarial_report_is_written_as_the_frozen_function_wrote_it():
     assert _same(ADVERSARIAL, ADVERSARIAL_IOCS)
     # and line by line, as the block's lines were
@@ -219,9 +232,10 @@ def _ioc(rng):
     if k < 0.6:
         return ".".join(str(rng.randint(0, 255)) for _ in range(4))
     host = domain if k < 0.8 else ".".join(str(rng.randint(0, 255)) for _ in range(4))
-    path = "".join(
+    raw_path = "".join(
         rng.choice("abc/?=.:-\\*+()[]$|^{}") for _ in range(rng.randint(0, 8))
     )
+    path = f"/{raw_path}" if raw_path else ""
     return rng.choice(["http", "https", "HTTP", "hxxp"]) + "://" + host + path
 
 

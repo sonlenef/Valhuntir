@@ -2,14 +2,17 @@
 
 Without -I, Python puts the current directory first on sys.path, so a
 `json.py` or `re.py` in the directory a launch starts from (a case directory
-holding extracted evidence, say) runs as the user. The opensearch-mcp stdio
-entry that setup client writes, and update's PyTorch probe, both start
-from the user's directory.
+holding extracted evidence, say) runs as the user. `client_setup`'s fresh
+signing-directory helper and `update`'s PyTorch probe both launch with `-I`,
+while `setup client` routes `opensearch-mcp` strictly over `streamable-http`
+through `sift-gateway` (Architectural Invariant #1, `M-HIGH-06` / `DIV-01`)
+rather than spawning an unauthenticated local `stdio` process.
 """
 
 import argparse
 import importlib.util
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -19,7 +22,9 @@ from vhir_cli.commands import update
 REAL_FIND_SPEC = importlib.util.find_spec
 
 
-def test_the_opensearch_entry_runs_isolated(tmp_path, monkeypatch):
+def test_setup_client_enforces_http_gateway_and_isolated_signing_helper(
+    tmp_path, monkeypatch
+):
     # setup client records the client in ~/.vhir/manifest.json: keep it here
     monkeypatch.setenv("HOME", str(tmp_path))
     assert Path.home() == tmp_path
@@ -55,10 +60,19 @@ def test_the_opensearch_entry_runs_isolated(tmp_path, monkeypatch):
         uninstall=False,
     )
     cs._setup_client(args, {"examiner": "steve"})
-    entry = seen["opensearch-mcp"]
-    assert entry["command"] == sys.executable
-    assert entry["args"] == ["-I", "-m", "opensearch_mcp"]
+    assert "opensearch-mcp" not in seen
+    assert all(entry.get("type") == "streamable-http" for entry in seen.values())
+    assert seen["vhir"]["type"] == "streamable-http"
     assert json.loads(manifest.read_text())["client"] == "claude-code"  # here only
+
+    launched: list[list[str]] = []
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, *a, **k: launched.append(list(cmd)),
+    )
+    cs._ensure_signing_dirs_fresh()
+    assert launched == [[sys.executable, "-I", "-B", "-c", cs._ENSURE_SCRIPT]]
 
 
 def test_the_pytorch_probe_never_imports_from_the_cwd(tmp_path, monkeypatch):

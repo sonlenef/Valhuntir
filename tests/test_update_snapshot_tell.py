@@ -54,7 +54,7 @@ def box(tmp_path, monkeypatch):
     (repo / "docker").mkdir(parents=True)
     (repo / "scripts").mkdir()
     (repo / "docker" / "docker-compose.yml").write_text(
-        "services:\n  opensearch:\n    image: opensearchproject/opensearch:3.5.0\n"
+        "services:\n  opensearch:\n    image: opensearchproject/opensearch:3.10.1\n"
     )
     monkeypatch.setattr(update, "_resolve_opensearch_mcp_repo", lambda source: repo)
     # The upgrade is offered on a terminal; a No is recorded in this home
@@ -64,7 +64,7 @@ def box(tmp_path, monkeypatch):
     monkeypatch.setattr(update.Path, "home", lambda *a: home)
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     monkeypatch.delenv("VHIR_ASSUME_DEFAULTS", raising=False)
-    seen = SimpleNamespace(bash=[], prompts=[], image="opensearchproject/opensearch:3.5.0",
+    seen = SimpleNamespace(bash=[], prompts=[], image="opensearchproject/opensearch:3.10.1",
                            mount="", docker_rc=0, setup_rc=0, answer="", nodes={}, raises=None)  # fmt: skip
 
     def run(cmd, *a, **k):
@@ -207,7 +207,7 @@ def _spaced(box, monkeypatch, tmp_path):
     (repo / "docker").mkdir(parents=True)
     (repo / "scripts").mkdir()
     (repo / "docker" / "docker-compose.yml").write_text(
-        "services:\n  opensearch:\n    image: opensearchproject/opensearch:3.5.0\n"
+        "services:\n  opensearch:\n    image: opensearchproject/opensearch:3.10.1\n"
     )
     monkeypatch.setattr(update, "_resolve_opensearch_mcp_repo", lambda source: repo)
     return repo / "scripts" / "setup-opensearch.sh"

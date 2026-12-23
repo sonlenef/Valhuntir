@@ -57,3 +57,4 @@ git clone https://github.com/AppliedIR/sift-mcp.git && cd sift-mcp
 - [MCP Reference](mcp-reference.md) — Tools by backend with parameters and response formats
 - [Deployment Guide](deployment.md) — Installation options, remote access, multi-examiner setup
 - [Security Model](security.md) — Execution security, evidence handling, responsible use
+- [Platform Vision & Roadmap](platform-vision.md) — Adversarial AI debate, cross-case memory, 1-click cloud/endpoint triage, air-gapped appliance, and cross-domain expansion

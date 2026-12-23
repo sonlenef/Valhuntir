@@ -89,7 +89,7 @@ def _expected(shape, mode, saved):
     case_id, f, t, af, at, _, todos = HOLDS[shape]
     nf, nt = sum(f.values()), sum(t.values())
     if mode == "timeline":
-        return ["Total: 1 events"] if nt else [NO_EVENTS]
+        return ["Total: 1 events"] if at else [NO_EVENTS]
     if mode == "findings":
         title = FINDING["title"] if shape == "signed" else "Beacon"
         status = "APPROVED" if shape == "signed" else "DRAFT"

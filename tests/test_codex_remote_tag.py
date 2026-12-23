@@ -21,7 +21,20 @@ REAL_FETCH = cs._fetch_raw
 
 @pytest.fixture
 def recorder(laptop, monkeypatch):
+    import hashlib
+
     monkeypatch.setattr(cs, "_fetch_raw", REAL_FETCH)
+    monkeypatch.setattr(
+        cs,
+        "_SIFT_MCP_SHA256",
+        {
+            **cs._SIFT_MCP_SHA256,
+            **{
+                k: hashlib.sha256(v.encode()).hexdigest()
+                for k, v in laptop.served.items()
+            },
+        },
+    )
     laptop.urls = []
 
     def urlopen(url, timeout=None):

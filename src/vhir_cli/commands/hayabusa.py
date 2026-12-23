@@ -64,16 +64,25 @@ def _glibc() -> tuple[int, int] | None:
 
 
 def _build() -> str:
-    """The build for this machine: lin-x64-musl or lin-x64-gnu."""
+    """The build for this machine: lin-{x64,aarch64}-{musl,gnu}."""
+    if sys.platform != "linux":
+        raise InstallError(
+            f"this platform is {sys.platform}; vhir setup hayabusa installs the "
+            f"Linux build on SIFT workstations only. See https://github.com/"
+            f"{REPO}/releases for macOS and Windows builds."
+        )
     machine = _machine()
-    if machine != "x86_64":
+    arch_map = {"x86_64": "x64", "aarch64": "aarch64", "arm64": "aarch64"}
+    arch = arch_map.get(machine)
+    if arch is None:
         raise InstallError(
             f"this machine is {machine}; vhir setup hayabusa installs the "
-            "Linux x86_64 build only. See https://github.com/"
+            "Linux x86_64 and aarch64 builds only. See https://github.com/"
             f"{REPO}/releases for other builds."
         )
     glibc = _glibc()
-    return "lin-x64-gnu" if glibc and glibc >= GNU_GLIBC else "lin-x64-musl"
+    libc = "gnu" if glibc and glibc >= GNU_GLIBC else "musl"
+    return f"lin-{arch}-{libc}"
 
 
 def _get(url: str, accept: str):
@@ -155,16 +164,20 @@ def _download(url: str, sha256: str, dest: Path) -> None:
 
 def _unpack(zip_path: Path, dest: Path, binary: str) -> None:
     """Unpack into `dest`, refusing any member that would land outside it,
-    a link, or more than the size cap. The release's binary must be there."""
+    a link, or more than the size cap (checked against both zip headers and
+    actual decompressed bytes). The release's binary must be there."""
+    import shutil
+
     try:
         zf = zipfile.ZipFile(zip_path)
     except zipfile.BadZipFile as e:
         raise InstallError("the download isn't a zip") from e
+    dest_resolved = dest.resolve()
     with zf:
         members = zf.infolist()
         if len(members) > _MAX_MEMBERS:
             raise InstallError(f"the zip has more than {_MAX_MEMBERS} files")
-        total = 0
+        total_declared = 0
         for m in members:
             parts = m.filename.replace("\\", "/").split("/")
             if m.filename.startswith(("/", "\\")) or ".." in parts or ":" in parts[0]:
@@ -173,14 +186,39 @@ def _unpack(zip_path: Path, dest: Path, binary: str) -> None:
                 )
             if stat.S_ISLNK(m.external_attr >> 16):
                 raise InstallError(f"the zip holds a link: {m.filename!r}")
-            total += m.file_size
-            if total > _MAX_UNPACKED_BYTES:
+            total_declared += m.file_size
+            if total_declared > _MAX_UNPACKED_BYTES:
                 raise InstallError("the zip unpacks to more than the size cap")
         if binary not in {m.filename for m in members}:
             raise InstallError(f"the zip has no {binary}")
+        actual_bytes = 0
         try:
-            zf.extractall(dest)
+            for m in members:
+                rel = m.filename.replace("\\", "/").rstrip("/")
+                if not rel:
+                    continue
+                target = (dest / rel).resolve()
+                if target != dest_resolved and dest_resolved not in target.parents:
+                    raise InstallError(
+                        f"the zip holds a path outside its folder: {m.filename!r}"
+                    )
+                if m.is_dir():
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(m, "r") as src, open(target, "wb") as out:
+                    while chunk := src.read(65536):
+                        actual_bytes += len(chunk)
+                        if actual_bytes > _MAX_UNPACKED_BYTES:
+                            raise InstallError(
+                                "the zip unpacks to more than the size cap"
+                            )
+                        out.write(chunk)
+        except InstallError:
+            shutil.rmtree(dest, ignore_errors=True)
+            raise
         except (zipfile.BadZipFile, NotImplementedError, zlib.error, EOFError) as e:
+            shutil.rmtree(dest, ignore_errors=True)
             raise InstallError(f"the zip didn't unpack ({e})") from e
     (dest / binary).chmod(0o755)
 

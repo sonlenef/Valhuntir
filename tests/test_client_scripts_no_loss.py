@@ -71,11 +71,19 @@ def _helpers(text):
 
 def _bin(tmp_path, tools):
     """A PATH holding only these tools (no python3 unless asked)."""
+    import sys
+
     d = tmp_path / "bin"
     d.mkdir(exist_ok=True)
     for t in tools:
         if not (d / t).exists():
-            (d / t).symlink_to(shutil.which(t))
+            target = (
+                str(Path(sys.executable).resolve())
+                if t == "python3"
+                else shutil.which(t)
+            )
+            assert target is not None
+            (d / t).symlink_to(target)
     return str(d)
 
 

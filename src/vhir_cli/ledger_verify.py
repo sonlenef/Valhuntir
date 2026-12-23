@@ -21,7 +21,6 @@ Rules that compare a line with its item apply to the item's latest line only.
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import json
 import re
@@ -249,10 +248,10 @@ class Head:
 
 _PIN_RE = re.compile(
     r"^(?P<name>[a-z0-9][a-z0-9-]{0,19})=(?P<fp>SHA256:[A-Za-z0-9+/]{43})"
-    r"(?::(?:(?P<chain>[0-9a-f]{16})@)?(?P<first>\d+)-(?P<last>\d*))?$"
+    r"(?::(?:(?P<chain>[0-9a-f]{16}(?:[0-9a-f]{16})?)@)?(?P<first>\d+)-(?P<last>\d*))?$"
 )
 _HEAD_RE = re.compile(
-    r"^(?:(?P<chain>[0-9a-f]{16})@)?(?P<seq>\d+):(?P<hash>[0-9a-f]{64})$"
+    r"^(?:(?P<chain>[0-9a-f]{16}(?:[0-9a-f]{16})?)@)?(?P<seq>\d+):(?P<hash>[0-9a-f]{64})$"
 )
 
 
@@ -336,10 +335,14 @@ class Result:
 
     @property
     def exit_code(self) -> int:
-        """2 on any failure, else 3 on any UNANCHORED item, else 0."""
+        """2 on any failure, else 3 on any UNANCHORED item or post-head lines, else 0."""
         if self.failures or any(v.status in _FAIL_ITEM for v in self.items):
             return 2
-        return 3 if any(v.status == "UNANCHORED" for v in self.items) else 0
+        return (
+            3
+            if (self.after_head or any(v.status == "UNANCHORED" for v in self.items))
+            else 0
+        )
 
     def verdict(self, item_id: str) -> ItemVerdict | None:
         return next((v for v in self.items if v.item_id == item_id), None)
@@ -388,7 +391,7 @@ def _items(case_dir: Path, result: Result) -> dict[str, tuple[str, dict]]:
             continue
         try:  # a regular file only, read whole as one document
             text = read_case_document(path).decode("utf-8")
-            data = json.loads(text) if text.strip() else []  # as signing reads it
+            data = ledger.strict_json_loads(text) if text.strip() else []
             if not isinstance(data, list):
                 raise ValueError("not a list")
         except (OSError, ValueError, RecursionError) as e:  # too deep: unreadable
@@ -430,8 +433,12 @@ def _items(case_dir: Path, result: Result) -> dict[str, tuple[str, dict]]:
 
 
 def _fp(obj: dict) -> str:
+    from vhir_cli.keys import strict_unb64, validate_ed25519_public_bytes
+
     try:
-        return fingerprint(base64.b64decode(obj["public_key"], validate=True))
+        pub_raw = strict_unb64(obj["public_key"], expected_len=32)
+        validate_ed25519_public_bytes(pub_raw)
+        return fingerprint(pub_raw)
     except (KeyError, TypeError, ValueError):
         return "?"
 
@@ -444,6 +451,15 @@ def _read_copy(
     if first and first.get("seq") == 1:
         return ledger.chain_id(ledger.body_of(first)), lines
     return None, lines
+
+
+def _is_canonical_raw(raw: str, obj: dict | None) -> bool:
+    if obj is None:
+        return False
+    try:
+        return raw == ledger.canonical(obj).decode("ascii")
+    except (TypeError, ValueError):
+        return False
 
 
 def _group_copies(
@@ -491,7 +507,11 @@ def _group_copies(
                 0,
             )
             ok = {
-                lbl: all(ledger.signature_valid(p) for _, _, p in ls if p)
+                lbl: all(
+                    ledger.signature_valid(p) and _is_canonical_raw(r, p)
+                    for _, r, p in ls
+                    if p
+                )
                 for lbl, ls in ((group[0][0], longest), (label, lines))
             }
             result.failures.append(
@@ -509,13 +529,7 @@ def _group_copies(
 
 def _drop_bound_elsewhere(case_dir: Path, case_id: str, grouped: dict, result: Result):
     """This box's chain, when its first line binds an identity another folder
-    this box recorded still holds, is that folder's: named once, and its lines
-    aren't applied to this folder's items. A chain begun before folders were
-    bound, or a binding no other folder holds, is applied as before. Only a
-    chain that passes its rules, every line signed, binds: one that fails
-    anywhere is graded here, as a broken chain or an altered line. A marked
-    copy (a restore beside the original, or `vhir case new-identity`) is graded
-    against the chain as before, with the binding named once as a notice."""
+    this box recorded still holds, is that folder's."""
     from vhir_cli.case_identity import recorded_folder
     from vhir_cli.case_io import load_case_meta
     from vhir_cli.decide import _marked_copy
@@ -549,15 +563,14 @@ def _int(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-# Each line version and the views it may sign: v3 lines (views 0 and 1)
-# still verify, and a chain may mix them with v4 lines (view 2).
-_LINE_FORMS = {3: (0, 1), 4: (2,)}
+# Each line version and the views it may sign: v3 lines (views 0 and 1) and v4
+# lines (view 2) still verify, and a chain may mix them with v5 lines (views 2, 3).
+_LINE_FORMS: dict[int, tuple[int, ...]] = {3: (0, 1), 4: (2,), 5: (2, 3)}
 
 
 def _malformed(obj: dict) -> str:
     """The field of a parsed line that has the wrong type or form ("" when
-    they're fine). An examiner name must meet the enrolment rule, so a
-    look-alike name can't pass as a second examiner."""
+    they're fine)."""
     if not _int(obj.get("v")) or obj["v"] not in _LINE_FORMS:
         return "v"
     if not _int(obj.get("view")) or obj["view"] not in _LINE_FORMS[obj["v"]]:
@@ -574,6 +587,9 @@ def _malformed(obj: dict) -> str:
     rejected = obj.get("rejection_reason")
     if rejected is not None and not isinstance(rejected, str):
         return "rejection_reason"
+    peer = obj.get("peer_reason")
+    if peer is not None and not isinstance(peer, str):
+        return "peer_reason"
     if not _int(obj.get("seq")) or obj["seq"] < 1:
         return "seq"
     bad = [f for f in _STR_FIELDS if not isinstance(obj.get(f), str)]
@@ -602,6 +618,8 @@ def _malformed(obj: dict) -> str:
         return "prior_chains"
     if obj.get("case_uuid") is not None and not isinstance(obj["case_uuid"], str):
         return "case_uuid"
+    if obj.get("vhir_version") is not None and not isinstance(obj["vhir_version"], str):
+        return "vhir_version"
     gen = obj.get("genesis")
     if gen is not None and not (
         isinstance(gen, dict)
@@ -619,11 +637,12 @@ def _check_chain(
     case_id: str,
     result: Result,
 ) -> Chain:
-    """The rules every line meets: parsing, links, case id. Signatures are
-    recorded per line; they're judged per item or as TAMPERED_LINE later."""
+    """The rules every line meets: parsing, links, case id. Signatures and raw
+    JSONL canonicality are recorded per line and judged per item or as
+    TAMPERED_LINE later."""
     chain = Chain(cid, [], labels)
     expected, prev = 1, ledger.genesis_prev(case_id)
-    for n, _, obj in lines:
+    for n, raw, obj in lines:
         if obj is None:
             result.failures.append(
                 ("UNPARSEABLE_LINE", f"chain {cid} line {n} doesn't parse")
@@ -664,7 +683,7 @@ def _check_chain(
                 cid,
                 obj.get("seq", expected),
                 obj,
-                ledger.signature_valid(obj),
+                ledger.signature_valid(obj) and _is_canonical_raw(raw, obj),
                 _fp(obj),
             )
         )
@@ -729,6 +748,8 @@ def _legacy(
     if not chains:
         for data in sources:
             for text, obj in records(data):
+                if obj.get("case_id") not in (None, "", case_id):
+                    continue
                 item_id = str(obj["finding_id"])
                 if text not in seen.setdefault(item_id, []):
                     seen[item_id].append(text)
@@ -819,9 +840,9 @@ def _genesis(chain: Chain | None) -> dict | None:
 
 class _Order:
     """Within a chain, by seq; across chains, every line up to a referenced
-    head precedes the line that references it. A vector clock per line,
-    computed iteratively (pass by pass until nothing changes), never by
-    recursion, so a long chain can't exhaust the stack."""
+    head precedes the line that references it ONLY when both the referencing
+    line and the referenced target line verify cryptographically and match
+    `head_hash` (`M-HIGH-16` / `LEDG-01`)."""
 
     def __init__(self, chains: dict[str, Chain]):
         self.chains = chains
@@ -832,22 +853,38 @@ class _Order:
         self.clocks: dict[str, list[dict[str, int]]] = {
             cid: [{} for _ in c.lines] for cid, c in chains.items()
         }
-        for _ in range(
-            len(chains) + 1
-        ):  # references are acyclic in practice; bounded anyway
+        for _ in range(len(chains) + 1):
             changed = False
             for cid, c in chains.items():
                 known: dict[str, int] = {}
                 for i, ln in enumerate(c.lines):
                     known = dict(known)
                     known[cid] = max(known.get(cid, 0), ln.seq)
-                    for ref in ln.obj.get("prior_chains") or []:
-                        j = self.index.get(ref.get("chain_id"), {}).get(
-                            ref.get("head_seq")
-                        )
+                    line_ok = ln.sig_ok and (
+                        c.broken_at is None or ln.seq < c.broken_at
+                    )
+                    for ref in (ln.obj.get("prior_chains") or []) if line_ok else ():
+                        rc = ref.get("chain_id")
+                        rs = ref.get("head_seq")
+                        rh = ref.get("head_hash")
+                        if not isinstance(rc, str) or not isinstance(rs, int):
+                            continue
+                        j = self.index.get(rc, {}).get(rs)
                         if j is None:
                             continue
-                        for other, s in self.clocks[ref["chain_id"]][j].items():
+                        target_chain = self.chains[rc]
+                        target_ln = target_chain.lines[j]
+                        target_ok = (
+                            target_ln.sig_ok
+                            and (
+                                target_chain.broken_at is None
+                                or target_ln.seq < target_chain.broken_at
+                            )
+                            and ledger.body_hash(ledger.body_of(target_ln.obj)) == rh
+                        )
+                        if not target_ok:
+                            continue
+                        for other, s in self.clocks[rc][j].items():
                             known[other] = max(known.get(other, 0), s)
                     if self.clocks[cid][i] != known:
                         self.clocks[cid][i] = known
@@ -869,8 +906,7 @@ class _Order:
 
 def in_ledger_order(lines: list, before) -> list:
     """`lines` in the ledger's own order: each after every line `before` puts
-    ahead of it. Lines of merged chains that neither precedes come lowest
-    seq first, then by chain, so the last is one no other line follows."""
+    ahead of it."""
     left, out = list(lines), []
     while left:
         ready = [a for a in left if not any(b is not a and before(b, a) for b in left)]
@@ -883,19 +919,88 @@ def in_ledger_order(lines: list, before) -> list:
 # --- The verdict --------------------------------------------------------------------
 
 
+def _verify_full_hash_evidence(case_dir: Path, result: Result) -> None:
+    """Re-hash every registered evidence file/folder manifest end-to-end when
+    `--full-hash` is requested (`M-MED-46` / `CV-03`)."""
+    from vhir_cli.case_io import read_regular
+    from vhir_cli.evidence_registry import _manifest_rows, sha256_evidence_file
+
+    ev_path = Path(case_dir) / "evidence.json"
+    if not ev_path.exists():
+        return
+    try:
+        doc = ledger.strict_json_loads(read_regular(ev_path).decode("utf-8"))
+        entries = doc.get("files", []) if isinstance(doc, dict) else []
+    except (OSError, ValueError) as e:
+        result.failures.append(
+            ("EVIDENCE_CHANGED", f"evidence.json couldn't be read ({e})")
+        )
+        return
+    base = Path(case_dir).resolve()
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("kind") == "folder":
+            rows = _manifest_rows(Path(case_dir), entry)
+            if rows is None:
+                result.failures.append(
+                    (
+                        "EVIDENCE_CHANGED",
+                        f"folder {entry.get('path')}: manifest missing, altered, or out of bounds",
+                    )
+                )
+                continue
+            for row in rows:
+                member = base / str(row.get("path") or "")
+                try:
+                    actual = sha256_evidence_file(member)
+                except (OSError, ValueError) as e:
+                    result.failures.append(("EVIDENCE_CHANGED", f"{member}: {e}"))
+                    continue
+                if actual != row.get("sha256"):
+                    result.failures.append(
+                        (
+                            "EVIDENCE_CHANGED",
+                            f"{member}: SHA-256 mismatch (expected {row.get('sha256')}, got {actual})",
+                        )
+                    )
+            continue
+        expected = str(entry.get("sha256") or "")
+        raw_p = str(entry.get("path") or "")
+        if not expected or not raw_p:
+            continue
+        target = Path(raw_p)
+        if not target.exists() and not target.is_absolute():
+            target = Path(case_dir) / raw_p
+        try:
+            actual = sha256_evidence_file(target)
+        except (OSError, ValueError) as e:
+            result.failures.append(("EVIDENCE_CHANGED", f"{raw_p}: {e}"))
+            continue
+        if actual != expected:
+            result.failures.append(
+                (
+                    "EVIDENCE_CHANGED",
+                    f"{raw_p}: SHA-256 mismatch (expected {expected}, got {actual})",
+                )
+            )
+
+
 def verify_case(
     case_dir: Path,
     ledger_paths: list[Path] | None = None,
     expect_heads: list[Head] | None = None,
     expect_keys: list[Pin] | None = None,
     registry: dict[str, dict] | None = None,
+    *,
+    full_hash: bool = False,
+    tsa_ca_cert: Path | str | None = None,
 ) -> Result:
     """Verify every decided or APPROVED item of the case against the ledger.
 
-    `ledger_paths`: chain copies to read instead of the box chain and the
-    case's copies. `registry`: examiner → keys file, the source of "held
-    here" (None: the keys files on this box).
-    """
+    RFC 3161 anchors in `ledger/anchors.jsonl` are checked against
+    `tsa_ca_cert`, or else the `timestamping.ca_bundle` configured on this
+    box; with neither, they are reported as untrusted, never as verified."""
     case_id, source = _case_id(case_dir)
     result = Result(case_id, source)
     pins = list(expect_keys or [])
@@ -935,20 +1040,52 @@ def verify_case(
             for p in pins
         )
 
-    # Retired keys: a valid line of E naming K in `supersedes` retires K for
-    # E's later lines in that chain (a superseding line counts only if, when
-    # E has pins, its own key is pinned within range).
+    def _registry_successors(examiner: str, fp: str) -> set[str]:
+        """Transitive successor fingerprints recorded via `superseded_by` in
+        `registry[examiner]` (`M-HIGH-16` / `LEDG-01` Scenario B)."""
+        from vhir_cli.keys import key_fingerprint
+
+        edges: dict[str, str] = {}
+        for entry in (registry.get(examiner) or {}).get("keys", []):
+            if not isinstance(entry, dict) or entry.get("status") != "retired":
+                continue
+            sup = entry.get("superseded_by")
+            if not isinstance(sup, str) or not sup:
+                continue
+            try:
+                edges[key_fingerprint(entry)] = sup
+            except (KeyError, TypeError, ValueError):
+                continue
+        succs: set[str] = set()
+        cur = edges.get(fp)
+        while cur and cur not in succs:
+            succs.add(cur)
+            cur = edges.get(cur)
+        return succs
+
+    # Retired keys: enforced within a chain AND across chains (`M-HIGH-16` / `LEDG-01`).
     def retired_use(ln: Line) -> bool:
-        ex = ln.obj.get("examiner")
-        for m in chains[ln.chain].lines:
-            if m.seq >= ln.seq:
-                break
-            if (
-                m.obj.get("examiner") == ex
-                and ln.fp in (m.obj.get("supersedes") or [])
-                and m.sig_ok
+        ex = str(ln.obj.get("examiner") or "")
+        reg_succs = _registry_successors(ex, ln.fp)
+        for m in every_line:
+            if m is ln or m.obj.get("examiner") != ex:
+                continue
+            mc = chains[m.chain]
+            if not (
+                m.sig_ok
+                and (mc.broken_at is None or m.seq < mc.broken_at)
                 and (ex not in pinned_names or pinned(m))
             ):
+                continue
+            declared = ln.fp in (m.obj.get("supersedes") or [])
+            by_registry = m.fp in reg_succs and (held_here(ex, m.fp) or pinned(m))
+            if declared:
+                if m.chain == ln.chain:
+                    if m.seq < ln.seq:
+                        return True
+                elif not order.before(ln, m):
+                    return True
+            if by_registry and order.before(m, ln):
                 return True
         return False
 
@@ -959,10 +1096,13 @@ def verify_case(
     def latest_line(
         item_id: str, decision: str | None = None
     ) -> tuple[Line | None, list[Line]]:
-        # with `decision`, the latest of the item's lines with that decision
         mine = latest_of.get(item_id, [])
         if decision is not None:
             mine = [ln for ln in mine if ln.obj.get("decision") == decision]
+        else:
+            # Peer co-signatures (`decision == "attest"`) do not replace the
+            # primary status-setting line (`approve`, `reattest`, `edit`, `reject`)
+            mine = [ln for ln in mine if ln.obj.get("decision") != "attest"]
         last_per_chain: dict[str, Line] = {}
         for ln in mine:
             if ln.chain not in last_per_chain or ln.seq > last_per_chain[ln.chain].seq:
@@ -973,28 +1113,57 @@ def verify_case(
             for c in cands
             if not any(o is not c and order.before(c, o) for o in cands)
         ]
+        if len(top) > 1 and item_id in items:
+            _, cur_item = items[item_id]
+            cur_status = cur_item.get("status")
+            for cand in top:
+                co = cand.obj
+                if cur_status == "APPROVED":
+                    stamp = (
+                        (cur_item.get("reattested_by"), cur_item.get("reattested_at"))
+                        if co.get("decision") == "reattest"
+                        else (cur_item.get("approved_by"), cur_item.get("approved_at"))
+                    )
+                    if (co.get("examiner"), co.get("at")) == stamp:
+                        return cand, top
+                elif cur_status == "REJECTED" and (
+                    co.get("examiner"),
+                    co.get("at"),
+                ) == (cur_item.get("rejected_by"), cur_item.get("rejected_at")):
+                    return cand, top
         return (top[0] if top else None), top
 
     latest_ids = set()
     for item_id in latest_of:
-        top, _ = latest_line(item_id)
+        top, all_top = latest_line(item_id)
         if top:
             latest_ids.add(id(top))
+        if len(all_top) > 1 and not any(
+            (t.obj.get("status_after"), t.obj.get("content_sha256"))
+            != (
+                all_top[0].obj.get("status_after"),
+                all_top[0].obj.get("content_sha256"),
+            )
+            for t in all_top
+        ):
+            for t in all_top:
+                latest_ids.add(id(t))
 
     # Rules on every line (a non-latest line reports case-level).
     for ln in every_line:
-        item_id = ln.obj.get("item_id")
-        if str(item_id) not in items:
+        raw_item_id = ln.obj.get("item_id")
+        item_id_str = str(raw_item_id or "")
+        if item_id_str not in items:
             result.failures.append(
                 (
                     "ITEM_MISSING",
-                    f"chain {ln.chain} seq {ln.seq} names {item_id}, which the case doesn't have",
+                    f"chain {ln.chain} seq {ln.seq} names {raw_item_id}, which the case doesn't have",
                 )
             )
-            result.missing_items.append(str(item_id))
+            result.missing_items.append(item_id_str)
         if id(ln) in latest_ids:
             continue
-        where = f"chain {ln.chain} seq {ln.seq} ({item_id}, {ln.obj.get('examiner')} {ln.fp})"
+        where = f"chain {ln.chain} seq {ln.seq} ({raw_item_id}, {ln.obj.get('examiner')} {ln.fp})"
         if not ln.sig_ok:
             result.failures.append(
                 ("TAMPERED_LINE", f"{where}: its signature doesn't verify")
@@ -1029,9 +1198,9 @@ def verify_case(
                         )
                     )
 
-    # More than one key for one examiner, across every chain presented, whatever
-    # their order: a warning and a failure unless every one of the keys is
-    # anchored (pinned, or held here: a confirmed restored key beside a new one).
+    # More than one key for one examiner (`M-MED-12` / `LEDG-06`):
+    # - Unanchored / unpinned key -> `KEY_CHANGED` failure (exit 2).
+    # - Locally held without `--expect-key` pin -> `KEY_CHANGED (held locally)` notice.
     keys_of: dict[str, dict[str, list[Line]]] = {}
     for ln in every_line:
         keys_of.setdefault(str(ln.obj.get("examiner")), {}).setdefault(
@@ -1041,8 +1210,6 @@ def verify_case(
         if len(by_key) < 2:
             continue
         pinned_fps = {p.fingerprint for p in pins if p.examiner == ex}
-        if all(fp in pinned_fps or held_here(ex, fp) for fp in by_key):
-            continue
         firsts = sorted(
             (min(ln.seq for ln in lines), lines[0].chain, fp)
             for fp, lines in by_key.items()
@@ -1050,10 +1217,15 @@ def verify_case(
         listed = "; ".join(
             f"{fp} from chain {cid} seq {seq}" for seq, cid, fp in firsts
         )
-        result.failures.append(
-            ("KEY_CHANGED", f"{ex} signed with {len(by_key)} keys ({listed}): "
-             + KEY_CHANGED.format(seq=firsts[1][0]))
-        )  # fmt: skip
+        kc_msg = (
+            f"{ex} signed with {len(by_key)} keys ({listed}): "
+            + KEY_CHANGED.format(seq=firsts[1][0])
+        )
+        if all(fp in pinned_fps or held_here(ex, fp) for fp in by_key):
+            if not all(fp in pinned_fps for fp in by_key):
+                result.notices.append(f"KEY_CHANGED (held locally): {kc_msg}")
+            continue
+        result.failures.append(("KEY_CHANGED", kc_msg))
 
     # Items.
     for lid in legacy_by_item:
@@ -1065,7 +1237,10 @@ def verify_case(
     cascade_sources: dict[str, str] = {}
     for item_id, (kind, item) in sorted(items.items()):
         status = item.get("status", "DRAFT")
-        if item_id in latest_of:
+        has_primary = any(
+            ln.obj.get("decision") != "attest" for ln in latest_of.get(item_id, [])
+        )
+        if has_primary:
             v = _v3_verdict(
                 item_id, kind, item, latest_line, chains, pinned, pinned_names,
                 retired_use, legacy_by_item,
@@ -1077,6 +1252,10 @@ def verify_case(
                     ln
                     for ln in latest_of[item_id]
                     if ln.obj.get("decision") == "approve"
+                    or (
+                        ln.obj.get("status_after") == "APPROVED"
+                        and isinstance(ln.obj.get("checks"), dict)
+                    )
                 ],
                 order.before,
             )
@@ -1085,8 +1264,6 @@ def verify_case(
                 for ln in approvals
                 if ln.obj.get("approval_override_reason")
             ]
-            # A later line that keeps it approved (an edit) re-runs no check:
-            # the latest approval's checks and reason still stand
             if (
                 approvals
                 and line is not None
@@ -1097,9 +1274,82 @@ def verify_case(
                 v.approval_override_reason = last.get("approval_override_reason") or ""
                 if v.status == "VALID" and v.approval_override_reason:
                     v.label = f"approved with override: {v.approval_override_reason}"
-            source = line.obj.get("coupled_from") if line else None
-            if v.status == "VALID" and source:  # labelled once every verdict is in
-                cascade_sources[item_id] = str(source)
+            # Verify active (non-superseded) peer co-signatures (`decision == "attest"`)
+            attest_lines = [
+                ln for ln in latest_of[item_id] if ln.obj.get("decision") == "attest"
+            ]
+            unanchored_peers: list[tuple[str, str]] = []
+            if attest_lines and status == "APPROVED" and v.status == "VALID":
+                peer_names: list[str] = []
+                for att in attest_lines:
+                    att_chain = chains[att.chain]
+                    if (
+                        not att.sig_ok
+                        or (
+                            att_chain.broken_at is not None
+                            and att_chain.broken_at <= att.seq
+                        )
+                        or retired_use(att)
+                    ):
+                        continue
+                    att_view = int(att.obj.get("view", 3))
+                    att_sha_now = _record_sha(item, kind, att_view)
+                    if (
+                        line is not None
+                        and order.before(att, line)
+                        and att_sha_now != att.obj.get("content_sha256")
+                    ):
+                        continue
+                    if att_sha_now != att.obj.get("content_sha256"):
+                        v = ItemVerdict(
+                            item_id,
+                            kind,
+                            "ALTERED_AFTER_APPROVAL",
+                            "changed since peer co-signature",
+                        )
+                        v.view = att_view
+                        break
+                    ex_peer = str(att.obj.get("examiner") or "?")
+                    if ex_peer in pinned_names and not pinned(att):
+                        v = ItemVerdict(
+                            item_id,
+                            kind,
+                            "KEY_NOT_PINNED",
+                            f"peer co-signature {att.fp} isn't pinned for seq {att.seq}",
+                        )
+                        break
+                    if not pinned(att) and not held_here(ex_peer, att.fp):
+                        if (ex_peer, att.fp) not in unanchored_peers:
+                            unanchored_peers.append((ex_peer, att.fp))
+                        continue
+                    if ex_peer not in peer_names:
+                        peer_names.append(ex_peer)
+                if v.status == "VALID" and peer_names and not unanchored_peers:
+                    peer_note = f"peer-attested by {', '.join(peer_names)}"
+                    v.label = f"{v.label}; {peer_note}" if v.label else peer_note
+            elif attest_lines and status != "APPROVED":
+                # A co-signature asserts APPROVED; on an item that is not APPROVED
+                # it must be causally superseded by the latest primary decision.
+                stray = [
+                    att
+                    for att in attest_lines
+                    if line is None or not order.before(att, line)
+                ]
+                if stray:
+                    att0 = stray[0]
+                    keep_view = v.view
+                    v = ItemVerdict(
+                        item_id,
+                        kind,
+                        "UNSIGNED_STATUS",
+                        f"peer co-signature by {att0.obj.get('examiner')} {att0.fp} "
+                        f"(chain {att0.chain} seq {att0.seq}) on an item that is "
+                        f"{status}, not APPROVED",
+                    )
+                    v.view = keep_view
+            raw_source = line.obj.get("coupled_from") if line else None
+            if v.status == "VALID" and isinstance(raw_source, str) and raw_source:
+                cascade_sources[item_id] = raw_source
             if (
                 v.status == "VALID"
                 and line is not None
@@ -1111,8 +1361,21 @@ def verify_case(
                     f"signed by {line.obj.get('examiner')} {line.fp}, a key that isn't "
                     "held here or pinned"
                 )
-        elif item_id in legacy_by_item and status == "APPROVED":
-            v = _legacy_verdict(item_id, kind, item, legacy_by_item[item_id])
+            if v.status in ("VALID", "UNANCHORED") and unanchored_peers:
+                v.status = "UNANCHORED"
+                for p_ex, p_fp in unanchored_peers:
+                    v.detail.append(
+                        f"peer co-signed by {p_ex} {p_fp}, a key that isn't "
+                        "held here or pinned"
+                    )
+        elif (
+            item_id in legacy_by_item
+            and status == "APPROVED"
+            and item_id not in latest_of
+        ):
+            v = _legacy_verdict(
+                item_id, kind, item, legacy_by_item[item_id], case_id=case_id
+            )
             v.view = 0
         elif status == "APPROVED":
             v = ItemVerdict(
@@ -1123,29 +1386,32 @@ def verify_case(
                 if item_id in uncounted
                 else "no approval record exists for this item",
             )
+        elif item_id in latest_of:
+            v = ItemVerdict(
+                item_id,
+                kind,
+                "UNSIGNED_STATUS",
+                "peer co-signature exists without a primary signed decision",
+            )
         else:
             continue
-        # the verdict is about this exact record: its type and its content
         v.content_sha256 = _record_sha(item, kind, v.view)
         result.items.append(v)
 
-    # A cascade's source as it stands now: its verdict when that fails,
-    # otherwise its status
     verdicts = {v.item_id: v for v in result.items}
-    for item_id, source in cascade_sources.items():
-        held, judged = items.get(source), verdicts.get(source)
+    for item_id, c_source in cascade_sources.items():
+        held, judged = items.get(c_source), verdicts.get(c_source)
         if judged is not None and judged.status not in ("VALID", "APPROVED_UNDER_0_6"):
             now = judged.status
         else:
             now = held[1].get("status", "DRAFT") if held else "not in the case"
-        verdicts[item_id].label = f"{verdicts[item_id].label}; {source} is now {now}"
-        verdicts[item_id].source = source
+        verdicts[item_id].label = f"{verdicts[item_id].label}; {c_source} is now {now}"
+        verdicts[item_id].source = c_source
 
-    # The frozen 0.6 history matters only while an approved item rests on it:
-    # once every APPROVED item has its own signed line, its problems are a note.
     resting = [
         i for i, (_, it) in items.items()
-        if it.get("status") == "APPROVED" and i not in latest_of
+        if it.get("status") == "APPROVED"
+        and not any(ln.obj.get("decision") != "attest" for ln in latest_of.get(i, []))
     ]  # fmt: skip
     if resting:
         result.failures += prefix_problems
@@ -1170,6 +1436,34 @@ def verify_case(
             "No signed chain on this box for this case; if it ever had signed approvals, "
             "verify with --expect-head."
         )
+
+    if (Path(case_dir) / "ledger" / "anchors.jsonl").exists():
+        from vhir_cli.case_io import load_case_meta
+        from vhir_cli.rfc3161 import configured_tsa_ca_cert, verify_case_anchors_log
+
+        actual_uuid = str(load_case_meta(Path(case_dir)).get("case_uuid") or "")
+        verified_hashes: dict[str, dict[int, str]] = {
+            cid: {
+                ln.seq: ledger.body_hash(ledger.body_of(ln.obj))
+                for ln in ch.lines
+                if ln.sig_ok and (ch.broken_at is None or ln.seq < ch.broken_at)
+            }
+            for cid, ch in chains.items()
+        }
+        tsa_notices, tsa_failures = verify_case_anchors_log(
+            Path(case_dir),
+            case_id=case_id,
+            case_uuid=actual_uuid,
+            chain_hashes=verified_hashes,
+            ca_cert=(
+                tsa_ca_cert if tsa_ca_cert is not None else configured_tsa_ca_cert()
+            ),
+        )
+        result.notices.extend(tsa_notices)
+        result.failures.extend(tsa_failures)
+
+    if full_hash:
+        _verify_full_hash_evidence(Path(case_dir), result)
 
     _keys(result, chains, registry, pinned)
     _anchor(result, chains, heads, pins, every_line, pinned)
@@ -1440,15 +1734,28 @@ def _cascade_unsupported(
         ):
             return "the timeline link isn't in the signed source and event"
     elif kind == "ioc":
-        item = ioc_types.keys(signed_item.get("value", ""), signed_item.get("type"))
-        if not item & ioc_values(signed_source.get("iocs")):
-            return "the IOC's value isn't among the source finding's signed IOCs"
+        ioc_keys = ioc_types.keys(signed_item.get("value", ""), signed_item.get("type"))
+        src_iocs = signed_source.get("iocs")
+        src_keys = ioc_values(src_iocs)
+        if not (ioc_keys & src_keys):
+            legacy_keys = {
+                k
+                for val in src_keys
+                if "hxxp" in val.lower()
+                for k in ioc_types.keys(
+                    re.sub(r"hxxp", "http", val, flags=re.IGNORECASE)
+                )
+            }
+            if not (ioc_keys & legacy_keys):
+                return "the IOC's value isn't among the source finding's signed IOCs"
     else:
         return "a finding is never a cascade"
     return ""
 
 
-def _legacy_verdict(item_id, kind, item, lines) -> ItemVerdict:
+def _legacy_verdict(
+    item_id, kind, item, lines, case_id: str | None = None
+) -> ItemVerdict:
     last = lines[-1]
     try:
         snap = json.loads(last.get("content_snapshot", ""))
@@ -1457,7 +1764,16 @@ def _legacy_verdict(item_id, kind, item, lines) -> ItemVerdict:
     if isinstance(snap, dict) and kind == "ioc":
         snap = {k: v for k, v in snap.items() if k not in IOC_DERIVED_KEYS}
     now = json.loads(signed_text(item, kind, 0))
-    if snap != now or item.get("approved_by") != last.get("approved_by"):
+    wrong_case = case_id is not None and last.get("case_id") not in (None, "", case_id)
+    wrong_at = last.get("approved_at") is not None and item.get(
+        "approved_at"
+    ) != last.get("approved_at")
+    if (
+        wrong_case
+        or snap != now
+        or item.get("approved_by") != last.get("approved_by")
+        or wrong_at
+    ):
         return ItemVerdict(
             item_id, kind, "ALTERED_AFTER_APPROVAL", "changed since its 0.6 approval",
             [f"0.6 content: {last.get('content_snapshot', '')}; approved by {last.get('approved_by')} at {last.get('approved_at')}"],
@@ -1724,10 +2040,7 @@ def shown_label(label: str) -> str:
 
 
 def verification_block(view: dict) -> list[str]:
-    """The block every report and export ends with : what verified,
-    what didn't, the "Not anchored" sentence, every signing key with its full
-    fingerprint, and each chain's head. A copy that leaves this machine is an
-    anchor for the keys as they were then."""
+    """The block every report and export ends with."""
     result: Result = view["result"]
     approved = [i for key in ("findings", "timeline", "iocs") for i in view[key]]
     old = sum(1 for i in approved if view["labels"].get(i.get("id")) == LEGACY_LABEL)
@@ -1775,9 +2088,7 @@ def verification_json(view: dict) -> dict:
         "not_anchored": NOT_ANCHORED,
         "not_verified": view["not_verified"],
         "labels": view["labels"],
-        # item id -> each approval_override_reason its chain holds, oldest first
         "overrides": view.get("overrides") or {},
-        "case_failures": [{"code": c, "message": m} for c, m in result.failures],
         "keys": [
             {
                 "examiner": k["examiner"],
@@ -1791,6 +2102,7 @@ def verification_json(view: dict) -> dict:
             }
             for k in result.keys
         ],
+        "case_failures": [{"code": c, "message": m} for c, m in result.failures],
         "heads": _heads(result),
         "derived_ioc_note": DERIVED_IOC_NOTE,
     }
@@ -1798,9 +2110,7 @@ def verification_json(view: dict) -> dict:
 
 def approved_view(case_dir: Path) -> dict:
     """The items a report may show as approved: VALID (in any form) and
-    approved before 0.6.4, each with its label. Every other APPROVED item is in
-    `not_verified` with its status. It judges the records verify read, not a
-    second read of the files."""
+    approved before 0.6.4, each with its label."""
     result = verify_case(case_dir)
     by_id = {v.item_id: v for v in result.items}
     kinds = {"findings": "finding", "timeline": "timeline", "iocs": "ioc"}
@@ -1819,26 +2129,27 @@ def approved_view(case_dir: Path) -> dict:
         v = by_id.get(str(item.get("id")))
         own = (
             v is not None
-            and v.item_type == kinds[key]  # this record's own verdict:
+            and v.item_type == kinds[key]
             and v.content_sha256 == _record_sha(item, kinds[key], v.view)
         )
         source = v.source if v is not None else ""
-        failed_source = (
-            bool(source)
-            and by_id.get(source) is not None
-            and by_id[source].status not in ("VALID", "APPROVED_UNDER_0_6")
+        source_verdict = by_id.get(source) if source else None
+        failed_source = source_verdict is not None and source_verdict.status not in (
+            "VALID",
+            "APPROVED_UNDER_0_6",
         )
-        if failed_source and own and v.status == "VALID":
-            # flagged as its source is: it was decided through that finding
+        if v is not None and failed_source and own and v.status == "VALID":
+            assert source_verdict is not None
             view["not_verified"].append(
                 {"id": item.get("id"),
-                 "status": f"cascade from {source}, which is {by_id[source].status}"}
+                 "status": f"cascade from {source}, which is {source_verdict.status}"}
             )  # fmt: skip
             continue
         if (
-            own
+            v is not None
+            and own
             and v.status in ("VALID", "APPROVED_UNDER_0_6")
-            and not result.failures  # nothing counts while the case fails
+            and not result.failures
         ):
             view[key].append(item)
             if v.checks is not None:
@@ -1856,7 +2167,7 @@ def approved_view(case_dir: Path) -> dict:
                 else "NO_SIGNED_LINE"
             )
         elif not own:
-            status = "DUPLICATE_ID"  # another record holds this id's verdict
+            status = "DUPLICATE_ID"
         elif v.status in ("VALID", "APPROVED_UNDER_0_6"):
             status = "CASE_FAILURE"
         else:

@@ -27,6 +27,11 @@ def cmd_reject(args, identity: dict) -> None:
     config_path = Path.home() / ".vhir" / "config.yaml"
     show_signed = getattr(args, "show_signed", False)
 
+    full_hash = getattr(args, "full_hash", False)
+    tsa_url = getattr(args, "tsa_url", None)
+    tsa_ca_cert = getattr(args, "tsa_ca_cert", None)
+    anchor_out = getattr(args, "anchor_out", None)
+
     review = getattr(args, "review", False)
     if review and args.ids:
         print("Error: --review cannot be used with specific IDs.", file=sys.stderr)
@@ -38,6 +43,10 @@ def cmd_reject(args, identity: dict) -> None:
             config_path,
             choices=_REJECT_CHOICES,
             show_signed=show_signed,
+            full_hash=full_hash,
+            tsa_url=tsa_url,
+            tsa_ca_cert=tsa_ca_cert,
+            anchor_out=anchor_out,
         )
         return
     if not args.ids:
@@ -54,4 +63,8 @@ def cmd_reject(args, identity: dict) -> None:
         decision="reject",
         reason=getattr(args, "reason", "") or "",
         show_signed=show_signed,
+        full_hash=full_hash,
+        tsa_url=tsa_url,
+        tsa_ca_cert=tsa_ca_cert,
+        anchor_out=anchor_out,
     )

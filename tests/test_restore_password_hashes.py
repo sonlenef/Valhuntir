@@ -333,6 +333,7 @@ def test_a_crafted_keys_json_adds_nothing(box, tmp_path, capsys):
     path, signer, case = _signed_backup(box, tmp_path)
     other = keys.b64(keys.public_raw(Ed25519PrivateKey.generate()))
     kj = Path(path) / "ledger" / "keys.json"
+    kj.chmod(0o644)
     kj.write_text(json.dumps({"keys": [
         {"examiner": "steve", "public_key": other, "status": "active", "wrapped_private": "AAAA"},
         {"examiner": "victim", "public_key": other},

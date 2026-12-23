@@ -56,7 +56,7 @@ def test_update_redeploys_every_client_set_up(box, calls):  # noqa: F811
 
 def test_update_prints_each_clients_controls_block(box, calls, capsys):  # noqa: F811
     DEPLOY(consent=True)  # our file and hooks, as written
-    update._redeploy_clients({"clients": ["claude-code", "codex", "open-webui"]})
+    update._redeploy_clients({"clients": ["claude-code", "codex", "librechat"]})
     out = capsys.readouterr().out
     assert out.count("Controls (as deployed now):") == 3
     assert "Managed requirements: Codex's shell" in out  # Codex's, fully applied
@@ -84,6 +84,12 @@ def test_a_claude_desktop_manifest_gets_the_message_and_nothing_else(calls, caps
         calls == []
         and "Claude Desktop is no longer supported." in capsys.readouterr().out
     )
+
+
+def test_an_open_webui_manifest_gets_the_dropped_message(calls, capsys):
+    update._redeploy_clients({"client": "open-webui"})
+    assert calls == []
+    assert "Open WebUI is no longer supported" in capsys.readouterr().out
 
 
 def test_uninstall_removes_codex_and_its_managed_requirements(box, calls, monkeypatch):  # noqa: F811

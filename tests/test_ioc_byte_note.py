@@ -14,7 +14,7 @@ from sift_common import NOTE
 from vhir_cli import approval_auth
 from vhir_cli.commands import approve as A
 
-from .signing import PASSPHRASE, enrol
+from .signing import PASSPHRASE, approve_under_0_6, enrol
 
 IDENT = {"examiner": "steve", "os_user": "steve", "analyst": "steve"}
 NOW = "2026-10-08T09:00:00+00:00"
@@ -77,9 +77,9 @@ def test_an_ioc_decided_with_its_finding_shows_its_byte_line(case, capsys, value
 
 @pytest.mark.parametrize(("value", "want"), [(BYTE, 1), ("evil.example.com", 0)])
 def test_a_reattest_shows_an_iocs_byte_line(case, capsys, value, want):
-    # approved, with no signed line
-    approved = _ioc(value, status="APPROVED", approved_by="eve", approved_at=NOW)
-    (case / "iocs.json").write_text(json.dumps([approved]))
+    # approved under 0.6, with no signed line (APPROVED_UNDER_0_6)
+    (case / "iocs.json").write_text(json.dumps([_ioc(value)]))
+    approve_under_0_6(case, {"IOC-steve-001"}, "eve", NOW)
     A._reattest(case, ["IOC-steve-001"], IDENT, case.parent / "c.yaml")
     shown = _shown(capsys.readouterr().out)
     assert shown.count(NOTE) == want, shown

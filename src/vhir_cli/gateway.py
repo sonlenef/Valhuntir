@@ -40,10 +40,24 @@ def _read_gateway_config() -> dict:
     if not gateway_config.exists():
         return {}
     try:
-        with open(gateway_config) as f:
-            return yaml.safe_load(f) or {}
+        with open(gateway_config, encoding="utf-8") as f:
+            doc = yaml.safe_load(f)
     except Exception:
         return {}
+    return doc if isinstance(doc, dict) else {}
+
+
+def _valid_port(raw: object, default: int = 4508) -> int:
+    """Coerce gateway.port to an integer in 1..65535, falling back to default."""
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw if 1 <= raw <= 65535 else default
+    if isinstance(raw, str):
+        s = raw.strip()
+        if s.isascii() and s.isdigit():
+            val = int(s)
+            if 1 <= val <= 65535:
+                return val
+    return default
 
 
 def get_local_gateway_url() -> str:
@@ -59,7 +73,7 @@ def get_local_gateway_url() -> str:
     config = _read_gateway_config()
     gw = config.get("gateway", {})
     if isinstance(gw, dict):
-        port = gw.get("port", 4508)
+        port = _valid_port(gw.get("port", 4508))
         tls = gw.get("tls", {})
         scheme = "https" if isinstance(tls, dict) and tls.get("certfile") else "http"
         return f"{scheme}://127.0.0.1:{port}"
@@ -71,8 +85,9 @@ def get_local_ssl_context() -> ssl.SSLContext | None:
 
     If TLS is configured (gateway.tls.certfile exists in gateway.yaml):
       - Loads ~/.vhir/tls/ca-cert.pem if present (proper verification)
+      - Else loads gateway.tls.certfile directly if present and valid PEM
       - Otherwise returns a permissive context (self-signed cert support)
-    If no TLS, returns None (caller should not pass context to urlopen).
+    Always enforces TLS 1.2+. If no TLS, returns None.
     """
     config = _read_gateway_config()
     gw = config.get("gateway", {})
@@ -84,13 +99,21 @@ def get_local_ssl_context() -> ssl.SSLContext | None:
 
     ca = find_ca_cert()
     ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     if ca:
         try:
             ctx.load_verify_locations(ca)
             return ctx
         except (ssl.SSLError, OSError):
             pass
-    # No CA or CA failed to load — permissive context for self-signed
+    certfile = os.path.expanduser(str(tls.get("certfile", "")))
+    if certfile and Path(certfile).is_file():
+        try:
+            ctx.load_verify_locations(certfile)
+            return ctx
+        except (ssl.SSLError, OSError):
+            pass
+    # No CA or certfile failed to load — permissive context for local loopback
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
     return ctx
@@ -109,7 +132,7 @@ def get_local_gateway_cert_sha256() -> str | None:
     tls = gw.get("tls", {}) if isinstance(gw, dict) else {}
     if not isinstance(tls, dict) or not tls.get("certfile"):
         return None
-    certfile = str(tls["certfile"])
+    certfile = os.path.expanduser(str(tls["certfile"]))
     pem = Path(certfile).read_text(encoding="ascii", errors="replace")
     first = re.search(
         r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", pem, re.S
@@ -132,21 +155,24 @@ class GatewayCertError(Exception):
     verify it with can't be loaded."""
 
 
-def remote_ca_cert() -> str | None:
+def remote_ca_cert(explicit_ca: str | None = None) -> str | None:
     """The CA a client of a remote gateway trusts, as the client setup scripts
-    choose it: CA_CERT when set (a relative path is taken against the current
-    folder), else ~/.vhir/tls/ca-cert.pem, else None (the system store)."""
-    ca = os.environ.get("CA_CERT", "")
+    choose it: explicit_ca or CA_CERT when set (a relative path is taken against
+    the current folder), else ~/.vhir/tls/ca-cert.pem, else None (system store)."""
+    ca = explicit_ca or os.environ.get("CA_CERT", "")
     if ca:
-        return str(Path.cwd() / ca)
+        p = Path(ca).expanduser()
+        return str(p if p.is_absolute() else (Path.cwd() / p))
     return find_ca_cert()
 
 
-def remote_ssl_context() -> ssl.SSLContext:
+def remote_ssl_context(ca_cert: str | None = None) -> ssl.SSLContext:
     """A verifying context for a remote gateway: remote_ca_cert() when there is
-    one, else the system store. A CA that won't load raises GatewayCertError."""
+    one, else the system store; TLS 1.2+ required. A CA that won't load raises
+    GatewayCertError."""
     ctx = ssl.create_default_context()
-    ca = remote_ca_cert()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ca = remote_ca_cert(ca_cert)
     if ca:
         try:
             ctx.load_verify_locations(ca)
@@ -155,6 +181,20 @@ def remote_ssl_context() -> ssl.SSLContext:
                 f"the CA certificate {ca} can't be loaded ({e})"
             ) from e
     return ctx
+
+
+def remote_pinned_opener(cert_sha256: str, ca_cert: str | None = None):
+    """Build an HTTPS opener pinned to a remote gateway's leaf cert SHA-256."""
+    from vhir_cli._net_pin import build_pinned_opener
+
+    resolved_ca: str | None = None
+    if ca_cert:
+        p = Path(ca_cert).expanduser()
+        resolved_ca = str(p if p.is_absolute() else (Path.cwd() / p))
+    try:
+        return build_pinned_opener(cert_sha256, ca_cert=resolved_ca)
+    except (OSError, ssl.SSLError, ValueError) as e:
+        raise GatewayCertError(str(e)) from e
 
 
 def local_gateway_ca_cert() -> str | None:
@@ -257,24 +297,25 @@ def _health(send, url, context, timeout, port, host) -> HealthAnswer:
             data = json.loads(body) if status == 200 else None
         except (ValueError, TypeError):
             data = None
-        if isinstance(data, dict) and data.get("status") in ("ok", "degraded"):
+        if isinstance(data, dict):
+            if data.get("status") in ("ok", "degraded"):
+                b = data.get("backends")
+                return HealthAnswer(True, backends=b if isinstance(b, dict) else None)
             b = data.get("backends")
-            return HealthAnswer(True, backends=b if isinstance(b, dict) else None)
-        b = data.get("backends") if isinstance(data, dict) else None
-        if isinstance(b, dict) and data.get("status") == "starting":
-            names = [
-                str(n)
-                for n, v in b.items()
-                if isinstance(v, dict) and v.get("status") == "starting"
-            ]
-            why = "the gateway is still starting: "
-            why += ", ".join(sorted(names)) or "its backends"
-            why += " hadn't finished starting"
-            fix = "give them time to start (vhir service status shows each one)"
-            return HealthAnswer(False, why, fix, backends=b, starting=True)
-        if isinstance(b, dict) and isinstance(data.get("status"), str):
-            why = f"the gateway answered /health with status {data['status']!r}"
-            return HealthAnswer(False, why, "systemctl --user status vhir-gateway")
+            if isinstance(b, dict) and data.get("status") == "starting":
+                names = [
+                    str(n)
+                    for n, v in b.items()
+                    if isinstance(v, dict) and v.get("status") == "starting"
+                ]
+                why = "the gateway is still starting: "
+                why += ", ".join(sorted(names)) or "its backends"
+                why += " hadn't finished starting"
+                fix = "give them time to start (vhir service status shows each one)"
+                return HealthAnswer(False, why, fix, backends=b, starting=True)
+            if isinstance(b, dict) and isinstance(data.get("status"), str):
+                why = f"the gateway answered /health with status {data['status']!r}"
+                return HealthAnswer(False, why, "systemctl --user status vhir-gateway")
         why = f"something on port {port} answered /health, but not as the"
         why += " Valhuntir gateway"
         fix = f"find what holds port {port} (ss -ltnp), stop it, then: {RESTART_FIX}"
@@ -295,7 +336,7 @@ def wait_for_health(
     keep polling (the last pass is returned if time runs out)."""
     gw = _read_gateway_config().get("gateway")
     gw = gw if isinstance(gw, dict) else {}
-    port, host = gw.get("port", 4508), gw.get("host")
+    port, host = _valid_port(gw.get("port", 4508)), gw.get("host")
     url, context = get_local_gateway_url() + "/health", get_local_ssl_context()
     answer = HealthAnswer(False, "no time was left to check the gateway", RESTART_FIX)
     shown = 0

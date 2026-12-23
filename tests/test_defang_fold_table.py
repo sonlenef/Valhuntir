@@ -53,10 +53,15 @@ def test_the_fold_literal_holds_what_this_python_derives():
     )
 
 
+def test_uts46_dots_fold_to_ascii_dot():
+    for dot in ("\u3002", "\uff0e", "\uff61"):
+        assert defang._folded(f"evil{dot}com") == "evil.com"
+
+
 def test_every_two_characters_with_one_fold_are_equal_to_re_i():
     """The other way: defang finds an IOC where its fold occurs, so two
-    characters with one fold must be ones re.I matches, or it would find an
-    occurrence re.I doesn't. All of Unicode, on the running Python."""
+    characters with one fold must be ones re.I matches (apart from the three
+    UTS #46 fullwidth label-separator dots intentionally folded to '.')."""
     import re
 
     group: dict[str, list[str]] = {}
@@ -69,7 +74,9 @@ def test_every_two_characters_with_one_fold_are_equal_to_re_i():
         if len(g) > 1
         for a in g
         for b in g
-        if a != b and not re.fullmatch(re.escape(a), b, re.I)
+        if a != b
+        and not ({a, b} <= defang._UTS46_DOT_CHARS)
+        and not re.fullmatch(re.escape(a), b, re.I)
     ]
     assert apart == [], f"one fold, not equal to re.I on {made_on()}"
 

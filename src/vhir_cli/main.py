@@ -15,9 +15,9 @@ from pathlib import Path
 
 import argcomplete
 
-from vhir_cli import __version__
-from vhir_cli.case_io import DEFAULT_CASES_DIR, CaseError
-from vhir_cli.commands.approve import cmd_approve
+from vhir_cli import __version__, cases
+from vhir_cli.case_io import CaseError
+from vhir_cli.commands.approve import cmd_approve, cmd_attest_peer
 from vhir_cli.commands.audit_cmd import cmd_audit
 from vhir_cli.commands.backup import cmd_backup, cmd_restore
 from vhir_cli.commands.config import cmd_config, cmd_enrol
@@ -187,6 +187,86 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Also print each item's full signed view",
     )
+    p_approve.add_argument(
+        "--full-hash",
+        action="store_true",
+        help="Re-hash all cited evidence files bypassing stat cache",
+    )
+    p_approve.add_argument(
+        "--tsa-url",
+        default=None,
+        help="RFC 3161 Time-Stamp Authority HTTP(S) URL",
+    )
+    p_approve.add_argument(
+        "--tsa-ca-cert",
+        default=None,
+        help="Custom CA PEM bundle for RFC 3161 TSA verification",
+    )
+    p_approve.add_argument(
+        "--anchor-out",
+        default=None,
+        help="Write detached offline/RFC 3161 head-anchor receipt JSON to PATH",
+    )
+
+    # attest-peer
+    p_attest = sub.add_parser(
+        "attest-peer",
+        help="Co-sign already-approved items as a peer-reviewing examiner",
+    )
+    p_attest.add_argument(
+        "ids",
+        nargs="*",
+        help="APPROVED item IDs to co-sign as peer reviewer",
+    )
+    p_attest.add_argument(
+        "--case", default=argparse.SUPPRESS, help="Case ID (default: active case)"
+    )
+    p_attest.add_argument(
+        "--item",
+        action="append",
+        help="APPROVED item ID to co-sign (repeatable)",
+    )
+    p_attest.add_argument(
+        "--all",
+        action="store_true",
+        help="Co-sign all eligible APPROVED items signed by other examiners",
+    )
+    p_attest.add_argument(
+        "--reason",
+        default="",
+        help="Peer review attestation note",
+    )
+    p_attest.add_argument(
+        "--examiner", dest="examiner_override", help="Override examiner identity"
+    )
+    p_attest.add_argument(
+        "--analyst", dest="examiner_override", help="(deprecated, use --examiner)"
+    )
+    p_attest.add_argument(
+        "--show-signed",
+        action="store_true",
+        help="Also print each item's full signed view",
+    )
+    p_attest.add_argument(
+        "--full-hash",
+        action="store_true",
+        help="Re-hash all cited evidence files bypassing stat cache",
+    )
+    p_attest.add_argument(
+        "--tsa-url",
+        default=None,
+        help="RFC 3161 Time-Stamp Authority HTTP(S) URL",
+    )
+    p_attest.add_argument(
+        "--tsa-ca-cert",
+        default=None,
+        help="Custom CA PEM bundle for RFC 3161 TSA verification",
+    )
+    p_attest.add_argument(
+        "--anchor-out",
+        default=None,
+        help="Write detached offline/RFC 3161 head-anchor receipt JSON to PATH",
+    )
 
     # reject
     p_reject = sub.add_parser("reject", help="Reject staged findings/timeline events")
@@ -209,6 +289,26 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_reject.add_argument(
         "--analyst", dest="examiner_override", help="(deprecated, use --examiner)"
+    )
+    p_reject.add_argument(
+        "--full-hash",
+        action="store_true",
+        help="Re-hash all cited evidence files bypassing stat cache",
+    )
+    p_reject.add_argument(
+        "--tsa-url",
+        default=None,
+        help="RFC 3161 Time-Stamp Authority HTTP(S) URL",
+    )
+    p_reject.add_argument(
+        "--tsa-ca-cert",
+        default=None,
+        help="Custom CA PEM bundle for RFC 3161 TSA verification",
+    )
+    p_reject.add_argument(
+        "--anchor-out",
+        default=None,
+        help="Write detached offline/RFC 3161 head-anchor receipt JSON to PATH",
     )
 
     # case (init, activate, close, migrate)
@@ -250,6 +350,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_case_close = case_sub.add_parser("close", help="Close a case")
     p_case_close.add_argument("case_id", help="Case ID to close")
     p_case_close.add_argument("--summary", default="", help="Closing summary")
+    p_case_close.add_argument(
+        "--full-hash",
+        action="store_true",
+        help="Verify case and re-hash all registered evidence files before closing",
+    )
+    p_case_close.add_argument(
+        "--tsa-url",
+        default=None,
+        help="RFC 3161 Time-Stamp Authority HTTP(S) URL",
+    )
+    p_case_close.add_argument(
+        "--tsa-ca-cert",
+        default=None,
+        help="Custom CA PEM bundle for RFC 3161 TSA verification",
+    )
+    p_case_close.add_argument(
+        "--anchor-out",
+        default=None,
+        help="Write detached offline/RFC 3161 head-anchor receipt JSON to PATH",
+    )
 
     case_sub.add_parser("list", help="List available cases")
     case_sub.add_parser("status", help="Show active case summary")
@@ -323,6 +443,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="With --verify, read this chain copy instead of the box's and the case's",
     )
     p_review.add_argument(
+        "--tsa-ca-cert",
+        default=None,
+        metavar="PEM",
+        help=(
+            "With --verify, the TSA CA bundle RFC 3161 anchors are checked against "
+            "(default: timestamping.ca_bundle in ~/.vhir/config.yaml)"
+        ),
+    )
+    p_review.add_argument(
         "--iocs",
         action="store_true",
         help="IOC records grouped by status, then values no record holds",
@@ -350,6 +479,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_review.add_argument("--type", help="Filter by event type (with --timeline)")
     p_review.add_argument("--limit", type=int, default=50, help="Limit entries shown")
+    p_review.add_argument(
+        "--full-hash",
+        action="store_true",
+        help="With --verify, re-hash all registered evidence files bypassing stat cache",
+    )
 
     # exec
     p_exec = sub.add_parser("exec", help="Execute forensic command with audit trail")
@@ -357,6 +491,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--purpose",
         required=True,
         help="Why this command is being run (must appear BEFORE '--')",
+    )
+    p_exec.add_argument(
+        "--sandbox",
+        action="store_true",
+        help="Run command inside kernel sandbox (bwrap / Landlock LSM); fails closed if unavailable",
+    )
+    p_exec.add_argument(
+        "--allow-unsandboxed",
+        action="store_true",
+        help="With --sandbox, permit fallback execution when no kernel sandbox backend is available",
     )
     p_exec.add_argument(
         "cmd", nargs=argparse.REMAINDER, help="Command to execute (after --)"
@@ -419,6 +563,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_join.add_argument("--ca-cert", help="Path to CA certificate for TLS verification")
     p_join.add_argument(
+        "--cert-sha256",
+        dest="cert_sha256",
+        default=None,
+        help="Pinned SHA-256 fingerprint of gateway TLS leaf certificate",
+    )
+    p_join.add_argument(
+        "--insecure",
+        action="store_true",
+        default=False,
+        help="Disable TLS certificate verification (lab/testing only)",
+    )
+    p_join.add_argument(
         "--skip-setup", action="store_true", help="Skip client config generation"
     )
     p_join.add_argument(
@@ -435,7 +591,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_client = setup_sub.add_parser(
         "client", help="Configure LLM client for Valhuntir endpoints"
     )
-    p_client.add_argument(
+    client_arg = p_client.add_argument(
         "--client",
         choices=[
             "claude-code",
@@ -445,7 +601,11 @@ def build_parser() -> argparse.ArgumentParser:
             "codex",
             "open-webui",
         ],
-        help="Target LLM client",
+        metavar="{claude-code,codex,librechat}",
+        help="Target LLM client (claude-code, codex, librechat)",
+    )
+    client_arg.completer = argcomplete.completers.ChoicesCompleter(  # type: ignore[attr-defined]
+        ("claude-code", "codex", "librechat")
     )
     p_client.add_argument(
         "--sift", help="SIFT gateway URL (e.g., http://127.0.0.1:4508)"
@@ -490,6 +650,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_client.add_argument("--token", help="Bearer token for gateway authentication")
     p_client.add_argument(
+        "--ca-cert",
+        default=None,
+        help="Path to gateway CA certificate PEM for remote TLS verification",
+    )
+    p_client.add_argument(
+        "--cert-sha256",
+        default=None,
+        help="Pinned SHA-256 fingerprint of remote gateway TLS leaf certificate",
+    )
+    p_client.add_argument(
         "--provider-url", help="Codex only: an open-weight server's /v1 URL"
     )
     p_client.add_argument(
@@ -531,12 +701,43 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     # export
-    p_export = sub.add_parser("export", help="Export findings + timeline as JSON")
-    p_export.add_argument("--file", required=True, help="Output file path")
+    p_export = sub.add_parser(
+        "export",
+        help="Export case data as bundle JSON, CASE/UCO 1.5.0 JSON-LD, or STIX 2.1",
+    )
+    p_export.add_argument("output", nargs="?", default=None, help="Output file path")
+    p_export.add_argument(
+        "--case", default=argparse.SUPPRESS, help="Case ID (default: active case)"
+    )
+    p_export.add_argument(
+        "--file", required=False, default=None, help="Output file path"
+    )
     p_export.add_argument(
         "--since",
         default="",
         help="Only export records modified after this ISO timestamp",
+    )
+    p_export.add_argument(
+        "--format",
+        choices=["bundle", "case-uco", "stix21"],
+        default="bundle",
+        help="Export format: bundle (default), case-uco, or stix21",
+    )
+    p_export.add_argument(
+        "--include-verifier",
+        action="store_true",
+        help="Write standalone zero-dependency vhir-verify.py beside output file",
+    )
+    p_export.add_argument(
+        "--tlp",
+        choices=["clear", "green", "amber", "amber+strict", "red"],
+        default="amber+strict",
+        help="TLPv2 marking level for STIX 2.1 exports",
+    )
+    p_export.add_argument(
+        "--include-private",
+        action="store_true",
+        help="Include RFC 1918 private IPs in STIX 2.1 exports",
     )
 
     # merge
@@ -740,14 +941,20 @@ def build_parser() -> argparse.ArgumentParser:
         "dashboard", help="Retired: opens the Examiner Portal (use `vhir portal`)"
     )
 
-    # Plugin discovery — external packages register subcommands
+    # Plugin discovery — external packages register subcommands without
+    # shadowing built-in commands.
     from importlib.metadata import entry_points
 
-    registered = set(sub.choices.keys())
+    core_choices = dict(sub.choices)
+    registered = set(core_choices.keys())
     for ep in entry_points(group="vhir.plugins"):
         try:
             register_fn = ep.load()
-            register_fn(sub, registered)
+            if callable(register_fn):
+                register_fn(sub, registered)
+            for name, core_parser in core_choices.items():
+                sub.choices[name] = core_parser
+            registered.update(sub.choices.keys())
         except Exception as e:
             print(f"Warning: failed to load plugin {ep.name}: {e}", file=sys.stderr)
 
@@ -857,6 +1064,7 @@ def main() -> None:
         "backup": cmd_backup,
         "restore": cmd_restore,
         "approve": cmd_approve,
+        "attest-peer": cmd_attest_peer,
         "reject": cmd_reject,
         "review": cmd_review,
         "exec": cmd_exec,
@@ -943,505 +1151,39 @@ def _cmd_case(args, identity: dict) -> None:
         sys.exit(1)
 
 
-def _case_status_data(case_dir) -> dict:
-    """Return case status as structured data.
-
-    Args:
-        case_dir: Path to the case directory.
-
-    Returns:
-        Dict with case_id, name, status, examiner, path, counts.
-
-    Raises:
-        ValueError: If case_dir is not a valid case directory.
-    """
-    from pathlib import Path
-
-    import yaml
-
-    from vhir_cli.case_io import load_findings, load_timeline, load_todos
-
-    case_dir = Path(case_dir)
-    meta_file = case_dir / "CASE.yaml"
-    if not meta_file.exists():
-        raise ValueError(f"Not a Valhuntir case directory: {case_dir}")
-
-    with open(meta_file) as f:
-        meta = yaml.safe_load(f) or {}
-
-    findings = load_findings(case_dir)
-    timeline = load_timeline(case_dir)
-    todos = load_todos(case_dir)
-
-    draft_f = sum(1 for f in findings if f.get("status") == "DRAFT")
-    approved_f = sum(1 for f in findings if f.get("status") == "APPROVED")
-    rejected_f = sum(1 for f in findings if f.get("status") == "REJECTED")
-    draft_t = sum(1 for t in timeline if t.get("status") == "DRAFT")
-    approved_t = sum(1 for t in timeline if t.get("status") == "APPROVED")
-    rejected_t = sum(1 for t in timeline if t.get("status") == "REJECTED")
-    open_todos = sum(1 for t in todos if t.get("status") == "open")
-
-    return {
-        "case_id": meta.get("case_id", case_dir.name),
-        "name": meta.get("name", "(unnamed)"),
-        "status": meta.get("status", "unknown"),
-        "examiner": meta.get("examiner", "unknown"),
-        "path": str(case_dir),
-        "finding_count": len(findings),
-        "finding_draft": draft_f,
-        "finding_approved": approved_f,
-        "finding_rejected": rejected_f,
-        "timeline_count": len(timeline),
-        "timeline_draft": draft_t,
-        "timeline_approved": approved_t,
-        "timeline_rejected": rejected_t,
-        "todo_open": open_todos,
-        "todo_total": len(todos),
-    }
-
-
-def _case_status(args, identity: dict) -> None:
-    """CLI wrapper — prints formatted case status."""
-    from vhir_cli.case_io import get_case_dir
-
-    try:
-        case_dir = get_case_dir(getattr(args, "case", None))
-    except SystemExit:
-        return
-
-    try:
-        data = _case_status_data(case_dir)
-    except ValueError as e:
-        print(str(e), file=sys.stderr)
-        return
-
-    from vhir_cli.display import one_line  # CASE.yaml's values are the case's data
-
-    print(f"Case: {one_line(data['case_id'])}")
-    print(f"  Name:     {one_line(data['name'])}")
-    print(f"  Status:   {one_line(data['status'])}")
-    print(f"  Examiner: {one_line(data['examiner'])}")
-    print(f"  Path:     {data['path']}")
-    print(
-        f"  Findings: {data['finding_count']} ({data['finding_draft']} draft, {data['finding_approved']} approved, {data['finding_rejected']} rejected)"
-    )
-    print(
-        f"  Timeline: {data['timeline_count']} ({data['timeline_draft']} draft, {data['timeline_approved']} approved, {data['timeline_rejected']} rejected)"
-    )
-    print(f"  TODOs:    {data['todo_open']} open / {data['todo_total']} total")
-
-    pending = data["finding_draft"] + data["timeline_draft"]
-    if pending:
-        print(f"\n  {pending} item(s) awaiting approval — run: vhir approve")
-
-
-def _case_list_data(cases_dir=None) -> dict:
-    """Return list of cases as structured data.
-
-    Args:
-        cases_dir: Path to cases directory. Defaults to VHIR_CASES_DIR env or "cases".
-
-    Returns:
-        Dict with "cases" list, each entry having id, name, status, active bool.
-    """
-    import os
-    from pathlib import Path
-
-    import yaml
-
-    if cases_dir is None:
-        cases_dir = Path(os.environ.get("VHIR_CASES_DIR", DEFAULT_CASES_DIR))
-    else:
-        cases_dir = Path(cases_dir)
-
-    if not cases_dir.is_dir():
-        return {"cases": []}
-
-    # Determine active case (file may contain absolute path or legacy bare ID)
-    active_case_dir_name = None
-    active_file = Path.home() / ".vhir" / "active_case"
-    if active_file.exists():
-        try:
-            content = active_file.read_text().strip()
-            if os.path.isabs(content):
-                active_case_dir_name = Path(content).name
-            else:
-                active_case_dir_name = content
-        except OSError:
-            pass
-
-    cases = []
-    for entry in sorted(cases_dir.iterdir()):
-        if not entry.is_dir():
-            continue
-        meta_file = entry / "CASE.yaml"
-        if not meta_file.exists():
-            continue
-        try:
-            with open(meta_file) as f:
-                meta = yaml.safe_load(f) or {}
-        except (OSError, yaml.YAMLError):
-            meta = {}
-        cases.append(
-            {
-                "id": meta.get("case_id", entry.name),
-                "name": meta.get("name", ""),
-                "status": meta.get("status", "unknown"),
-                "active": entry.name == active_case_dir_name,
-            }
-        )
-
-    return {"cases": cases}
-
-
-def _case_list(args, identity: dict) -> None:
-    """CLI wrapper — prints formatted case list."""
-    import os
-    from pathlib import Path
-
-    cases_dir = Path(os.environ.get("VHIR_CASES_DIR", DEFAULT_CASES_DIR))
-    if not cases_dir.is_dir():
-        print(f"No cases directory found: {cases_dir}")
-        return
-
-    data = _case_list_data(cases_dir)
-
-    cases = data["cases"]
-    if not cases:
-        print("No cases found.")
-        return
-
-    from vhir_cli.display import one_line  # each CASE.yaml's values are its case's data
-
-    print(f"{'Case ID':<25} {'Status':<10} Name")
-    print("-" * 65)
-    for c in cases:
-        marker = " (active)" if c["active"] else ""
-        print(
-            f"{one_line(c['id']):<25} {one_line(c['status']):<10} {one_line(c['name'])}{marker}"
-        )
+HOST_LIST_HINT = cases.HOST_LIST_HINT
+_case_status_data = cases.case_status_data
+_case_status = cases.case_status
+_case_list_data = cases.case_list_data
+_case_list = cases.case_list
+_open_case_folders = cases.open_case_folders
+_set_case_wintools_permissions = cases.set_case_wintools_permissions
+_wintools_configured = cases.wintools_configured
+_gateway_has_wintools = cases.gateway_has_wintools
+_case_activate_data = cases.case_activate_data
+_case_new_identity = cases.case_new_identity
 
 
 def _case_init_data(
-    name: str, examiner: str, description: str = "", cases_dir=None, case_id=None
+    name: str,
+    examiner: str,
+    description: str = "",
+    cases_dir: Path | str | None = None,
+    case_id: str | None = None,
 ) -> dict:
-    """Create a new case and return structured data.
-
-    Args:
-        name: Case name.
-        examiner: Examiner identity slug.
-        description: Optional case description.
-        cases_dir: Path to cases directory. Defaults to VHIR_CASES_DIR env or "cases".
-
-    Returns:
-        Dict with case_id, case_dir, examiner, created.
-
-    Raises:
-        ValueError: If examiner is empty or case directory already exists.
-        OSError: If directory/file creation fails.
-    """
-    import json
-    import os
-    from datetime import datetime, timezone
-    from pathlib import Path
-
-    import yaml
-
-    from vhir_cli.case_io import _atomic_write
-
-    if cases_dir is None:
-        cases_dir = Path(os.environ.get("VHIR_CASES_DIR", DEFAULT_CASES_DIR))
-    else:
-        cases_dir = Path(cases_dir)
-
-    if not examiner:
-        raise ValueError("Cannot initialize case: examiner identity is empty.")
-
-    ts = datetime.now(timezone.utc)
-    if not case_id:
-        case_id = f"INC-{ts.strftime('%Y')}-{ts.strftime('%m%d%H%M%S')}"
-    else:
-        import re
-
-        if not re.match(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{1,63}$", case_id):
-            raise ValueError(
-                "case_id must be alphanumeric with hyphens/underscores, "
-                "start with letter/digit, 2-64 chars"
-            )
-    case_dir = cases_dir / case_id
-
-    if case_dir.exists():
-        raise ValueError(f"Case directory already exists: {case_dir}")
-    # A box ledger already under this id belongs to another case: a new case
-    # would chain onto (or freeze) that history
-    from vhir_cli import ledger as _ledger
-    from vhir_cli import verification as _verification
-
-    for held in (
-        _ledger.chain_path(case_id),
-        _verification.VERIFICATION_DIR / f"{case_id}.jsonl",
-    ):
-        if held.exists():
-            raise ValueError(
-                f"This box already holds a ledger for case id {case_id} ({held}). Choose "
-                "another case id, or restore the case it belongs to."
-            )
-
-    # Create flat directory structure
-    case_dir.mkdir(parents=True)
-    for subdir in ("evidence", "extractions", "reports", "audit"):
-        (case_dir / subdir).mkdir()
-
-    case_meta = {
-        "case_id": case_id,
-        "name": name,
-        "description": description,
-        "status": "open",
-        "examiner": examiner,
-        "created": ts.isoformat(),
-    }
-
-    _atomic_write(
-        case_dir / "CASE.yaml", yaml.dump(case_meta, default_flow_style=False)
+    """Forward case creation to `vhir_cli.cases.case_init_data` using `main.Path`."""
+    return cases.case_init_data(
+        name=name,
+        examiner=examiner,
+        description=description,
+        cases_dir=cases_dir,
+        case_id=case_id,
+        path_cls=Path,
     )
-
-    for fname in ("findings.json", "timeline.json", "todos.json"):
-        with open(case_dir / fname, "w") as f:
-            f.write("[]")
-            f.flush()
-            os.fsync(f.fileno())
-    with open(case_dir / "evidence.json", "w") as f:
-        json.dump({"files": []}, f)
-        f.flush()
-        os.fsync(f.fileno())
-
-    # chmod 444 on protected case data files
-    fs_warning = ""
-    try:
-        import subprocess
-
-        result = subprocess.run(
-            ["stat", "-f", "-c", "%T", str(case_dir)],
-            capture_output=True,
-            text=True,
-        )
-        fs_type = result.stdout.strip().lower()
-        _NON_POSIX = {"fuseblk", "vfat", "exfat", "ntfs"}
-        if fs_type in _NON_POSIX:
-            fs_warning = (
-                f"Filesystem ({fs_type}) does not support POSIX permissions. "
-                "chmod 444 protection will not be enforced."
-            )
-    except (OSError, FileNotFoundError):
-        pass
-
-    if not fs_warning:
-        for fname in (
-            "findings.json",
-            "timeline.json",
-        ):
-            try:
-                os.chmod(case_dir / fname, 0o444)
-            except OSError:
-                pass
-
-    # Set the active case pointer. Every session sharing it switches too, so
-    # the result says which case was active before.
-    activation = None
-    # The case's identity and host logs (on a SIFT workstation), before the
-    # case is used
-    from vhir_cli.case_identity import ensure_identity, record_case_path
-
-    ensure_identity(case_dir, naming_version=2)
-    record_case_path(case_dir)
-
-    try:
-        vhir_dir = Path.home() / ".vhir"
-        vhir_dir.mkdir(exist_ok=True)
-        pointer = vhir_dir / "active_case"
-        try:
-            previous = pointer.read_text().strip()
-        except (OSError, UnicodeDecodeError):
-            previous = ""  # unreadable: it is still replaced, but names no case
-        _atomic_write(pointer, str(case_dir.resolve()))
-        activation = {
-            "active": case_id,
-            "previous": Path(previous).name if previous else None,
-        }
-    except OSError:
-        pass  # the case exists but isn't active: the result has no "activation"
-
-    result = {
-        "case_id": case_id,
-        "case_dir": str(case_dir),
-        "examiner": examiner,
-        "created": ts.isoformat(),
-    }
-    if fs_warning:
-        result["fs_warning"] = fs_warning
-    if activation:
-        result["activation"] = activation
-    return result
-
-
-def _open_case_folders(case_dir: Path) -> str | None:
-    """On a box joined with vhir's own share, open `extractions/` and
-    `audit/` to 0775 by the owner's own chmod, so files the share writes as
-    the installer's group can go in them, old cases included: only a folder
-    whose group is the installer's private group (checked at join). Returns
-    what was left as it was, or None."""
-    import grp
-    import os
-    import stat
-
-    from vhir_cli.commands.join import SHARE_NAME, share_settings
-
-    share = share_settings()
-    group = share.get("force_group")
-    if share.get("share_name") != SHARE_NAME or not group:
-        return None
-    try:
-        gid = grp.getgrnam(group).gr_gid
-    except KeyError:
-        return f"extractions/ and audit/ left as they are: group {group!r} not found"
-    root = os.path.realpath(case_dir)
-    notes = []
-    for name in ("extractions", "audit"):
-        path = case_dir / name
-        try:
-            path.mkdir(exist_ok=True)
-            if os.path.commonpath([os.path.realpath(path), root]) != root:
-                notes.append(f"{path} left as it is: it leads outside the case")
-                continue
-            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_DIRECTORY
-            fd = os.open(path, flags)
-            try:
-                st = os.fstat(fd)
-                if not stat.S_ISDIR(st.st_mode) or st.st_gid != gid:
-                    notes.append(f"{path} left as it is: its group isn't {group}")
-                    continue
-                os.fchmod(fd, 0o775)
-            finally:
-                os.close(fd)
-        except OSError as e:
-            notes.append(f"{path} left as it is: {e.strerror or e}")
-    return "; ".join(notes) or None
-
-
-def _set_case_wintools_permissions(case_dir: Path) -> str | None:
-    """Open the case's folders to the share (`_open_case_folders`), then set
-    group-based permissions for wintools access on it: the group the share
-    writes as (`force_group`) on a box joined with vhir's own share, else
-    `sift`.
-
-    Returns a warning when a step can't be applied (a process that doesn't
-    have the sift group yet), so the caller still repoints the share and
-    notifies wintools. The share marker is written when the share is pointed
-    at the case (`join.mark_case`).
-    """
-    import grp
-    import os
-    import stat
-
-    from vhir_cli.commands.join import SHARE_NAME, share_settings
-
-    opened = _open_case_folders(case_dir)  # whatever the group step does
-    share = share_settings()
-    own_share = share.get("share_name") == SHARE_NAME and share.get("force_group")
-    group = str(share["force_group"]) if own_share else "sift"
-    try:
-        sift_gid = grp.getgrnam(group).gr_gid
-    except KeyError:
-        if own_share:
-            raise RuntimeError(
-                f"Group {group!r}, which the share writes as, not found. "
-                "The examiner re-joins with 'vhir setup join-code' to set the share "
-                "up again."
-            ) from None
-        raise RuntimeError(
-            "Group 'sift' not found. The examiner runs 'vhir setup join-code' to set "
-            "up wintools integration."
-        ) from None
-
-    remedy = (
-        "This box still uses the old [cases] share, whose group 'sift' this "
-        "process doesn't have until the box reboots. The examiner runs 'vhir setup "
-        "join-code' and the Windows installer with the new code: vhir's own share "
-        "needs no group, re-login or restart."
-    )
-    if (
-        not own_share
-        and os.geteuid() != 0
-        and sift_gid != os.getegid()
-        and sift_gid not in os.getgroups()
-    ):
-        # the group step can't succeed here: make nothing rather than half
-        wintools_dir = case_dir / "extractions" / "wintools"
-        missing = f"Group permissions not applied to {wintools_dir}: {remedy}"
-        return "; ".join(w for w in (opened, missing) if w)
-
-    root = os.path.realpath(case_dir)
-
-    def inside(path: Path) -> bool:
-        real = os.path.realpath(path)
-        return os.path.commonpath([real, root]) == root
-
-    def share_with_group(path: Path, mode: int, directory: bool = False) -> str | None:
-        """Give `path` to the group: only a regular file or folder (as asked)
-        inside the case, never through a link, and never waiting on a pipe."""
-        kind = stat.S_ISDIR if directory else stat.S_ISREG
-        refused = (
-            f"Group permissions not applied: {path} is not a "
-            f"{'folder' if directory else 'regular file'} inside the case."
-        )
-        if not kind(os.lstat(path).st_mode) or not inside(path):
-            return refused
-        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-        try:
-            fd = os.open(path, flags | (os.O_DIRECTORY if directory else 0))
-            try:
-                if not kind(os.fstat(fd).st_mode):  # replaced since the check
-                    return refused
-                os.fchown(fd, -1, sift_gid)
-                os.fchmod(fd, mode)
-            finally:
-                os.close(fd)
-        except OSError as e:
-            e.filename = str(path)
-            raise
-        return None
-
-    def group_step() -> str | None:
-        try:
-            # Create extractions/wintools/ with setgid + group-writable
-            wintools_dir = case_dir / "extractions" / "wintools"
-            if not inside(wintools_dir):
-                return f"Group permissions not applied: {wintools_dir} leads outside the case."
-            wintools_dir.mkdir(parents=True, exist_ok=True)
-            warning = share_with_group(wintools_dir, 0o2775, directory=True)
-            if warning:
-                return warning
-
-            # Create audit/wintools-mcp.jsonl with group-writable
-            audit_file = case_dir / "audit" / "wintools-mcp.jsonl"
-            if not inside(audit_file):
-                return f"Group permissions not applied: {audit_file} leads outside the case."
-            if not audit_file.exists() and not audit_file.is_symlink():
-                audit_file.parent.mkdir(parents=True, exist_ok=True)
-                audit_file.touch()
-            return share_with_group(audit_file, 0o664)
-        except OSError as e:
-            return (
-                f"Group permissions not applied to {e.filename or case_dir}: "
-                f"{e.strerror or e}." + ("" if own_share else f" {remedy}")
-            )
-
-    return "; ".join(w for w in (opened, group_step()) if w) or None
 
 
 def _share_active_case(case_dir: Path, case_id: str) -> None:
-    """Move the wintools share to the case just made active, and tell
-    wintools: what init, activate and reopen each do, with no question."""
+    """Move the wintools share to the case just made active, and tell wintools."""
     try:
         from vhir_cli.commands.join import (
             _repoint_samba_share,
@@ -1461,424 +1203,86 @@ def _share_active_case(case_dir: Path, case_id: str) -> None:
         print(f"Warning: wintools share update failed: {e}", file=sys.stderr)
 
 
-def _wintools_configured() -> bool:
-    """Check if Samba sharing is set up (samba.yaml exists with share_name)."""
-    from pathlib import Path
+def _clear_case_wintools_share(
+    case_dir: Path,
+    cases_dir: Path,
+    case_id: str,
+    current: str,
+    current_id: str,
+    was_active: bool,
+) -> None:
+    """Clear the Samba share when closing the case that currently holds it."""
+    import os
+    import shlex
 
     import yaml
 
-    p = Path.home() / ".vhir" / "samba.yaml"
-    if not p.is_file():
-        return False
     try:
-        doc = yaml.safe_load(p.read_text())
-        return bool(doc and doc.get("share_name"))
-    except Exception:
-        return False
+        from vhir_cli.commands.join import (
+            _repoint_samba_share,
+            notify_wintools_case_deactivated,
+            share_targets,
+        )
 
-
-def _gateway_has_wintools() -> bool:
-    """Check if gateway.yaml has a wintools-mcp backend."""
-    from pathlib import Path
-
-    import yaml
-
-    p = Path.home() / ".vhir" / "gateway.yaml"
-    if not p.is_file():
-        return False
-    try:
-        doc = yaml.safe_load(p.read_text())
-        return bool(doc and doc.get("backends", {}).get("wintools-mcp"))
-    except Exception:
-        return False
-
-
-# Said at intake while a case has no host list (case-mcp's case_init says the same)
-HOST_LIST_HINT = (
-    "No host list yet. A list of the machines in scope, uploaded before ingesting,\n"
-    "confirms matching hosts automatically. Paste or upload one in the Hosts tab\n"
-    "(vhir portal): one name per line with an optional FQDN, or a CSV or TSV export\n"
-    "with a header row. Or give the AI any inventory (a PDF, spreadsheet or email)\n"
-    "to prepare as a draft there, then review and upload it."
-)
+        samba = yaml.safe_load(
+            (Path.home() / ".vhir" / "samba.yaml").read_text(encoding="utf-8")
+        )
+        here = os.path.realpath(case_dir)
+        if was_active or any(os.path.realpath(t) == here for t in share_targets(samba)):
+            _repoint_samba_share(None)
+            if was_active or not current:
+                notify_wintools_case_deactivated()
+            else:
+                again = ["vhir", "case", "activate", current_id]
+                where = os.path.dirname(current) if os.path.isabs(current) else ""
+                if where and os.path.realpath(where) != os.path.realpath(cases_dir):
+                    again += ["--cases-dir", where]
+                print(f"To share it with Windows again, run: {shlex.join(again)}")
+    except Exception as e:
+        print(f"Warning: failed to clear wintools share: {e}", file=sys.stderr)
 
 
 def _case_init(args, identity: dict) -> None:
     """CLI wrapper — creates case and prints summary."""
-    import os
-    from pathlib import Path
-
-    name = args.name
-    case_id = getattr(args, "case_id", None)
-    description = getattr(args, "description", "")
-    cases_dir = getattr(args, "cases_dir", None)
-
-    if name is None:
-        if not sys.stdin.isatty():
-            print(
-                "Error: case name required. Usage: vhir case init <name>",
-                file=sys.stderr,
-            )
-            sys.exit(1)
-        try:
-            name = input("Case name: ").strip()
-            while not name:
-                name = input("Case name (required): ").strip()
-
-            from datetime import datetime, timezone
-
-            ts = datetime.now(timezone.utc)
-            default_id = f"INC-{ts.strftime('%Y')}-{ts.strftime('%m%d%H%M%S')}"
-            id_input = input(f"Case ID [{default_id}]: ").strip()
-            case_id = id_input if id_input else default_id
-
-            default_dir = os.environ.get("VHIR_CASES_DIR", str(Path.home() / "cases"))
-            dir_input = input(f"Cases directory [{default_dir}]: ").strip()
-            cases_dir = dir_input if dir_input else default_dir
-
-            description = input("Description (optional): ").strip()
-        except (KeyboardInterrupt, EOFError):
-            print("\nAborted.", file=sys.stderr)
-            sys.exit(1)
-
-    try:
-        data = _case_init_data(
-            name=name,
-            examiner=identity["examiner"],
-            description=description,
-            cases_dir=cases_dir,
-            case_id=case_id,
-        )
-    except ValueError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
-    except OSError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
-
-    print(f"Case initialized: {data['case_id']}")
-    print(f"  Name: {name}")
-    print(f"  Examiner: {data['examiner']}")
-    print(f"  Path: {data['case_dir']}")
-    activation = data.get("activation")
-    if activation:
-        was = f" (was {activation['previous']})" if activation["previous"] else ""
-        print(f"Active case is now {activation['active']}{was}")
-        override = os.environ.get("VHIR_CASE_DIR")
-        try:  # the case is made and active: an unresolvable override can't undo that
-            elsewhere = (
-                override
-                and Path(override).resolve() != Path(data["case_dir"]).resolve()
-            )
-        except (OSError, RuntimeError):
-            elsewhere = True  # can't tell it's the new case, so say it's set
-        if elsewhere:
-            print(
-                f"  VHIR_CASE_DIR={override} is set and still overrides it in this shell"
-            )
-    else:
-        print("Warning: the new case could not be made the active case")
-    if data.get("fs_warning"):
-        print(f"  WARNING: {data['fs_warning']}")
-    print(HOST_LIST_HINT)  # a case just made has no host list
-
-    if _wintools_configured():  # the new case is active: the share moves to it
-        if activation:
-            _share_active_case(Path(data["case_dir"]), data["case_id"])
-    elif _gateway_has_wintools():
-        print("Tip: Run 'vhir setup join-code' to set up file sharing with wintools")
-
-    print()
-    print("Next steps:")
-    print(f"  1. Copy evidence into: {data['case_dir']}/evidence/")
-    print("  2. Register each file:  vhir evidence register <file>")
-    print("  3. If using Claude Code, launch from the case directory")
-    print("     to ensure proper sandbox scope:")
-    print(f"       cd {data['case_dir']}")
-
-
-def _case_activate_data(case_id: str, cases_dir=None) -> dict:
-    """Activate a case and return structured data.
-
-    Args:
-        case_id: Case ID to activate.
-        cases_dir: Path to cases directory. Defaults to VHIR_CASES_DIR env or "cases".
-
-    Returns:
-        Dict with case_id, case_dir.
-
-    Raises:
-        ValueError: If case_id is invalid or case not found.
-        OSError: If active case pointer write fails.
-    """
-    import os
-    from pathlib import Path
-
-    from vhir_cli.case_io import _atomic_write
-
-    if cases_dir is None:
-        cases_dir = Path(os.environ.get("VHIR_CASES_DIR", DEFAULT_CASES_DIR))
-    else:
-        cases_dir = Path(cases_dir)
-
-    # Inline validation (avoids _validate_case_id's sys.exit)
-    if not case_id or ".." in case_id or "/" in case_id or "\\" in case_id:
-        raise ValueError(f"Invalid case ID: {case_id}")
-
-    case_dir = cases_dir / case_id
-
-    if not case_dir.exists():
-        raise ValueError(f"Case not found: {case_id}")
-
-    # An older case gets its identity now; a copy of another case is refused
-    from vhir_cli.case_identity import ensure_identity, record_case_path
-
-    ensure_identity(case_dir)
-    record_case_path(case_dir)
-
-    vhir_dir = Path.home() / ".vhir"
-    vhir_dir.mkdir(exist_ok=True)
-    _atomic_write(vhir_dir / "active_case", str(case_dir.resolve()))
-
-    return {"case_id": case_id, "case_dir": str(case_dir)}
-
-
-def _case_new_identity(args) -> None:
-    """CLI: give a copied case (cp -r of another) its own identity."""
-    import os
-    from pathlib import Path
-
-    from vhir_cli.case_identity import new_identity
-
-    cases_dir = Path(
-        getattr(args, "cases_dir", None)
-        or os.environ.get("VHIR_CASES_DIR", DEFAULT_CASES_DIR)
+    cases.case_init(
+        args,
+        identity,
+        init_data_fn=_case_init_data,
+        wintools_configured_fn=_wintools_configured,
+        gateway_has_wintools_fn=_gateway_has_wintools,
+        share_active_case_fn=_share_active_case,
     )
-    case_id = args.case_id
-    if not case_id or ".." in case_id or "/" in case_id or "\\" in case_id:
-        print(f"Error: Invalid case ID: {case_id}", file=sys.stderr)
-        sys.exit(1)
-    case_dir = cases_dir / case_id
-    if not (case_dir / "CASE.yaml").is_file():
-        print(f"Error: Case not found: {case_id}", file=sys.stderr)
-        sys.exit(1)
-    try:
-        new = new_identity(case_dir)
-    except (ValueError, OSError) as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
-    print(f"{case_dir} now has its own identity: {new}")
-    print("Its records will be stored under it; the original's are unchanged.")
-    from vhir_cli import ledger
-    from vhir_cli.case_io import case_id_of
-
-    signed_as = case_id_of(case_dir)
-    if ledger.chain_path(signed_as).exists():
-        print(
-            "It can be read and verified, but can't sign: this box's signed chain "
-            f"for {signed_as} belongs to the original folder."
-        )
 
 
 def _case_activate(args, identity: dict) -> None:
     """CLI wrapper — activates case and prints confirmation."""
-    from pathlib import Path
-
-    try:
-        data = _case_activate_data(
-            args.case_id,
-            cases_dir=getattr(args, "cases_dir", None),
-        )
-    except ValueError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
-    except OSError as e:
-        print(f"Failed to set active case: {e}", file=sys.stderr)
-        sys.exit(1)
-
-    print(f"Active case: {data['case_id']}")
-
-    if _wintools_configured():
-        _share_active_case(Path(data["case_dir"]), args.case_id)
+    cases.case_activate(
+        args,
+        identity,
+        activate_data_fn=_case_activate_data,
+        wintools_configured_fn=_wintools_configured,
+        share_active_case_fn=_share_active_case,
+    )
 
 
 def _case_close(args, identity: dict) -> None:
-    """Close a case."""
-    import os
-    from datetime import datetime, timezone
-    from pathlib import Path
-
-    import yaml
-
-    from vhir_cli.case_io import _validate_case_id
-
-    case_id = args.case_id
-    _validate_case_id(case_id)
-    cases_dir = Path(os.environ.get("VHIR_CASES_DIR", DEFAULT_CASES_DIR))
-    case_dir = cases_dir / case_id
-
-    if not case_dir.exists():
-        print(f"Case not found: {case_id}", file=sys.stderr)
-        sys.exit(1)
-
-    try:
-        confirm = input(f"Close case {case_id}? [y/N] ")
-    except EOFError:  # no terminal to answer (a pipe with nothing in it, an AI's shell)
-        print()
-        print(
-            "Not closed: `vhir case close` asks for confirmation; run it in a terminal.",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-    if confirm.lower() != "y":
-        print("Cancelled.")
-        return
-
-    meta_file = case_dir / "CASE.yaml"
-    with open(meta_file) as f:
-        meta = yaml.safe_load(f) or {}
-
-    from vhir_cli import case_copies
-
-    # The case's copies of its signed history first: a case is marked closed
-    # only once it can be verified on another box
-    try:
-        copied = case_copies.write_case_copies(case_id, case_dir)
-    except case_copies.CopyFailed as e:
-        print(f"Error: {e}. The case was not closed.", file=sys.stderr)
-        sys.exit(1)
-    for what, path in copied["copies"]:
-        if what == "moved beside":
-            print(
-                f"  A different file was where this box's copy goes; it was moved beside it: {path}"
-            )
-    for line in case_copies.summary_lines(case_id, copied):
-        print(line)
-
-    # a retry: of the copy, and of a share step the first close didn't finish
-    already = meta.get("status") == "closed"
-    if already:
-        print(f"Case {case_id} is already closed; its ledger copies are up to date.")
-    else:
-        meta["status"] = "closed"
-        meta["closed"] = datetime.now(timezone.utc).isoformat()
-        summary = getattr(args, "summary", "")
-        if summary:
-            meta["close_summary"] = summary
-
-        from vhir_cli.case_io import _atomic_write as _aw
-
-        _aw(meta_file, yaml.dump(meta, default_flow_style=False))
-
-    # The active case, read once: missing, empty or unreadable is none
-    active_file = Path.home() / ".vhir" / "active_case"
-    try:
-        current = active_file.read_text().strip()
-    except (OSError, UnicodeDecodeError):
-        current = ""
-    # Handle both absolute path and legacy bare case ID formats
-    current_id = Path(current).name if os.path.isabs(current) else current
-    was_active = current_id == case_id
-
-    # Clear wintools share, only if this case has it
-    if _wintools_configured():
-        try:
-            from vhir_cli.commands.join import (
-                _repoint_samba_share,
-                notify_wintools_case_deactivated,
-                share_targets,
-            )
-
-            samba = yaml.safe_load((Path.home() / ".vhir" / "samba.yaml").read_text())
-            # every folder the share may be serving, after a move whose
-            # outcome isn't known too
-            here = os.path.realpath(case_dir)
-            if was_active or any(
-                os.path.realpath(t) == here for t in share_targets(samba)
-            ):
-                _repoint_samba_share(None)
-                if was_active or not current:  # no other case is active
-                    notify_wintools_case_deactivated()
-                else:  # the share is off, and another case is active
-                    import shlex
-
-                    again = ["vhir", "case", "activate", current_id]
-                    where = os.path.dirname(current) if os.path.isabs(current) else ""
-                    if where and os.path.realpath(where) != os.path.realpath(cases_dir):
-                        again += ["--cases-dir", where]
-                    print(f"To share it with Windows again, run: {shlex.join(again)}")
-        except Exception as e:
-            print(f"Warning: failed to clear wintools share: {e}", file=sys.stderr)
-
-    # Clear the active case pointer only if it still names this case; a case
-    # activated during the share step keeps it, and unreadable means leave it
-    if was_active:
-        try:
-            now = active_file.read_text().strip()
-            if (Path(now).name if os.path.isabs(now) else now) == case_id:
-                active_file.unlink()
-        except (OSError, UnicodeDecodeError):
-            pass
-
-    if not already:
-        print(f"Case {case_id} closed.")
+    """CLI wrapper — closes case, writes copies/anchors, and updates share."""
+    cases.case_close(
+        args,
+        identity,
+        wintools_configured_fn=_wintools_configured,
+        clear_share_fn=_clear_case_wintools_share,
+    )
 
 
 def _case_reopen(args, identity: dict) -> None:
-    """Reopen a closed case."""
-    import os
-    from pathlib import Path
-
-    import yaml
-
-    from vhir_cli.case_io import _atomic_write, _validate_case_id
-
-    case_id = args.case_id
-    _validate_case_id(case_id)
-    cases_dir = Path(os.environ.get("VHIR_CASES_DIR", DEFAULT_CASES_DIR))
-    case_dir = cases_dir / case_id
-
-    if not case_dir.exists():
-        print(f"Case not found: {case_id}", file=sys.stderr)
-        sys.exit(1)
-
-    meta_file = case_dir / "CASE.yaml"
-    with open(meta_file) as f:
-        meta = yaml.safe_load(f) or {}
-
-    if meta.get("status") != "closed":
-        print(
-            f"Case {case_id} is not closed (status: {meta.get('status', 'unknown')})."
-        )
-        return
-
-    # As at activation: an older case gets its identity, a copy is refused
-    from vhir_cli.case_identity import ensure_identity, record_case_path
-
-    try:
-        ensure_identity(case_dir)
-        record_case_path(case_dir)
-    except ValueError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
-    with open(meta_file) as f:  # the mint may have added keys
-        meta = yaml.safe_load(f) or {}
-
-    meta["status"] = "open"
-    meta.pop("closed", None)
-    meta.pop("close_summary", None)
-
-    _atomic_write(meta_file, yaml.dump(meta, default_flow_style=False))
-
-    # Set as active case
-    vhir_dir = Path.home() / ".vhir"
-    vhir_dir.mkdir(exist_ok=True)
-    _atomic_write(vhir_dir / "active_case", str(case_dir.resolve()))
-
-    print(f"Case {case_id} reopened and set as active.")
-
-    if _wintools_configured():
-        _share_active_case(case_dir, case_id)
+    """CLI wrapper — reopens closed case and updates share."""
+    cases.case_reopen(
+        args,
+        identity,
+        wintools_configured_fn=_wintools_configured,
+        share_active_case_fn=_share_active_case,
+    )
 
 
 if __name__ == "__main__":

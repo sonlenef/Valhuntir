@@ -238,8 +238,9 @@ class TestReportTimeline:
         cmd_report(_make_args(report_timeline=True), identity)
         output = capsys.readouterr().out
         assert "T-tester-001" in output
-        assert "T-tester-002" in output
-        assert "Total: 3 events" in output
+        assert "T-tester-003" in output
+        assert "T-tester-002" not in output
+        assert "Total: 2 events" in output
 
     def test_timeline_filter_from(self, case_dir, sample_timeline, identity, capsys):
         cmd_report(
@@ -247,7 +248,8 @@ class TestReportTimeline:
         )
         output = capsys.readouterr().out
         assert "T-tester-001" not in output
-        assert "T-tester-002" in output
+        assert "T-tester-002" not in output
+        assert "T-tester-003" in output
 
     def test_timeline_filter_to(self, case_dir, sample_timeline, identity, capsys):
         cmd_report(
@@ -261,14 +263,14 @@ class TestReportTimeline:
         cmd_report(
             _make_args(
                 report_timeline=True,
-                from_date="2026-02-19T10:30:00Z",
+                from_date="2026-02-19T09:30:00Z",
                 to_date="2026-02-19T12:00:00Z",
             ),
             identity,
         )
         output = capsys.readouterr().out
-        assert "T-tester-002" in output
-        assert "T-tester-001" not in output
+        assert "T-tester-001" in output
+        assert "T-tester-002" not in output
         assert "T-tester-003" not in output
 
     def test_timeline_empty(self, case_dir, identity, capsys):

@@ -17,7 +17,7 @@ from tests import test_codex_setup as tcs
 from vhir_cli.commands import client_setup as cs
 
 box = tcs.box  # the fixture: a SIFT box with a stubbed gateway
-TESTED = "found; Valhuntir is tested with Codex 0.158 or later"
+TESTED = "found; Valhuntir is tested with Codex 0.178 or later"
 REAL = cs._codex_version_note  # read at import, before conftest's stub
 RUN = subprocess.run  # likewise, before box's sudo stand-in
 
@@ -42,7 +42,7 @@ def _codex(box, monkeypatch, body):
 
 @pytest.mark.parametrize(
     "answer,says",
-    [("codex-cli 0.157.0", True), ("0.999.0", False), ("codex-cli 0.16.0", True),
+    [("codex-cli 0.177.0", True), ("0.999.0", False), ("codex-cli 0.16.0", True),
      ("codex-cli 1.0.0", False), ("codex dev-build", True)],
     ids=["old", "new", "c", "d", "e"],
 )  # fmt: skip

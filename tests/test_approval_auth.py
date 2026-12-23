@@ -240,11 +240,34 @@ class TestPasswordLockout:
         # Simulating process restart: re-read from disk
         assert _recent_failure_count("analyst1") == _MAX_PASSWORD_ATTEMPTS
 
-    def test_lockout_file_corrupt_treated_as_empty(self, isolate_lockout_file):
-        """Corrupt lockout file is treated as empty (zero failures)."""
+    def test_lockout_file_corrupt_fails_closed(self, isolate_lockout_file, capsys):
+        """Corrupt lockout file fails closed rather than silently unlocking."""
         isolate_lockout_file.parent.mkdir(parents=True, exist_ok=True)
         isolate_lockout_file.write_text("not valid json {{{")
-        assert _recent_failure_count("analyst1") == 0
+        assert _recent_failure_count("analyst1") == _MAX_PASSWORD_ATTEMPTS
+        with pytest.raises(SystemExit):
+            _check_lockout("analyst1")
+        err = capsys.readouterr().err
+        assert "Passphrase locked" in err
+        assert "corrupt" in err
+
+    def test_ntp_clock_rollback_clamps_future_timestamps(
+        self, isolate_lockout_file, monkeypatch, capsys
+    ):
+        """Backward NTP clock jump cannot lock out an examiner for years."""
+        import time as time_mod
+
+        now = 1_700_000_000.0
+        five_years_ahead = now + 5 * 365 * 86400
+        isolate_lockout_file.parent.mkdir(parents=True, exist_ok=True)
+        isolate_lockout_file.write_text(
+            json.dumps({"analyst1": [five_years_ahead] * _MAX_PASSWORD_ATTEMPTS})
+        )
+        monkeypatch.setattr(time_mod, "time", lambda: now)
+        with pytest.raises(SystemExit):
+            _check_lockout("analyst1")
+        err = capsys.readouterr().err
+        assert f"Try again in {_LOCKOUT_SECONDS} seconds." in err
 
     def test_lockout_file_permissions(self, isolate_lockout_file):
         """Lockout file has 0o600 permissions."""
